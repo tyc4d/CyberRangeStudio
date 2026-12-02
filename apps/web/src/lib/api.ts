@@ -20,8 +20,9 @@ export interface AttackInfo { id: string; name: string; tactics: string[]; url: 
 export interface ScenarioSummary { id: string; name: string; created_at: string; updated_at: string }
 export interface VersionEntry { ir_version: number; note?: string; ts?: string }
 
-/** unimplemented = route not there yet; offline = backend unreachable; error = backend answered with a failure. */
-export type ApiErrorKind = "unimplemented" | "offline" | "error";
+/** unimplemented = route not there yet; offline = backend unreachable; auth = not logged in or session ended (401);
+ *  error = backend answered with a failure. */
+export type ApiErrorKind = "unimplemented" | "offline" | "auth" | "error";
 
 export class ApiError extends Error {
   constructor(
@@ -44,10 +45,27 @@ export function toApiError(e: unknown): ApiError {
 
 const RETRY_DELAY_MS = 400;
 
+/* ---------- auth token (owned by lib/auth.tsx; kept here so every request can carry it without an import cycle) ---------- */
+export const AUTH_TOKEN_KEY = "cr.auth.token";
+export function getAuthToken(): string | null {
+  try { return localStorage.getItem(AUTH_TOKEN_KEY); } catch { return null; }
+}
+export function setAuthToken(token: string | null) {
+  try { token ? localStorage.setItem(AUTH_TOKEN_KEY, token) : localStorage.removeItem(AUTH_TOKEN_KEY); } catch { /* storage unavailable */ }
+}
+const authHeader = (): Record<string, string> => {
+  const token = getAuthToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+};
+/** Called when a request that carried a token gets 401 (session ended), so the auth state can log out. */
+let onAuthLost: (() => void) | null = null;
+export function setAuthLostHandler(fn: (() => void) | null) { onAuthLost = fn; }
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const method = init?.method ?? "GET";
   let r: Response;
-  const send = () => fetch(path, { ...init, headers: { "Content-Type": "application/json", ...(init?.headers || {}) } });
+  const hadToken = !!getAuthToken();
+  const send = () => fetch(path, { ...init, headers: { "Content-Type": "application/json", ...authHeader(), ...(init?.headers || {}) } });
   try {
     r = await send();
   } catch (e) {
@@ -72,8 +90,12 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     const raw = body?.detail ?? body?.message ?? (isJson ? body : text) ?? r.statusText;
     const detail = typeof raw === "string" ? raw : JSON.stringify(raw);
     let kind: ApiErrorKind = "error";
+    if (r.status === 401) {
+      kind = "auth";
+      if (hadToken) onAuthLost?.();
+    }
     // FastAPI answers an unknown route with exactly {"detail":"Not Found"}; a real "scenario not found" has its own text.
-    if (r.status === 501 || r.status === 405 || (r.status === 404 && (!isJson || detail === "Not Found"))) kind = "unimplemented";
+    else if (r.status === 501 || r.status === 405 || (r.status === 404 && (!isJson || detail === "Not Found"))) kind = "unimplemented";
     // A 5xx without a JSON body comes from the dev proxy / a gateway, i.e. the API process is not reachable.
     // (The API itself uses 502/503 with a JSON detail for real failures such as a failed analysis or deploy.)
     else if (r.status >= 500 && !isJson) kind = "offline";
@@ -151,7 +173,24 @@ export interface InventoryOverrideRequest {
 }
 export interface ScenarioInventory { items: InventoryItem[] }
 
+export type Role = "student" | "instructor";
+export interface AuthUser { username: string; role: Role }
+export interface LoginResult extends AuthUser { token: string; expires_at?: number }
+
 export const api = {
+  // student-platform auth & identity (/api/auth). Instructor-only routes answer 403 for students.
+  auth: {
+    login: (username: string, password: string) => post<LoginResult>("/api/auth/login", { username, password }),
+    me: () => req<AuthUser>("/api/auth/me"),
+    logout: () => post<{ ok: boolean }>("/api/auth/logout"),
+    createUser: (body: { username: string; password: string; role?: Role }) =>
+      post<{ id: number; username: string; role: Role }>("/api/auth/users", body),
+    assign: (body: { scenario_id: string; student_id?: number; username?: string }) =>
+      post<{ id: number; student_id: number; scenario_id: string }>("/api/auth/assign", body),
+    setFlag: (scenario_id: string, value: string) =>
+      post<{ scenario_id: string; updated_at: number }>("/api/auth/flag", { scenario_id, value }),
+  },
+
   health: () => req<{ status: string }>("/api/health"),
   budget: () => req<Budget>("/api/budget"),
   routers: () => req<Record<string, string>>("/api/_routers"),
@@ -177,7 +216,7 @@ export const api = {
     const path = `/api/scenario/${enc(id)}/source/file`;
     let r: Response;
     try {
-      r = await fetch(path);
+      r = await fetch(path, { headers: authHeader() });
     } catch (e) {
       throw new ApiError(0, e instanceof Error ? e.message : t("api.offline"), "GET", path, "offline");
     }
@@ -196,7 +235,7 @@ export const api = {
     let r: Response;
     try {
       // No Content-Type header: the browser sets the multipart boundary itself.
-      r = await fetch("/api/ingest/extract", { method: "POST", body: fd });
+      r = await fetch("/api/ingest/extract", { method: "POST", body: fd, headers: authHeader() });
     } catch (e) {
       throw new ApiError(0, e instanceof Error ? e.message : t("api.offline"), "POST", "/api/ingest/extract", "offline");
     }
@@ -274,7 +313,7 @@ export const api = {
       const path = `/api/poc/${enc(id)}/export/download`;
       let r: Response;
       try {
-        r = await fetch(path);
+        r = await fetch(path, { headers: authHeader() });
       } catch (e) {
         throw new ApiError(0, e instanceof Error ? e.message : t("api.offline"), "GET", path, "offline");
       }

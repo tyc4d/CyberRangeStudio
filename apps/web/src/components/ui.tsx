@@ -222,6 +222,8 @@ export function ApiNotice({ error, what, onRetry, retryDisabled = false }: { err
   const details = <TechDetails error={error} />;
   if (error.kind === "unimplemented")
     return <Notice kind="info" title={tr("notice.unimpl.title", { what })} action={retry}>{tr("notice.unimpl.body")}{details}</Notice>;
+  if (error.kind === "auth")
+    return <Notice kind="warn" title={tr("notice.auth.title", { what })}>{tr("notice.auth.body")}{details}</Notice>;
   if (error.kind === "offline")
     return <Notice kind="warn" title={tr("notice.offline.title", { what })} action={retry}>{tr("notice.offline.body")}{details}</Notice>;
   const invalid = error.status === 422 ? validationMessages(error.data) : null;

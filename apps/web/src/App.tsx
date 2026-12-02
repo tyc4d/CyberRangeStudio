@@ -1,4 +1,4 @@
-import { Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
+import { Link, Navigate, NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api, type Budget } from "./lib/api";
 import { isPlanApproved } from "./lib/plan";
@@ -16,10 +16,13 @@ import { IacPage } from "./pages/IacPage";
 import { DeployPage } from "./pages/DeployPage";
 import { ReportPage } from "./pages/ReportPage";
 import { PocPage } from "./pages/PocPage";
+import { LoginPage } from "./pages/LoginPage";
+import { StudentPage } from "./pages/StudentPage";
+import { AuthProvider, useAuth } from "./lib/auth";
 import { LocaleProvider, useI18n, type MsgKey } from "./i18n";
 import { stackTables } from "./lib/stackTables";
 
-// The guided workflow stages. Each maps to a page.
+// The guided workflow stages (instructor only). Each maps to a page. /login and /student are routed outside this list.
 export const STAGES: { path: string; label: MsgKey; key: string; element: ReactNode }[] = [
   { path: "/", label: "stage.home", key: "home", element: <HomePage /> },
   { path: "/import", label: "stage.import", key: "import", element: <ImportPage /> },
@@ -67,6 +70,19 @@ function LanguageSwitch() {
   );
 }
 
+/** Signed-in user and the logout button, shown in both shells. */
+function UserMenu() {
+  const { t } = useI18n();
+  const { user, logout } = useAuth();
+  if (!user) return null;
+  return (
+    <span className="user-menu">
+      <span className="user-name" title={t(user.role === "instructor" ? "auth.roleInstructor" : "auth.roleStudent")}>{user.username}</span>
+      <button className="small" onClick={() => void logout()}>{t("auth.logout")}</button>
+    </span>
+  );
+}
+
 function Topbar() {
   const { t } = useI18n();
   const { id, ir, runtime, loading } = useScenario();
@@ -87,6 +103,7 @@ function Topbar() {
       {runtime.deployState === "running" && <span className="badge validated">{t("shell.rangeRunning")}</span>}
       <TopbarSlot />
       <BudgetChip />
+      <UserMenu />
       <LanguageSwitch />
     </header>
   );
@@ -144,7 +161,60 @@ function useScrollTopOnNavigate() {
 }
 
 export function App() {
-  return <LocaleProvider><Shell /></LocaleProvider>;
+  return <LocaleProvider><AuthProvider><AuthGate /></AuthProvider></LocaleProvider>;
+}
+
+/** Who sees what: no session -> login; student -> the student shell only; instructor -> the full workflow shell. */
+function AuthGate() {
+  useI18n();
+  const { user } = useAuth();
+  if (!user) return <LoginShell />;
+  if (user.role === "student") return <StudentShell />;
+  return <Shell />;
+}
+
+function MinimalTopbar() {
+  const { t } = useI18n();
+  return (
+    <header className="topbar">
+      <span className="studio-brand" aria-label={t("shell.home")}>
+        <span className="brand-mark">CRS</span>
+        <strong>CyberRange</strong>
+      </span>
+      <span className="topbar-spacer" />
+      <UserMenu />
+      <LanguageSwitch />
+    </header>
+  );
+}
+
+function LoginShell() {
+  return (
+    <div className="app-shell lite-shell">
+      <MinimalTopbar />
+      <main className="main">
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="*" element={<Navigate to="/login" replace />} />
+        </Routes>
+      </main>
+    </div>
+  );
+}
+
+/** Students get no instructor StageStrip, budget or scenario state: only their own page. */
+function StudentShell() {
+  return (
+    <div className="app-shell lite-shell">
+      <MinimalTopbar />
+      <main className="main">
+        <Routes>
+          <Route path="/student" element={<StudentPage />} />
+          <Route path="*" element={<Navigate to="/student" replace />} />
+        </Routes>
+      </main>
+    </div>
+  );
 }
 
 function Shell() {
@@ -161,6 +231,7 @@ function Shell() {
           <main className="main" ref={mainRef}>
             <Routes>
               {STAGES.map((s) => <Route key={s.key} path={s.path} element={s.element} />)}
+              <Route path="/login" element={<Navigate to="/" replace />} />
               <Route path="*" element={<HomePage />} />
             </Routes>
           </main>
