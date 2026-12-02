@@ -1,0 +1,497 @@
+diff --git a/apps/api/app/deploy/backends/proxmox.py b/apps/api/app/deploy/backends/proxmox.py
+index eaa51bd..3b928b4 100644
+--- a/apps/api/app/deploy/backends/proxmox.py
++++ b/apps/api/app/deploy/backends/proxmox.py
+@@ -35,6 +35,10 @@ _DEMO_APP_GUEST = "/opt/cr-runtime/demo-app"
+ _COMPOSE_ENV_GUEST = "/opt/cr-runtime/compose.env"
+ _PROBE_ACTIVE_STATES = ("reserved", "starting", "running", "cancel_requested", "uncertain")
+ _PROBE_TERMINAL_STATES = ("cancelled", "completed", "failed")
++# PVE hard-stops an owned worker this many seconds after a graceful shutdown request.
++_SHUTDOWN_FORCE_AFTER_SECONDS = 90
++_NONCE_RE = re.compile(r"^[a-f0-9]{12}$")
++_OWNER_TOKEN_RE = re.compile(r"^[a-f0-9]{32}$")
+ 
+ 
+ class ProxmoxBackendError(RuntimeError):
+@@ -91,6 +95,13 @@ def _placement_lock(database_path: str):
+             "source_metadata_json TEXT, recovery_identity_json TEXT, delete_upid TEXT, delete_intent TEXT, "
+             "UNIQUE(scenario_id, host_id))"
+         )
++        # One random owner token per reservation database. Workers record it in their
++        # description, so the orphan reaper only touches VMs this database created and
++        # never the workers of another API instance that shares the farm.
++        connection.execute("CREATE TABLE IF NOT EXISTS pve_backend_meta ("
++                           "key TEXT PRIMARY KEY, value TEXT NOT NULL)")
++        connection.execute("INSERT OR IGNORE INTO pve_backend_meta(key, value) VALUES('reservation_owner', ?)",
++                           (secrets.token_hex(16),))
+         reservation_columns = {str(row[1]) for row in connection.execute(
+             "PRAGMA table_info(pve_worker_reservations)").fetchall()}
+         for column, definition in (("generation_id", "TEXT"), ("provisional_name", "TEXT"),
+@@ -179,6 +190,13 @@ def _reservations(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+             for row in rows]
+ 
+ 
++def _reservation_owner(connection: sqlite3.Connection) -> str:
++    row = connection.execute("SELECT value FROM pve_backend_meta WHERE key='reservation_owner'").fetchone()
++    if row is None or not isinstance(row[0], str) or not _OWNER_TOKEN_RE.fullmatch(row[0]):
++        raise ProxmoxBackendError("reservation database owner token is missing or invalid")
++    return row[0]
++
++
+ def _reservation(connection: sqlite3.Connection, vmid: int) -> dict[str, Any] | None:
+     return next((held for held in _reservations(connection) if held["vmid"] == vmid), None)
+ 
+@@ -720,7 +738,8 @@ class ProxmoxBackend:
+         description = json.dumps({"created_by": OWNER, "scenario_id": scenario_id, "host_id": host_id,
+                                   "created_at": datetime.now(timezone.utc).isoformat(), "template": 900000,
+                                   "compose_sha256": digest, "backend_instance": _BACKEND_INSTANCE, "role": "worker",
+-                                  "creation_nonce": nonce},
++                                  "creation_nonce": nonce,
++                                  "reservation_owner": _reservation_owner(reservation_db)},
+                                  sort_keys=True, separators=(",", ":"))
+         vmname = f"cr-{_pve_vm_name_id(scenario_id[:20])}-worker"
+         result: dict[str, Any] = {"ok": False, "vmid": vmid, "scenario_id": scenario_id,
+@@ -1159,7 +1178,9 @@ class ProxmoxBackend:
+                 if scenario_rows:
+                     return {"found": True, "ok": False, "state": "uncertain",
+                             "error": "scenario reservation belongs to a different host; reservation retained"}
+-                return {"found": False, "ok": True, "state": "not_found"}
++                # No reservation is not proof that nothing runs: check the farm for an owned
++                # worker of this scenario before anyone reports the scenario stopped.
++                return self._recover_unreserved_locked(scenario_id, host_id, reservation_db)
+             if len(matches) != 1:
+                 return {"found": True, "ok": False, "state": "uncertain",
+                         "error": "multiple matching PVE reservations require manual reconciliation"}
+@@ -1292,6 +1313,108 @@ class ProxmoxBackend:
+                         "error": f"owned worker cleanup was not confirmed ({type(exc).__name__}); reservation retained"}
+             return {"found": True, **result, "recovered_owned": True}
+ 
++    def _recover_unreserved_locked(self, scenario_id: str, host_id: str,
++                                   reservation_db: sqlite3.Connection) -> dict[str, Any]:
++        try:
++            scan = self._scan_owned_workers(reservation_db, scenario_id=scenario_id)
++        except (PveError, ProxmoxBackendError, sqlite3.Error) as exc:
++            return {"found": True, "ok": False, "state": "uncertain",
++                    "error": f"farm could not be checked for an unreserved worker ({type(exc).__name__}); "
++                             "scenario is not reported stopped"}
++        workers = scan["owned"]
++        if not workers:
++            return {"found": False, "ok": True, "state": "not_found"}
++        foreign = [w for w in workers if not w["ours"] or w["host_id"] != host_id]
++        if foreign:
++            return {"found": True, "ok": False, "state": "uncertain",
++                    "vmid": foreign[0]["vmid"],
++                    "error": "a worker for this scenario runs without a reservation in this instance and was "
++                             "not created by it; it was not touched and the scenario is not reported stopped"}
++        outcome = self._reap_locked(workers)
++        if outcome["errors"]:
++            return {"found": True, "ok": False, "state": "uncertain", "vmid": outcome["errors"][0]["vmid"],
++                    "error": f"unreserved owned worker cleanup was not confirmed: {outcome['errors'][0]['error']}"}
++        return {"found": True, "ok": True, "state": "removed", "vmid": workers[0]["vmid"],
++                "recovered_orphan": True, "reaped": outcome["reaped"]}
++
++    def _scan_owned_workers(self, reservation_db: sqlite3.Connection, *,
++                            scenario_id: str | None = None) -> dict[str, Any]:
++        """Read-only census of cr-range workers that carry full CyberRange worker ownership.
++
++        `ours` means the worker's description carries this reservation database's owner
++        token; `reserved` means this database still holds a reservation for that VMID.
++        """
++        owner_token = _reservation_owner(reservation_db)
++        reserved = {held["vmid"] for held in _reservations(reservation_db)}
++        pool = self._get("/api2/json/pools/cr-range")
++        if not isinstance(pool, Mapping):
++            raise ProxmoxBackendError("cr-range pool membership could not be read")
++        owned: list[dict[str, Any]] = []
++        unowned: list[int] = []
++        for vmid in sorted(_pool_vmids(pool.get("members", []))):
++            if not 900100 <= vmid <= 900999 or vmid in PROTECTED_VMIDS:
++                continue
++            config = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config")
++            tags = set(filter(None, str(config.get("tags", "")).split(";")))
++            description = _description(config.get("description", ""))
++            vm_scenario, vm_host = description.get("scenario_id"), description.get("host_id")
++            nonce = description.get("creation_nonce")
++            if (description.get("created_by") != OWNER or description.get("role") != "worker"
++                    or description.get("template") != 900000
++                    or description.get("backend_instance") != _BACKEND_INSTANCE
++                    or not isinstance(vm_scenario, str) or not _ID_RE.fullmatch(vm_scenario)
++                    or not isinstance(vm_host, str) or not _ID_RE.fullmatch(vm_host)
++                    or not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce)
++                    or not {OWNER, "cr-role-worker", f"cr-inst-{_BACKEND_INSTANCE}",
++                            f"cr-scn-{_pve_vm_name_id(vm_scenario[:20])}"}.issubset(tags)):
++                unowned.append(vmid)
++                continue
++            if scenario_id is not None and vm_scenario != scenario_id:
++                continue
++            owned.append({"vmid": vmid, "scenario_id": vm_scenario, "host_id": vm_host,
++                          "creation_nonce": nonce, "reserved": vmid in reserved,
++                          "ours": description.get("reservation_owner") == owner_token})
++        return {"owned": [w for w in owned if not w["reserved"]],
++                "reserved": [w for w in owned if w["reserved"]], "unowned": unowned}
++
++    def _reap_locked(self, workers: list[dict[str, Any]]) -> dict[str, Any]:
++        reaped: list[int] = []
++        errors: list[dict[str, Any]] = []
++        for worker in workers:
++            vmid = worker["vmid"]
++            if worker["reserved"] or not worker["ours"]:
++                continue
++            try:
++                # Bound every step to the nonce read during the scan: a VM recreated at the same
++                # VMID in between carries a new nonce, so shutdown and delete both refuse it.
++                self._shutdown_and_destroy_owned(vmid, worker["scenario_id"], worker["host_id"],
++                                                 creation_nonce=worker["creation_nonce"])
++                reaped.append(vmid)
++            except (PveError, ProxmoxBackendError) as exc:
++                errors.append({"vmid": vmid, "error": str(redact(str(exc)))})
++        return {"reaped": reaped, "errors": errors}
++
++    def reap_orphans(self, *, apply: bool = False) -> dict[str, Any]:
++        """Find, and with apply=True destroy, owned workers that no reservation holds.
++
++        Only workers created through this reservation database are reaped. Workers of
++        other API instances, legacy workers without an owner token, and any VM without
++        full ownership proof are only reported.
++        """
++        with _placement_lock(self.settings.reservation_db) as reservation_db:
++            scan = self._scan_owned_workers(reservation_db)
++            orphans = [w for w in scan["owned"] if w["ours"]]
++            report: dict[str, Any] = {
++                "apply": apply, "orphans": orphans,
++                "not_ours": [w for w in scan["owned"] if not w["ours"]],
++                "reserved": [w["vmid"] for w in scan["reserved"]],
++                "unowned": scan["unowned"], "reaped": [], "errors": []}
++            if apply and orphans:
++                outcome = self._reap_locked(orphans)
++                report.update(reaped=outcome["reaped"], errors=outcome["errors"])
++            report["ok"] = not report["errors"]
++            return report
++
+     def _down_locked(self, scenario_id: str, *, vmid: int, host_id: str,
+                      reservation_db: sqlite3.Connection,
+                      creation_nonce: str | None = None) -> dict[str, Any]:
+@@ -1446,8 +1569,11 @@ class ProxmoxBackend:
+             raise ProxmoxBackendError("worker creation nonce does not match the durable reservation")
+         status = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/current")
+         if status.get("status") == "running":
+-            self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/shutdown", {},
+-                              scenario_id, host_id, "gracefully shutdown owned worker")
++            # Graceful first; PVE forces the stop after a fixed bound so teardown cannot hang
++            # or return while the worker keeps running.
++            self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/shutdown",
++                              {"forceStop": 1, "timeout": _SHUTDOWN_FORCE_AFTER_SECONDS},
++                              scenario_id, host_id, "shutdown owned worker (forced after bound)")
+             self._wait_stopped(vmid)
+         elif status.get("status") != "stopped":
+             raise ProxmoxBackendError("worker state is not safe for deletion")
+@@ -1886,7 +2012,8 @@ class ProxmoxBackend:
+             if status.get("status") == "stopped":
+                 return
+             time.sleep(self.settings.task_poll_interval)
+-        raise ProxmoxBackendError("worker did not shut down within bound")
++        raise ProxmoxBackendError(f"worker {vmid} was not verified stopped within the shutdown bound; "
++                                  "it was not deleted and the reservation is retained")
+ 
+ 
+ def _pool_vmids(members: Any) -> set[int]:
+diff --git a/apps/api/app/deploy/backends/test_teardown_reaper.py b/apps/api/app/deploy/backends/test_teardown_reaper.py
+new file mode 100644
+index 0000000..01b4934
+--- /dev/null
++++ b/apps/api/app/deploy/backends/test_teardown_reaper.py
+@@ -0,0 +1,235 @@
++"""Teardown verification and orphan-reaper contract tests; no PVE, QGA, or network calls."""
++from __future__ import annotations
++
++import json
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++
++from app.deploy.backends import proxmox
++from app.deploy.backends.proxmox import OWNER, ProxmoxBackend, ProxmoxBackendError, _placement_lock
++from app.deploy.pve_client import PveClient, PveError, PveSettings
++
++SCENARIO = "teardown-scenario"
++HOST = "worker"
++NONCE = "abcdef123456"
++
++
++def owner_token(db_path) -> str:
++    with _placement_lock(str(db_path)) as db:
++        return proxmox._reservation_owner(db)
++
++
++def worker_config(scenario_id=SCENARIO, host_id=HOST, nonce=NONCE, owner=None, tags=None):
++    description = {"created_by": OWNER, "scenario_id": scenario_id, "host_id": host_id,
++                   "role": "worker", "template": 900000, "backend_instance": "codex-20261115",
++                   "creation_nonce": nonce}
++    if owner is not None:
++        description["reservation_owner"] = owner
++    return {"name": f"cr-{scenario_id}-worker",
++            "tags": tags or f"cyberrange;cr-scn-{scenario_id};cr-role-worker;cr-inst-codex-20261115",
++            "description": json.dumps(description)}
++
++
++class FarmClient:
++    """Minimal read-only farm: pool membership plus per-VMID config and status."""
++
++    def __init__(self, vms: dict[int, dict]):
++        self.vms = vms
++        self.status = {vmid: "running" for vmid in vms}
++
++    def request(self, method, path, **kwargs):
++        assert method == "GET", (method, path)
++        if path == "/api2/json/pools/cr-range":
++            return {"data": {"members": [{"vmid": 900000}, *({"vmid": v} for v in self.vms)]}}
++        for vmid, config in self.vms.items():
++            if path == f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config":
++                return {"data": dict(config)}
++            if path == f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/current":
++                return {"data": {"status": self.status[vmid]}}
++        raise AssertionError(f"unexpected API request: {method} {path}")
++
++
++def guard_client() -> PveClient:
++    client = PveClient.__new__(PveClient)
++    client.settings = SimpleNamespace(mode="live")
++    return client
++
++
++def backend_for(db_path, client) -> ProxmoxBackend:
++    settings = PveSettings(base_url="https://192.0.2.1:8006", fingerprint="0" * 64,
++                           token_id="unit-test", token_secret="unit-test", mode="live",
++                           reservation_db=str(db_path), task_poll_interval=0.0)
++    return ProxmoxBackend(settings, client=client)
++
++
++def test_owner_token_is_stable_per_reservation_database(tmp_path):
++    first = owner_token(tmp_path / "a.db")
++    assert first == owner_token(tmp_path / "a.db")
++    assert first != owner_token(tmp_path / "b.db")
++
++
++def test_down_without_reservation_reaps_this_instances_running_worker(tmp_path):
++    db_path = tmp_path / "r.db"
++    client = FarmClient({900101: worker_config(owner=owner_token(db_path))})
++    backend = backend_for(db_path, client)
++    backend._shutdown_and_destroy_owned = Mock()
++
++    result = backend.recover_down(SCENARIO, host_id=HOST)
++
++    assert result["found"] and result["ok"] and result["state"] == "removed"
++    assert result["recovered_orphan"] and result["vmid"] == 900101
++    backend._shutdown_and_destroy_owned.assert_called_once_with(
++        900101, SCENARIO, HOST, creation_nonce=NONCE)
++
++
++@pytest.mark.parametrize("owner", [None, "f" * 32])
++def test_down_without_reservation_never_reports_stopped_for_another_instances_worker(tmp_path, owner):
++    db_path = tmp_path / "r.db"
++    client = FarmClient({900102: worker_config(owner=owner)})
++    backend = backend_for(db_path, client)
++    backend._shutdown_and_destroy_owned = Mock()
++
++    result = backend.recover_down(SCENARIO, host_id=HOST)
++
++    assert result["found"] is True and result["ok"] is False and result["state"] == "uncertain"
++    assert result["vmid"] == 900102
++    backend._shutdown_and_destroy_owned.assert_not_called()
++
++
++def test_down_without_reservation_is_uncertain_when_reap_cannot_be_verified(tmp_path):
++    db_path = tmp_path / "r.db"
++    client = FarmClient({900101: worker_config(owner=owner_token(db_path))})
++    backend = backend_for(db_path, client)
++    backend._shutdown_and_destroy_owned = Mock(side_effect=ProxmoxBackendError("not verified stopped"))
++
++    result = backend.recover_down(SCENARIO, host_id=HOST)
++
++    assert result["ok"] is False and result["state"] == "uncertain" and "not verified" in result["error"]
++
++
++def test_down_without_reservation_is_uncertain_when_farm_is_unreadable(tmp_path):
++    client = Mock()
++    client.request.side_effect = PveError("PVE request failed")
++    backend = backend_for(tmp_path / "r.db", client)
++
++    result = backend.recover_down(SCENARIO, host_id=HOST)
++
++    assert result["found"] is True and result["ok"] is False
++
++
++def test_other_scenarios_and_unowned_vms_keep_not_found(tmp_path):
++    db_path = tmp_path / "r.db"
++    client = FarmClient({900101: worker_config(scenario_id="other-scenario", owner=owner_token(db_path)),
++                         900102: {"name": "cr-pending-x", "tags": "", "description": ""}})
++    backend = backend_for(db_path, client)
++    backend._shutdown_and_destroy_owned = Mock()
++
++    assert backend.recover_down(SCENARIO, host_id=HOST) == {"found": False, "ok": True, "state": "not_found"}
++    backend._shutdown_and_destroy_owned.assert_not_called()
++
++
++def test_reaper_dry_run_reports_and_apply_reaps_only_own_unreserved_workers(tmp_path):
++    db_path = tmp_path / "r.db"
++    token = owner_token(db_path)
++    client = FarmClient({
++        900101: worker_config(scenario_id="orphan-a", owner=token, nonce="111111111111"),
++        900102: worker_config(scenario_id="demo-b", owner=None),                       # legacy / other instance
++        900103: worker_config(scenario_id="reserved-c", owner=token, nonce="333333333333"),
++        900104: worker_config(scenario_id="bad-tags", owner=token, tags="cyberrange"),  # incomplete proof
++    })
++    with _placement_lock(str(db_path)) as db:
++        proxmox._persist_reservation(db, scenario_id="reserved-c", host_id=HOST, vmid=900103, state="active")
++    backend = backend_for(db_path, client)
++    backend._shutdown_and_destroy_owned = Mock()
++
++    dry = backend.reap_orphans()
++    assert [w["vmid"] for w in dry["orphans"]] == [900101]
++    assert [w["vmid"] for w in dry["not_ours"]] == [900102]
++    assert dry["reserved"] == [900103] and dry["unowned"] == [900104]
++    backend._shutdown_and_destroy_owned.assert_not_called()
++
++    applied = backend.reap_orphans(apply=True)
++    assert applied["ok"] and applied["reaped"] == [900101]
++    backend._shutdown_and_destroy_owned.assert_called_once_with(
++        900101, "orphan-a", HOST, creation_nonce="111111111111")
++
++
++def test_shutdown_is_bounded_with_force_stop_then_verified_before_delete(tmp_path):
++    client = FarmClient({900101: worker_config()})
++    backend = backend_for(tmp_path / "r.db", client)
++    backend._assert_owned = Mock(return_value=worker_config())
++    writes = []
++
++    def owned_write(method, path, data, *args):
++        writes.append((method, path, data))
++        client.status[900101] = "stopped"
++
++    backend._owned_write = owned_write
++    backend._destroy_owned = Mock()
++
++    backend._shutdown_and_destroy_owned(900101, SCENARIO, HOST, creation_nonce=NONCE)
++
++    assert writes == [("POST", "/api2/json/nodes/pve4-bbf/qemu/900101/status/shutdown",
++                       {"forceStop": 1, "timeout": proxmox._SHUTDOWN_FORCE_AFTER_SECONDS})]
++    backend._destroy_owned.assert_called_once()
++
++
++def test_worker_that_never_stops_is_not_deleted_and_errors_clearly(tmp_path, monkeypatch):
++    client = FarmClient({900101: worker_config()})
++    backend = backend_for(tmp_path / "r.db", client)
++    backend._assert_owned = Mock(return_value=worker_config())
++    backend._owned_write = Mock()
++    backend._destroy_owned = Mock()
++    clock = iter(range(0, 10_000, 100))
++    monkeypatch.setattr(proxmox.time, "monotonic", lambda: next(clock))
++
++    with pytest.raises(ProxmoxBackendError, match="not verified stopped"):
++        backend._shutdown_and_destroy_owned(900101, SCENARIO, HOST, creation_nonce=NONCE)
++    backend._destroy_owned.assert_not_called()
++
++
++def test_shutdown_nonce_mismatch_refuses_before_any_write(tmp_path):
++    client = FarmClient({900101: worker_config(nonce="999999999999")})
++    backend = backend_for(tmp_path / "r.db", client)
++    backend._assert_owned = Mock(return_value=worker_config(nonce="999999999999"))
++    backend._owned_write = Mock()
++
++    with pytest.raises(ProxmoxBackendError, match="nonce"):
++        backend._shutdown_and_destroy_owned(900101, SCENARIO, HOST, creation_nonce=NONCE)
++    backend._owned_write.assert_not_called()
++
++
++@pytest.mark.parametrize("data", [{"forceStop": 1, "timeout": 0}, {"forceStop": 1, "timeout": 301},
++                                  {"forceStop": 0, "timeout": 60}, {"forceStop": 1, "timeout": "60"},
++                                  {"forceStop": 1, "timeout": 60, "skiplock": 1}])
++def test_client_guard_limits_shutdown_parameters(data):
++    client = guard_client()
++    client._owner_proof = 900101
++    with pytest.raises(PveError):
++        client._guard("POST", "/api2/json/nodes/pve4-bbf/qemu/900101/status/shutdown", {}, data)
++    client._guard("POST", "/api2/json/nodes/pve4-bbf/qemu/900101/status/shutdown", {},
++                  {"forceStop": 1, "timeout": 90})
++
++
++@pytest.mark.parametrize("vmid", [501, 2001, 3004, 80000, 80001, 900000, 900099, 901000])
++def test_client_guard_refuses_shutdown_outside_worker_range(vmid):
++    client = guard_client()
++    client._owner_proof = vmid
++    with pytest.raises(PveError):
++        client._guard("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/shutdown", {},
++                      {"forceStop": 1, "timeout": 90})
++
++
++@pytest.mark.parametrize("vmid", [501, 2001, 80000, 900000])
++def test_scan_ignores_protected_and_template_vmids(tmp_path, vmid):
++    db_path = tmp_path / "r.db"
++    client = FarmClient({})
++    client.request = Mock(side_effect=lambda method, path, **kw: (
++        {"data": {"members": [{"vmid": vmid}]}} if path == "/api2/json/pools/cr-range"
++        else (_ for _ in ()).throw(AssertionError(path))))
++    backend = backend_for(db_path, client)
++    report = backend.reap_orphans(apply=True)
++    assert report == {"apply": True, "orphans": [], "not_ours": [], "reserved": [], "unowned": [],
++                      "reaped": [], "errors": [], "ok": True}
+diff --git a/apps/api/app/deploy/pve_client.py b/apps/api/app/deploy/pve_client.py
+index 4b47859..ac92f67 100644
+--- a/apps/api/app/deploy/pve_client.py
++++ b/apps/api/app/deploy/pve_client.py
+@@ -259,13 +259,19 @@ class PveClient:
+             raise PveError("write path is not in the strict PVE allowlist")
+         allowed_fields = {
+             "config": {"name", "cores", "memory", "tags", "description"},
+-            "status/start": set(), "status/shutdown": set(),
++            "status/start": set(), "status/shutdown": {"forceStop", "timeout"},
+             "agent/exec": {"command", "input-data"},
+             "agent/file-write": {"file", "content"},
+             "snapshot": {"snapname", "description"}, "snapshot/deployed/rollback": set(),
+         }
+         if suffix in allowed_fields and set(data) - allowed_fields[suffix]:
+             raise PveError("write parameters are not allowlisted")
++        if suffix == "status/shutdown" and data:
++            # Bounded teardown: PVE itself hard-stops the owned worker after `timeout` seconds.
++            timeout = data.get("timeout")
++            if (str(data.get("forceStop", "1")) != "1" or isinstance(timeout, bool)
++                    or not isinstance(timeout, int) or not 1 <= timeout <= 300):
++                raise PveError("worker shutdown accepts only forceStop=1 with a 1-300 second timeout")
+         if suffix == "config":
+             metadata = _parse_description(data.get("description", ""))
+             scenario_id = metadata.get("scenario_id")
+diff --git a/apps/api/app/deploy/pve_reaper.py b/apps/api/app/deploy/pve_reaper.py
+new file mode 100644
+index 0000000..d7498d7
+--- /dev/null
++++ b/apps/api/app/deploy/pve_reaper.py
+@@ -0,0 +1,28 @@
++"""Find (and with --apply, destroy) PVE workers that no reservation holds.
++
++Usage: python -m app.deploy.pve_reaper [--apply]
++
++Uses the same environment as the API (CR_PVE_* and CR_PVE_RESERVATION_DB). Only workers
++created through that reservation database are destroyed; everything else is reported.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++
++from app.deploy.backends.proxmox import ProxmoxBackend
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    parser.add_argument("--apply", action="store_true", help="destroy the orphans found (default: report only)")
++    args = parser.parse_args(argv)
++    report = ProxmoxBackend.from_env().reap_orphans(apply=args.apply)
++    json.dump(report, sys.stdout, indent=2, sort_keys=True)
++    sys.stdout.write("\n")
++    return 0 if report["ok"] else 1
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())

@@ -259,13 +259,19 @@ class PveClient:
             raise PveError("write path is not in the strict PVE allowlist")
         allowed_fields = {
             "config": {"name", "cores", "memory", "tags", "description"},
-            "status/start": set(), "status/shutdown": set(),
+            "status/start": set(), "status/shutdown": {"forceStop", "timeout"},
             "agent/exec": {"command", "input-data"},
             "agent/file-write": {"file", "content"},
             "snapshot": {"snapname", "description"}, "snapshot/deployed/rollback": set(),
         }
         if suffix in allowed_fields and set(data) - allowed_fields[suffix]:
             raise PveError("write parameters are not allowlisted")
+        if suffix == "status/shutdown" and data:
+            # Bounded teardown: PVE itself hard-stops the owned worker after `timeout` seconds.
+            timeout = data.get("timeout")
+            if (str(data.get("forceStop", "1")) != "1" or isinstance(timeout, bool)
+                    or not isinstance(timeout, int) or not 1 <= timeout <= 300):
+                raise PveError("worker shutdown accepts only forceStop=1 with a 1-300 second timeout")
         if suffix == "config":
             metadata = _parse_description(data.get("description", ""))
             scenario_id = metadata.get("scenario_id")
