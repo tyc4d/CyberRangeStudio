@@ -1,0 +1,20 @@
+# MANDATORY in worker template 900000 (enabled): re-applies the training access filter (layer 3) on
+# EVERY boot, before Docker starts any container. The platform writes the ruleset, then runs
+# `systemctl restart cr-access-nft.service`; isolation readback requires enabled + active.
+# On analysis (zero-NIC) workers the ruleset file never exists, so the condition skips it.
+[Unit]
+Description=CyberRange training access filter (nftables table inet cr_access)
+DefaultDependencies=no
+After=local-fs.target
+Before=docker.service network-pre.target
+Wants=network-pre.target
+ConditionPathExists=/opt/cr-runtime/access/cr-access.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /opt/cr-runtime/access/cr-access.nft
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=docker.service

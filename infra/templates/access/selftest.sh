@@ -28,12 +28,17 @@ good, other = a.generate_student_key("cr-lab-900101"), a.generate_student_key("c
 for name, key in (("student", good), ("other", other)):
     (out / name).write_text(key.private_key); (out / name).chmod(0o600)
 lease = {"vmid": 900101, "ip": ip, "public_key": good.public_key, "expires_at": "2099-01-01T00:00:00+00:00", "state": "active"}
+A, B = "a" * 32, "b" * 32                     # two API instances sharing the bastion
 (out / "jump_keys").write_text(a.render_jump_authorized_keys(good.public_key, lease["expires_at"], 900101))
-(out / "bastion_keys").write_text(a.render_bastion_authorized_keys([lease]))
-(out / "bastion_keys_revoked").write_text(a.render_bastion_authorized_keys([{**lease, "state": "revoke_pending"}]))
-(out / "bastion_keys_expired").write_text(a.render_bastion_authorized_keys([{**lease, "expires_at": "2020-01-01T00:00:00+00:00"}]))
+for name, leases in (("keys", [lease]), ("keys_revoked", [{**lease, "state": "revoke_pending"}]),
+                     ("keys_expired", [{**lease, "expires_at": "2020-01-01T00:00:00+00:00"}])):
+    d = out / name; d.mkdir(); (d / f"{A}.keys").write_text(a.render_bastion_authorized_keys(leases, A))
+    # instance B's student ("other") is keyed only for B's own lab address, never for A's lab
+    (d / f"{B}.keys").write_text(a.render_bastion_authorized_keys(
+        [{"vmid": 900150, "ip": "10.199.0.50", "public_key": other.public_key,
+          "expires_at": "2099-01-01T00:00:00+00:00", "state": "active"}], B))
 EOF
-chmod 644 "$OUT"/jump_keys "$OUT"/bastion_keys*
+chmod 644 "$OUT"/jump_keys "$OUT"/keys*/*.keys; chmod 755 "$OUT"/keys*
 
 docker network create --subnet "$SUBNET" "$NET" >/dev/null
 docker run -d --name cr-acc-selftest-jump --network "$NET" --ip "$JUMP_IP" \
@@ -44,7 +49,7 @@ docker run -d --name cr-acc-selftest-jump --network "$NET" --ip "$JUMP_IP" \
 docker run -d --name cr-acc-selftest-worker --network "$NET" --ip "$WORKER_IP" --entrypoint socat \
   cr-jump:selftest TCP-LISTEN:2222,fork,reuseaddr "TCP:$JUMP_IP:22" >/dev/null
 docker run -d --name cr-acc-selftest-bastion --network "$NET" --ip "$BASTION_IP" \
-  -v "$OUT/bastion_keys:/etc/cr-bastion/authorized_keys:ro" cr-bastion:selftest >/dev/null
+  -v "$OUT/keys:/etc/cr-bastion/keys.d:ro" cr-bastion:selftest >/dev/null
 sleep 3
 
 O=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=8 -o IdentitiesOnly=yes)
@@ -73,17 +78,20 @@ check "bastion: forward to jump container directly (:22, bypassing worker) refus
 check "bastion: remote forward (-R) refused" denied \
   timeout 15 ssh "${O[@]}" -i "$OUT/student" -o ExitOnForwardFailure=yes -N -R 9000:127.0.0.1:22 "cr@$BASTION_IP"
 check "jump: TCP forwarding from the jump box (-W) refused" denied t_jumpfwd
-check "unknown key refused at bastion" denied via other "$WORKER_IP" 2222 true
+check "another instance's student key cannot open this lab (permitopen is per lab)" denied \
+  via other "$WORKER_IP" 2222 true
+check "bastion lists the union of all instance key files" ok \
+  bash -c "docker exec cr-acc-selftest-bastion /usr/local/sbin/cr-bastion-keys cr | grep -c permitopen | grep -qx 2"
 check "root login on jump refused" denied \
   ssh "${O[@]}" -i "$OUT/student" -o "ProxyCommand=ssh ${O[*]} -i $OUT/student -W %h:%p cr@$BASTION_IP" -p 2222 "root@$WORKER_IP" true
 
 docker rm -f cr-acc-selftest-bastion >/dev/null
 docker run -d --name cr-acc-selftest-bastion --network "$NET" --ip "$BASTION_IP" \
-  -v "$OUT/bastion_keys_expired:/etc/cr-bastion/authorized_keys:ro" cr-bastion:selftest >/dev/null; sleep 2
+  -v "$OUT/keys_expired:/etc/cr-bastion/keys.d:ro" cr-bastion:selftest >/dev/null; sleep 2
 check "expired lease refused at bastion" denied via student "$WORKER_IP" 2222 true
 docker rm -f cr-acc-selftest-bastion >/dev/null
 docker run -d --name cr-acc-selftest-bastion --network "$NET" --ip "$BASTION_IP" \
-  -v "$OUT/bastion_keys_revoked:/etc/cr-bastion/authorized_keys:ro" cr-bastion:selftest >/dev/null; sleep 2
+  -v "$OUT/keys_revoked:/etc/cr-bastion/keys.d:ro" cr-bastion:selftest >/dev/null; sleep 2
 check "revoked lease (teardown) refused at bastion" denied via student "$WORKER_IP" 2222 true
 
 echo "passed=$pass failed=$fail (transcript: $OUT/transcript.txt)"

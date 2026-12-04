@@ -8,7 +8,10 @@ PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
-AuthorizedKeysFile /etc/cr-bastion/authorized_keys
+# Keys come only from the per-instance files in /etc/cr-bastion/keys.d (union via the command).
+AuthorizedKeysFile none
+AuthorizedKeysCommand /usr/local/sbin/cr-bastion-keys %u
+AuthorizedKeysCommandUser cr-keys
 AllowUsers cr
 AllowTcpForwarding local
 PermitListen none

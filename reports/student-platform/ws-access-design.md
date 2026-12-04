@@ -2,6 +2,26 @@
 
 Branch `agent/sp-access` (uncommitted; Lead commits; **must not merge before the dedicated security review**).
 Plan: `~/.claude/plans/modular-toasting-gizmo.md` §4 / §security. Owner runbook: `ws-access-ops.md` (same folder).
+Security review: `ws-access-security-review.md` (VERDICT: BLOCK on f7a11b8). The fixes are in the next section; the rest
+of this document describes the design as it now stands.
+
+## Security review fixes (round 2)
+
+All 16 proof tests in `test_training_access_review.py` now pass, unmodified. The containment design is unchanged:
+these are lifecycle and readback fixes.
+
+| Finding | Fix |
+|---|---|
+| **F1** VMID reuse freed another worker's unconfirmed lease | `_up_locked` tracks `lease_created`. Cleanup releases **only** a lease that this call created. Training picks its VMID with `_next_vmid(exclude=<every VMID holding a lease>)`. If the candidate still holds a lease, the deploy is refused **before** any reservation or write, and the row is never touched. `delete_lease` deletes only a `revoke_pending` row. It is called only after the bastion **confirmed** the key file by checksum readback, and only when no bastion key of **any** instance still `permitopen`s that address. Until then the IP stays held. |
+| **F5** per-DB pool vs farm-global bridge/bastion | (a) **Farm-global IP registry** `CR_PVE_ACCESS_REGISTRY` (SQLite keyed by IP, locked after the instance DB, so there is no lock cycle). It must be shared by every instance; the registry commits before the local lease. (b) **Live farm evidence** at every allocation: the `access_ip`/`ipconfig0` of every `cr-range` worker (any instance), plus every address any bastion key of any instance still opens (read with the bastion's `cr-bastion-keys` command). This covers a misconfigured registry. (c) **Per-instance bastion key files** `/etc/cr-bastion/keys.d/<reservation-owner>.keys`. sshd reads the union via `AuthorizedKeysCommand`. An instance writes only its own file (staging → `mv -f` → `sha256sum` readback). The client guard allows only that path shape and these three fixed commands. Orphan registry rows (crash between commits) are pruned only once the bastion proves the address is unkeyed. |
+| **F2** T8 jump readback spelling-sensitive/incomplete | `jump_spec_errors` compares the declared `cr-jump` to the rendered spec as an **allowlist**: capability set equality after normalizing case and the `CAP_` prefix (so `ALL`, `CAP_NET_ADMIN`, `net_admin` fail); `no-new-privileges`; no `unconfined` profiles; `net.ipv4.ip_forward=0`; exactly one read-only bind of the keys file; exact port; no privileged/host namespaces/devices/`volumes_from`. **New runtime check** `jump_hostconfig_errors` on `docker inspect .HostConfig` enforces the same rules against what Docker is actually running. |
+| **F3** nft readback counted drops | `nft_errors` now requires the listing to **equal** the rendered ruleset: one table; exactly the 3 chains with filter/hook/prio -10/policy; per chain, the exact ordered rule expressions; any other object (set, map, extra rule or chain) fails. The expected form was captured from a real `nft -f` + `nft -j list` (nftables 1.1.3), and that real listing passes. |
+| **F4** target privilege surface | `target_privilege_errors` (mirrors the IaC generator) runs pre-deploy in `training_compose` **and** in the guest readback. It rejects privileged, host `pid/ipc/userns/uts/cgroup/network_mode`, `devices`, `volumes`, `volumes_from`, `device_cgroup_rules`, any cap outside the generator's allowlist (normalized), and `unconfined` security profiles. |
+| **F6** non-persistent guest nftables | `infra/templates/access/worker/cr-access-nft.service` is now a **mandatory** template item (ops §5.4). It is enabled, runs before and is `RequiredBy` `docker.service` (a failed load ⇒ no containers), and has `RemainAfterExit`. The platform applies the ruleset by `systemctl restart` of that unit, not by an ad-hoc `nft -f`. Every training readback requires `UnitFileState=enabled`, `ActiveState=active`, `Before` ∋ `docker.service`, and the exact `ExecStart`. Missing ⇒ deploy refused and the VM cleaned up. Analysis workers have no ruleset file, so the unit's condition skips it there. |
+
+Not changed (informational items in the review): setting `CR_PVE_TRAINING_ENABLED=false` is still not a kill switch for
+running labs; host keys are TOFU; stdio pivots through the jump are possible by design; IPv6 is covered by the nft
+`inet` table, `ndp=0` and the DROP policies.
 
 ## TL;DR
 - New, explicit **training** deploy mode on the PVE backend. It gives a student real `ssh` into a jump container inside their own lab.
@@ -27,13 +47,13 @@ Plan: `~/.claude/plans/modular-toasting-gizmo.md` §4 / §security. Owner runboo
 | File | Change |
 |---|---|
 | `apps/api/app/deploy/backends/pve_access.py` (new) | `AccessSettings` (env, fail-closed `validate`), ephemeral ed25519 keys (`ssh-keygen`, temp dir, private key only in memory), durable IP leases (`pve_access_leases` in the shared reservation DB), jump/bastion `authorized_keys` renderers, `training_compose` (adds `cr-jump` + `cr-access` to an already analysis-normalized Compose), guest nftables ruleset, and pure checkers (`training_nic_errors`, `firewall_errors`, `compose_errors`, `nft_errors`). |
-| `apps/api/app/deploy/backends/proxmox.py` | `up(..., deploy_mode="analysis")`; training hooks inside `_up_locked` (each gated `if access is not None`); `training_preflight`; `_configure_training_network` (NIC + per-VM PVE firewall while the clone is stopped, then read-back); `_apply_guest_nft` (maps net0's MAC → guest iface, `nft -f`); **`isolation_report` training branch** (`_training_isolation_report`); reset gate branch; `down` revokes at the bastion **first**; `_sync_bastion` (full-file rewrite + atomic rename via QGA); lease release that never frees an IP while a worker might still hold it. `isolation_report` gained an optional `reservation_db` (the analysis branch ignores it; locked callers pass it to avoid self-deadlock). |
+| `apps/api/app/deploy/backends/proxmox.py` | `up(..., deploy_mode="analysis")`; training hooks inside `_up_locked` (each gated `if access is not None`); `training_preflight`; `_configure_training_network` (NIC + per-VM PVE firewall while the clone is stopped, then read-back); `_apply_guest_nft` (maps net0's MAC → guest iface, writes the ruleset, `systemctl restart cr-access-nft.service`); **`isolation_report` training branch** (`_training_isolation_report`); reset gate branch; `down` revokes at the bastion **first**; `_sync_bastion` (rewrites only this instance's `keys.d/<owner>.keys`: staging + `mv -f` + checksum readback; releases only addresses no key of any instance opens); `_farm_used_access_ips`; lease release that never frees an IP while a worker might still hold it. `isolation_report` gained an optional `reservation_db` (the analysis branch ignores it; locked callers pass it to avoid self-deadlock). |
 | `apps/api/app/deploy/pve_client.py` | Training-only guard branch `_guard_training_write` / `_training_get_allowed`. It is active only while the backend has attached **valid, enabled** `AccessSettings` to the client (`client.access`), and each write needs its own per-call proof. New client methods: `configure_training_nic`, `request_owned_firewall`, `verify_bastion`, `bastion_write`. Without `client.access` every training endpoint is refused by the unchanged analysis guard. One deliberate base-guard widening: **read-only** `GET` of `qemu/900002/config` and `status/current`, because the bastion will be a `cr-range` pool member and the *existing analysis preflight* reads every member's config (without this, creating the bastion would make analysis preflight fail closed). |
 | `apps/api/app/deploy/manager.py` | `do_up(..., deploy_mode="analysis")`. Training is Proxmox-only. The analysis `backend.up(...)` call is kept verbatim. The private key is popped out of the outcome **before** `record()` (never in the audit DB). It is returned once in the response, together with an `ssh_config` snippet when `CR_PVE_ACCESS_BASTION_HOST` is set, and only if the final state is verified `running`. |
 | `infra/templates/access/jump/` (new) | `cr-jump` image: Alpine 3.22 + openssh + basic tools; user `student` (key-only); fresh host key per instance (entrypoint); sshd: no root, no password, `AllowUsers student`, **all forwarding off**, `AuthorizedKeysFile /etc/cr-jump/authorized_keys` (bind-mounted read-only). |
-| `infra/templates/access/bastion/` (new) | Bastion `sshd_config` (no TTY, `ForceCommand /sbin/nologin`, `AllowTcpForwarding local`, `PermitListen none`, `AllowUsers cr`, keys only from `/etc/cr-bastion/authorized_keys`) + a local self-test Dockerfile. |
+| `infra/templates/access/bastion/` (new) | Bastion `sshd_config` (no TTY, `ForceCommand /sbin/nologin`, `AllowTcpForwarding local`, `PermitListen none`, `AllowUsers cr`, keys only via `AuthorizedKeysCommand cr-bastion-keys` = union of `/etc/cr-bastion/keys.d/*.keys`) + a local self-test Dockerfile. `infra/templates/access/worker/cr-access-nft.service` (mandatory template unit, F6). |
 | `infra/templates/access/selftest.sh` (new) | Local Docker-only OpenSSH policy test (no PVE). |
-| `apps/api/app/deploy/backends/test_training_access.py` (new) | 78 tests. |
+| `apps/api/app/deploy/backends/test_training_access.py` (new) | 86 tests (plus the reviewer's 16 in `test_training_access_review.py`). |
 
 No routers, UI, provisioning, TTL scheduler, or scoring were added (other workstreams).
 
@@ -66,8 +86,8 @@ student laptop ──ssh (key)──► bastion VM 900002  [LAN NIC: sshd :22 | 
    `training_compose` (adds `cr-jump` only).
 3. Clone → owner tags/description (adds `deploy_mode: "training"` and `access_ip`) → **while stopped**: `net0` + `ipconfig0`
    (no `gw`) → per-VM firewall options / ipset / one rule → read everything back (`training_nic_errors`, `firewall_errors`).
-4. Start → QGA → write Compose, env, the jump `authorized_keys`, and the nft file → **`nft -f` before `compose up`**.
-5. `compose up` → **training `isolation_report`** → snapshot → health → bastion `authorized_keys` rewrite (only now can
+4. Start → QGA → write Compose, env, the jump `authorized_keys`, and the nft file → **`systemctl restart cr-access-nft.service` before `compose up`**.
+5. `compose up` → **training `isolation_report`** → snapshot → health → this instance's bastion key file rewrite (only now can
    the key reach the lab) → return the private key once.
 
 Any failure after the clone goes through the existing owned-cleanup path. The lease is then released: the IP is freed only
@@ -88,8 +108,8 @@ config call. An unknown mode value fails. The training branch then requires **al
 | T4 | VM firewall options == `enable=1 policy_in=DROP policy_out=DROP ipfilter=1 macfilter=1 dhcp=0 ndp=0 radv=0`; rules == exactly one `IN ACCEPT tcp dport 2222 source <bastion> iface net0`; `ipfilter-net0` == only the lease IP | PVE firewall API |
 | T5 | Datacenter firewall `enable=1` (unreadable ⇒ fail) | `/cluster/firewall/options` |
 | T6 | VM running; the guest iface whose MAC == net0 MAC: **no default route**; holds exactly the lease IP | QGA `ip -j` |
-| T7 | `inet cr_access` table loaded with input/forward/output filter chains and drop rules naming the iface | QGA `nft -j` |
-| T8 | Compose: only `cr-jump` is on `cr-access`; it publishes exactly `<lease IP>:2222→22/tcp`; it drops ALL caps, holds none of NET_ADMIN/NET_RAW/SYS_ADMIN, and is not privileged; no other service publishes ports, uses `network_mode`, or is privileged | QGA `compose config` |
+| T7 | `inet cr_access` listing **equals** the rendered ruleset (table, 3 chains, prio/policy, exact ordered rules), and `cr-access-nft.service` is enabled + active + before `docker.service` with the exact `ExecStart` | QGA `nft -j`, `systemctl show` |
+| T8 | Compose **and runtime**: only `cr-jump` is on `cr-access`; `cr-jump` equals its allowlisted spec (normalized cap set, no-new-privileges, ip_forward=0, one read-only keys bind, exact port, no host namespaces/devices); every target passes the privilege allowlist (no ports, volumes, devices, host namespaces, extra caps, unconfined profiles) | QGA `compose config`, `docker inspect .HostConfig` |
 | T9 | Docker: every lab network bridge + `Internal` + `gateway_mode_ipv4=isolated` (same rule as analysis); `cr-access` is a non-internal bridge with masquerade **off**, named `cr-acc0`, whose **only** member container is `cr-demo-<scn>-cr-jump` | QGA `docker network inspect` |
 
 Gates: deploy (above), `reset` (`_training_reset_gate`: static T2–T4 before rollback; nft re-applied after start because
@@ -139,10 +159,10 @@ So the only new flows the training mode creates are: `student → bastion:22` (L
   access bridge. Layer 4 (hypervisor firewall on the bastion's access NIC: OUT tcp/2222 to the subnet only) is what
   bounds that; it is an ops item, not enforced by this code. Same class of risk for `cr-jump` sshd from a student's point
   of view (it would give container root, still inside layers 2–4).
-- **Boot window.** Between VM start and `nft -f` (seconds), layer 3 is absent. Layer 4 is already active (the firewall
-  is configured while the VM is stopped), and no container exists yet on first deploy. After `reset`, Compose
-  containers with `restart: unless-stopped` may start before nft is re-applied. Layer 4 still holds. Making nft
-  persistent in the template (systemd unit) would close this; it is listed in the ops doc as a template item.
+- **Boot window (closed by F6).** On first deploy, layer 3 is absent until the platform writes the ruleset and restarts
+  the unit, but no container exists yet and layer 4 is active. On any later boot, managed or not, the mandatory unit
+  loads layer 3 before `docker.service`, and Docker requires it. The remaining window is the guest's early boot before
+  Docker, when only the VM itself (whose own services sit behind layer 4's single 2222 rule) is up.
 - **Established sessions outlive revocation/expiry.** `expiry-time` and removing the key block *new* logins only. An open
   session ends when the worker is destroyed (teardown always destroys). Session TTL enforcement belongs to the
   provisioning workstream (auto-teardown).
@@ -150,12 +170,21 @@ So the only new flows the training mode creates are: `student → bastion:22` (L
   try a container escape. This is the same exposure the analysis attacker container already has. `cr-jump` is
   hardened more than `oss-attacker` is today.
 - **Cloud-init applying `ipconfig0` on the linked clone** and the template having `/usr/sbin/nft` + `/usr/sbin/ip` are
-  assumptions until the first live run. Both fail **closed** (T6/T7 or `nft -f` error → owned cleanup).
-- **One-bastion bottleneck / single file.** The bastion file is rewritten whole under the placement lock (source of truth
-  = lease table). A partial QGA write is avoided by staging + `mv -f`.
+  assumptions until the first live run, as are the presence of the mandatory unit and real `systemctl show` output. All fail **closed** (T6/T7 or unit restart error → owned cleanup).
+- **One bastion, one file per instance.** Each instance rewrites only its own file under its placement lock (source of
+  truth = its lease table), avoiding a partial QGA write by staging + `mv -f`, and confirming it by checksum. The farm-global
+  registry must really be shared (ops §6). Live farm evidence catches a misconfigured registry for addresses in use, but
+  not two instances allocating the same free address at the same instant.
 
 ## Verification (2026-12-04)
-- `pytest app ../../tests/unit` (from `apps/api`): **680 passed, 2 failed**. The 2 failures are pre-existing and
+- **Round 2 (after review):** `pytest app ../../tests/unit`: **704 passed, 2 failed** (the same 2 pre-existing fixture
+  failures). That is 602 pre-existing + 86 in `test_training_access.py` + **16/16 reviewer proof tests**. Real-tool
+  checks: the exact nft readback accepts the real `nft -j` listing and rejects it for a different IP; on a real
+  `docker compose create` of a training lab (Docker 29.5.2), `compose_errors` and `jump_hostconfig_errors` both return `[]`
+  (real `CapAdd` is `CAP_`-prefixed, keys bind in `Binds`); `systemd-analyze verify` passes for the unit; the
+  OpenSSH self-test is **12/12**, including two instances sharing the bastion (instance B's student authenticates
+  via the union file but `permitopen` refuses instance A's lab).
+- Round 1: `pytest app ../../tests/unit` (from `apps/api`): **680 passed, 2 failed**. The 2 failures are pre-existing and
   identical on the base commit: `test_local_compose_integration.py` (2 tests) get HTTP 422
   `inventory_plan_mismatch` from fixture data; this is not deploy code. Before the change: 602 passed / same 2 failed.
   `test_training_access.py`: 78 passed. It covers the training branch (one access NIC ok; **second NIC fails**; wrong

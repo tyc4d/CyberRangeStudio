@@ -596,8 +596,22 @@ class PveClient:
 
 _BASTION_VMID = 900002
 _IPFILTER_SET = "ipfilter-net0"
-BASTION_MOVE_COMMAND = ("/usr/bin/mv", "-f", "/etc/cr-bastion/authorized_keys.new",
-                        "/etc/cr-bastion/authorized_keys")
+_BASTION_KEYS_FILE_RE = re.compile(r"^/etc/cr-bastion/keys\.d/[a-f0-9]{32}\.keys$")
+
+
+def bastion_command_allowed(command: Any) -> bool:
+    """The only commands ever run on the bastion: install this instance's staged key file, read back its
+    checksum, and list every instance's keys (read-only) to prove which addresses are still keyed."""
+    from app.deploy.backends import pve_access
+    if not isinstance(command, (list, tuple)) or not all(isinstance(part, str) for part in command):
+        return False
+    command = tuple(command)
+    if command == pve_access.BASTION_KEYS_COMMAND:
+        return True
+    if (len(command) == 4 and command[:2] == ("/usr/bin/mv", "-f") and _BASTION_KEYS_FILE_RE.fullmatch(command[3])
+            and command[2] == command[3] + ".new"):
+        return True
+    return len(command) == 2 and command[0] == "/usr/bin/sha256sum" and bool(_BASTION_KEYS_FILE_RE.fullmatch(command[1]))
 
 
 def _training_access(client: Any) -> Any:
@@ -634,11 +648,13 @@ def _guard_training_write(client: Any, access: Any, method: str, path: str,
         if method != "POST" or getattr(client, "_bastion_proof", None) != _BASTION_VMID:
             raise PveError("bastion write requires fresh bastion ownership proof")
         if bastion.group(1) == "file-write":
-            if (set(data) != {"file", "content"} or data.get("file") != pve_access.BASTION_KEYS_STAGING
+            staged = str(data.get("file", ""))
+            if (set(data) != {"file", "content"} or not staged.endswith(".new")
+                    or not _BASTION_KEYS_FILE_RE.fullmatch(staged[:-4])
                     or not isinstance(data.get("content"), str) or len(data["content"]) > 61440):
-                raise PveError("bastion file-write is not the authorized_keys staging file")
-        elif set(data) != {"command"} or tuple(data.get("command") or ()) != BASTION_MOVE_COMMAND:
-            raise PveError("bastion exec is limited to the fixed authorized_keys rename")
+                raise PveError("bastion file-write is not an instance key staging file")
+        elif set(data) != {"command"} or not bastion_command_allowed(data.get("command")):
+            raise PveError("bastion exec is limited to the fixed key install/readback commands")
         return True
     match = re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/(900[1-9]\d{2})/(.+)", path)
     if not match:

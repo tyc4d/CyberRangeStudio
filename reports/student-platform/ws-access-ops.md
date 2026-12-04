@@ -114,10 +114,13 @@ qm create 900002 --name cr-bastion --pool cr-range --memory 512 --cores 1 \
 ```sh
 apt-get update && apt-get install -y openssh-server nftables qemu-guest-agent
 useradd -m -s /usr/sbin/nologin cr && usermod -p '*' cr          # 只用金鑰；沒有可用的 shell
-install -d -m 0755 -o root -g root /etc/cr-bastion
-install -m 0644 -o root -g root /dev/null /etc/cr-bastion/authorized_keys   # 平台會整份覆寫這個檔
+useradd -M -r -s /usr/sbin/nologin cr-keys                       # 只用來讀金鑰清單
+install -d -m 0755 -o root -g root /etc/cr-bastion /etc/cr-bastion/keys.d
+# 每個 API 執行個體只寫自己的 keys.d/<owner>.keys，彼此不會覆寫；sshd 讀取全部檔案的聯集。
+install -m 0755 -o root -g root infra/templates/access/bastion/cr-bastion-keys /usr/local/sbin/cr-bastion-keys
 # 把 repo 的 infra/templates/access/bastion/sshd_config 放到 /etc/ssh/sshd_config，
-# 並把 <BASTION_LAN_IP> 換成實際的區網位址（sshd 只聽區網那一側）
+# 並把 <BASTION_LAN_IP> 換成實際的區網位址（sshd 只聽區網那一側）。
+# 它用 AuthorizedKeysCommand 讀 keys.d；不要改回單一的 AuthorizedKeysFile。
 ssh-keygen -A && sshd -t
 echo 'net.ipv4.ip_forward=0' > /etc/sysctl.d/90-cr-bastion.conf && sysctl --system
 ```
@@ -168,20 +171,18 @@ pvesh create $F/rules --type out --action ACCEPT --iface net1 --proto tcp --dpor
    ```
 2. 範本內必須有 `/usr/sbin/nft`（nftables 套件）與 `/usr/sbin/ip`（iproute2）。
 3. cloud-init 要能套用 PVE 的 `ipconfig0`（靜態位址、沒有 gateway）。clone 後由 PVE 重新產生 cloud-init 磁碟。
-4. （建議）開機時套用連入過濾規則，關掉「開機到套用規則之間」的空窗：
+4. **（必要）開機時套用連入過濾規則的 systemd unit。** 沒有它，VM 只要在平台以外重新開機一次
+   （主機重開、當機、OOM），VM 內的過濾規則就會消失，直到這個實驗環境結束。
+   ```sh
+   install -m 0644 infra/templates/access/worker/cr-access-nft.service /etc/systemd/system/
+   systemctl daemon-reload && systemctl enable cr-access-nft.service
    ```
-   # /etc/systemd/system/cr-access-nft.service
-   [Unit]
-   Description=CyberRange training access filter
-   Before=docker.service
-   ConditionPathExists=/opt/cr-runtime/access/cr-access.nft
-   [Service]
-   Type=oneshot
-   ExecStart=/usr/sbin/nft -f /opt/cr-runtime/access/cr-access.nft
-   [Install]
-   WantedBy=multi-user.target
-   ```
-   第 2、3 項若缺，部署會失敗並自動清除，不會留下有網卡、卻沒有過濾的 VM。
+   - unit 在 `docker.service` 之前執行，並設為 docker 的必要條件：規則載入失敗時，容器不會啟動。
+   - 分析模式（零網卡）的 VM 沒有規則檔，unit 會自動略過，行為不變。
+   - 平台寫入規則後，用 `systemctl restart cr-access-nft.service` 套用。每次隔離檢查都會確認它
+     `enabled` 且 `active`，並且排在 `docker.service` 之前。缺少時一律拒絕部署並自動清除。
+
+第 2、3、4 項若缺，部署會失敗並自動清除，不會留下有網卡、卻沒有過濾的 VM。
 
 ## 6. API 端設定（Lead 處理）
 
@@ -193,7 +194,14 @@ CR_PVE_ACCESS_BASTION_IP=10.99.0.2
 CR_PVE_ACCESS_BASTION_HOST=<學員用來連跳板機的區網名稱或 IP>
 CR_PVE_ACCESS_JUMP_IMAGE=cr-jump:1
 CR_PVE_ACCESS_KEY_TTL_HOURS=8
+CR_PVE_ACCESS_REGISTRY=<絕對路徑，例如 /srv/cyberrange/access-ip-registry.sqlite3>
 ```
+
+- `CR_PVE_ACCESS_REGISTRY` 是**整個機房共用**的連入位址登記檔。**每一個**可能開啟連入模式的 API 執行個體
+  （不論用哪一個預約資料庫）都要指向同一個檔案；不在同一台主機時，要放在共用檔案系統上。
+- 除了登記檔，平台在配發位址前還會即時讀取兩項資料：`cr-range` 內所有工作 VM 已使用的位址，以及跳板機上
+  **所有**執行個體金鑰仍允許連線的位址。這兩類位址都不會再配發。因此即使登記檔設定錯誤，也不會把仍在使用、
+  或仍有舊金鑰指向的位址發給另一個實驗環境。
 
 `CR_PVE_TRAINING_ENABLED` 不設，或任一值不合法，連入模式就拒絕部署。分析模式不受這些設定影響。
 
@@ -219,5 +227,7 @@ print(json.dumps(ProxmoxBackend.from_env().training_preflight(), indent=1))"
   2. 在跳板機上要求 shell、轉接到其他目的地、轉接到 PVE 8006／22，都應被拒（對應 farm design J2）；
   3. 從 `cr-jump` 連跳板機、PVE、區網閘道、另一台工作 VM，應全部失敗；靶機仍然可以連到；
   4. 從靶機容器連 `cr-jump` 以外的任何位址，應全部失敗（與分析模式相同）。
-- 清除後確認：跳板機的 `authorized_keys` 已經沒有這把金鑰、舊私鑰連不上、`pve_access_leases` 是空的、
-  `cr-range` 回到 `[900000, 900002]`。
+- 重新開機測試：從 PVE 直接重開該工作 VM（不經平台），確認 `nft list table inet cr_access` 仍存在、
+  `cr-access-nft.service` 為 active，且第 3、4 項的結果不變。
+- 清除後確認：跳板機 `keys.d/<owner>.keys` 已經沒有這把金鑰、舊私鑰連不上、`pve_access_leases` 是空的、
+  登記檔中沒有這個位址、`cr-range` 回到 `[900000, 900002]`。

@@ -1,0 +1,9 @@
+#!/bin/sh
+# sshd AuthorizedKeysCommand for the bastion (root-owned, 0755). Prints the union of every API
+# instance's key file; each instance only ever rewrites its own /etc/cr-bastion/keys.d/<owner>.keys.
+# The platform also runs it (read-only) to prove which access addresses are still keyed.
+[ "${1:-}" = "cr" ] || exit 0
+for f in /etc/cr-bastion/keys.d/*.keys; do
+  [ -f "$f" ] && /bin/cat "$f"
+done
+exit 0

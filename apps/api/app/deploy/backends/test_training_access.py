@@ -4,7 +4,10 @@ No PVE, QGA, Docker or network calls: every PVE response and guest command is fa
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,7 +17,7 @@ import yaml
 from app.deploy.backends import proxmox, pve_access
 from app.deploy.backends.proxmox import OWNER, ProxmoxBackend, ProxmoxBackendError, _placement_lock
 from app.deploy.backends.pve_access import AccessError, AccessSettings
-from app.deploy.pve_client import BASTION_MOVE_COMMAND, PveClient, PveError, PveSettings
+from app.deploy.pve_client import PveClient, PveError, PveSettings
 
 SCENARIO = "train-scn"
 HOST = "worker"
@@ -24,7 +27,30 @@ IP = "10.99.0.3"
 MAC = "BC:24:11:AA:BB:CC"
 IFACE = "ens18"
 PROJECT = f"cr-demo-{SCENARIO}"
-ACCESS = AccessSettings(enabled=True, bridge="vmbr991", subnet="10.99.0.0/24", bastion_ip="10.99.0.2")
+# Farm-global IP registry shared by every "instance" in these tests; emptied before each test.
+REGISTRY = Path(tempfile.mkdtemp(prefix="cr-access-registry-")) / "registry.sqlite3"
+ACCESS = AccessSettings(enabled=True, bridge="vmbr991", subnet="10.99.0.0/24", bastion_ip="10.99.0.2",
+                        registry=str(REGISTRY))
+OWNER_A = "a" * 32
+JUMP_HOSTCONFIG = {
+    "Privileged": False, "CapDrop": ["ALL"],
+    "CapAdd": ["CAP_CHOWN", "CAP_SETUID", "CAP_SETGID", "CAP_SYS_CHROOT", "CAP_AUDIT_WRITE", "CAP_NET_BIND_SERVICE"],
+    "SecurityOpt": ["no-new-privileges:true"], "Sysctls": {"net.ipv4.ip_forward": "0"},
+    "PidMode": "", "IpcMode": "private", "UsernsMode": "", "UTSMode": "", "NetworkMode": f"cr-demo-train-scn-cr-access",
+    "Devices": [], "Binds": None,
+    "Mounts": [{"Type": "bind", "Source": "/opt/cr-runtime/access/authorized_keys",
+                "Target": "/etc/cr-jump/authorized_keys", "ReadOnly": True}],
+    "PortBindings": {"22/tcp": [{"HostIp": "10.99.0.3", "HostPort": "2222"}]},
+}
+UNIT_SHOW = ("UnitFileState=enabled\nActiveState=active\nBefore=docker.service network-pre.target shutdown.target\n"
+             "ExecStart={ path=/usr/sbin/nft ; argv[]=/usr/sbin/nft -f /opt/cr-runtime/access/cr-access.nft ; "
+             "ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_registry():
+    REGISTRY.unlink(missing_ok=True)
+    yield
 PUBKEY = "ssh-ed25519 " + "A" * 68
 LAB_OPTS = {"com.docker.network.bridge.gateway_mode_ipv4": "isolated"}
 
@@ -97,7 +123,7 @@ class FarmClient:
 
 
 def guest_compose_config(*, target_networks=None, web_ports=None, jump_caps=None, internal_lab=True,
-                         jump_ports=None):
+                         jump_ports=None, jump_extra=None):
     access_name = f"{PROJECT}-cr-access"
     return {
         "name": PROJECT,
@@ -109,7 +135,14 @@ def guest_compose_config(*, target_networks=None, web_ports=None, jump_caps=None
             "cr-jump": {"networks": {"cr-access": None, "external": None},
                         "ports": jump_ports if jump_ports is not None else
                         [{"mode": "ingress", "host_ip": IP, "target": 22, "published": "2222", "protocol": "tcp"}],
-                        "cap_drop": ["ALL"], "cap_add": jump_caps or ["CHOWN", "SETUID", "SETGID", "SYS_CHROOT"]},
+                        "cap_drop": ["ALL"],
+                        "cap_add": jump_caps or ["CHOWN", "SETUID", "SETGID", "SYS_CHROOT", "AUDIT_WRITE",
+                                                 "NET_BIND_SERVICE"],
+                        "security_opt": ["no-new-privileges:true"], "sysctls": {"net.ipv4.ip_forward": "0"},
+                        "volumes": [{"type": "bind", "source": "/opt/cr-runtime/access/authorized_keys",
+                                     "target": "/etc/cr-jump/authorized_keys", "read_only": True,
+                                     "bind": {"create_host_path": True}}],
+                        **(jump_extra or {})},
         },
         "networks": {
             "external": {"name": f"{PROJECT}-external", "internal": internal_lab, "driver_opts": dict(LAB_OPTS)},
@@ -121,15 +154,19 @@ def guest_compose_config(*, target_networks=None, web_ports=None, jump_caps=None
     }
 
 
-def nft_listing(iface=IFACE):
-    rows = [{"metainfo": {}}]
-    for chain in ("input", "forward", "output"):
-        rows.append({"chain": {"family": "inet", "table": "cr_access", "name": chain, "type": "filter",
-                               "hook": chain, "prio": -10, "policy": "accept"}})
-        rows.append({"rule": {"chain": chain, "expr": [
-            {"match": {"left": {"meta": {"key": "iifname"}}, "right": iface}}, {"drop": None}]}})
-    rows.append({"rule": {"chain": "forward", "expr": [
-        {"match": {"left": {"meta": {"key": "oifname"}}, "right": iface}}, {"drop": None}]}})
+def nft_listing(iface=IFACE, ip=IP):
+    """Shaped exactly like real `nft -j list table inet cr_access` output (nftables 1.1.3)."""
+    rows = [{"metainfo": {"version": "1.1.3", "json_schema_version": 1}},
+            {"table": {"family": "inet", "name": "cr_access", "handle": 9}}]
+    for handle, chain in enumerate(("input", "forward", "output"), start=1):
+        rows.append({"chain": {"family": "inet", "table": "cr_access", "name": chain, "handle": handle,
+                               "type": "filter", "hook": chain, "prio": -10, "policy": "accept"}})
+    handle = 10
+    for chain, exprs in pve_access.expected_nft_rules(iface, ip).items():
+        for expr in exprs:
+            rows.append({"rule": {"family": "inet", "table": "cr_access", "chain": chain, "handle": handle,
+                                  "expr": expr}})
+            handle += 1
     return json.dumps({"nftables": rows})
 
 
@@ -137,7 +174,9 @@ class Guest:
     """Answers the exact guest commands the training report issues."""
 
     def __init__(self, compose=None, *, default_routes=None, addresses=None, nft=None, access_members=None,
-                 lab_internal=True, links=None):
+                 lab_internal=True, links=None, unit=None, hostconfig=None):
+        self.unit = UNIT_SHOW if unit is None else unit
+        self.hostconfig = JUMP_HOSTCONFIG if hostconfig is None else hostconfig
         self.compose = compose or guest_compose_config()
         self.default_routes = default_routes if default_routes is not None else []
         self.addresses = addresses if addresses is not None else [{"ifname": IFACE, "addr_info": [{"local": IP}]}]
@@ -157,6 +196,10 @@ class Guest:
             return ok(self.default_routes)
         if command[:5] == ["/usr/sbin/ip", "-j", "-4", "addr", "show"]:
             return ok(self.addresses)
+        if command[:2] == ["/usr/bin/systemctl", "show"]:
+            return ok(self.unit)
+        if command[:3] == ["/usr/bin/docker", "inspect", "--format"]:
+            return ok(self.hostconfig)
         if command[0] == "/usr/sbin/nft":
             return {"exitcode": 1, "stdout": "", "stderr": "no table"} if self.nft is False else ok(self.nft or nft_listing())
         if "config" in command and command[0].endswith("docker"):
@@ -386,7 +429,7 @@ def test_analysis_client_refuses_every_training_endpoint():
         ("PUT", CONFIG, {"net0": "virtio,bridge=vmbr991,firewall=1", "ipconfig0": f"ip={IP}/24"}),
         ("PUT", f"{FW}/options", dict(pve_access.FIREWALL_OPTIONS)),
         ("POST", f"{FW}/rules", pve_access.firewall_rule(ACCESS)),
-        ("POST", f"{BASTION}/file-write", {"file": pve_access.BASTION_KEYS_STAGING, "content": "x"}),
+        ("POST", f"{BASTION}/file-write", {"file": pve_access.bastion_staging_file(OWNER_A), "content": "x"}),
         ("POST", f"/api2/json/nodes/pve4-bbf/qemu/{VMID}/agent/file-write",
          {"file": pve_access.JUMP_KEYS_GUEST, "content": "x"}),
     ]
@@ -446,18 +489,30 @@ def test_training_client_firewall_writes_are_exact_and_need_owner_proof():
             client._guard(method, path, {}, data)
 
 
-def test_bastion_writes_are_limited_to_the_keys_file_and_fixed_rename():
+def test_bastion_writes_are_limited_to_this_instances_key_file_and_fixed_commands():
     client = guard_client(ACCESS)
+    staged = pve_access.bastion_staging_file(OWNER_A)
+    final = pve_access.bastion_keys_file(OWNER_A)
     with pytest.raises(PveError, match="bastion ownership"):
-        client._guard("POST", f"{BASTION}/file-write", {}, {"file": pve_access.BASTION_KEYS_STAGING, "content": "x"})
+        client._guard("POST", f"{BASTION}/file-write", {}, {"file": staged, "content": "x"})
     client._bastion_proof = 900002
-    client._guard("POST", f"{BASTION}/file-write", {}, {"file": pve_access.BASTION_KEYS_STAGING, "content": "x"})
-    client._guard("POST", f"{BASTION}/exec", {}, {"command": list(BASTION_MOVE_COMMAND)})
-    for data in ({"file": "/etc/ssh/sshd_config", "content": "x"}, {"file": "/root/.ssh/authorized_keys", "content": "x"}):
+    client._guard("POST", f"{BASTION}/file-write", {}, {"file": staged, "content": "x"})
+    for command in (["/usr/bin/mv", "-f", staged, final], ["/usr/bin/sha256sum", final],
+                    list(pve_access.BASTION_KEYS_COMMAND)):
+        client._guard("POST", f"{BASTION}/exec", {}, {"command": command})
+    for data in ({"file": "/etc/ssh/sshd_config", "content": "x"}, {"file": "/root/.ssh/authorized_keys", "content": "x"},
+                 {"file": final, "content": "x"},                                   # never the live file directly
+                 {"file": "/etc/cr-bastion/keys.d/../../shadow.new", "content": "x"},
+                 {"file": "/etc/cr-bastion/keys.d/" + "A" * 32 + ".keys.new", "content": "x"}):
         with pytest.raises(PveError):
             client._guard("POST", f"{BASTION}/file-write", {}, data)
-    with pytest.raises(PveError):
-        client._guard("POST", f"{BASTION}/exec", {}, {"command": ["/bin/sh", "-c", "id"]})
+    for command in (["/bin/sh", "-c", "id"],
+                    ["/usr/bin/mv", "-f", pve_access.bastion_staging_file("b" * 32), final],   # other instance's file
+                    ["/usr/bin/mv", "-f", staged, "/etc/ssh/sshd_config"],
+                    ["/usr/bin/sha256sum", "/etc/shadow"],
+                    [*pve_access.BASTION_KEYS_COMMAND, "extra"]):
+        with pytest.raises(PveError):
+            client._guard("POST", f"{BASTION}/exec", {}, {"command": command})
     with pytest.raises(PveError):   # the bastion is never a worker: no start/stop/delete through any path
         client._guard("POST", "/api2/json/nodes/pve4-bbf/qemu/900002/status/stop", {}, {})
 
@@ -467,7 +522,7 @@ def test_bastion_writes_are_limited_to_the_keys_file_and_fixed_rename():
 @pytest.mark.parametrize("overrides", [
     {"bridge": "vmbr990"}, {"bridge": "vmbr0"}, {"bridge": "eth0"}, {"subnet": "8.8.8.0/24"},
     {"subnet": "10.0.0.0/8"}, {"bastion_ip": "10.98.0.2"}, {"bastion_ip": "10.99.0.0"},
-    {"jump_image": "x; rm -rf /"}, {"key_ttl_hours": 0},
+    {"jump_image": "x; rm -rf /"}, {"key_ttl_hours": 0}, {"registry": ""}, {"registry": "relative/reg.db"},
 ])
 def test_access_settings_fail_closed(overrides):
     with pytest.raises(AccessError):
@@ -497,7 +552,8 @@ def test_student_key_is_ephemeral_ed25519_and_renders_restricted_lines():
 
 def test_lease_allocation_is_unique_and_revoke_pending_keeps_the_address(tmp_path):
     key = pve_access.StudentKey(private_key="x", public_key=PUBKEY, fingerprint="SHA256:x")
-    small = AccessSettings(enabled=True, bridge="vmbr991", subnet="10.99.0.0/29", bastion_ip="10.99.0.2")
+    small = AccessSettings(enabled=True, bridge="vmbr991", subnet="10.99.0.0/29", bastion_ip="10.99.0.2",
+                           registry=str(REGISTRY))
     with _placement_lock(str(tmp_path / "r.db")) as db:
         first = pve_access.allocate_lease(db, small, vmid=900101, scenario_id="a", host_id="w", key=key)
         second = pve_access.allocate_lease(db, small, vmid=900102, scenario_id="b", host_id="w", key=key)
@@ -591,6 +647,7 @@ def deploy_backend(tmp_path, *, isolation_ok=True):
     backend._compose_ps = Mock(return_value={})
     backend._require_healthy_compose = Mock()
     backend._sync_bastion = Mock(side_effect=lambda *a: order.append("bastion"))
+    backend._farm_used_access_ips = Mock(return_value=set())
     backend._shutdown_and_destroy_owned = Mock(side_effect=lambda *a, **k: order.append("destroy"))
     return backend, order, written
 
@@ -700,7 +757,46 @@ def test_down_keeps_the_address_reserved_when_the_bastion_cannot_be_updated(tmp_
     assert [lease["state"] for lease in leases_in(tmp_path)] == ["revoke_pending"]
 
 
-def test_sync_bastion_writes_full_file_then_renames_and_drops_orphans(tmp_path):
+class BastionClient:
+    """Fake QGA on the bastion: a keys.d directory shared by every instance."""
+
+    def __init__(self, files=None, corrupt=False):
+        self.files = dict(files or {})
+        self.corrupt = corrupt
+        self.access = None
+        self.commands = []
+        self._out = {}
+
+    def bastion_write(self, path, *, data, purpose):
+        if path.endswith("/file-write"):
+            self.files[data["file"]] = data["content"]
+            return {"data": None}
+        command = data["command"]
+        self.commands.append(command)
+        if command[0] == "/usr/bin/mv":
+            self.files[command[3]] = self.files.pop(command[2])
+            out = ""
+        elif command[0] == "/usr/bin/sha256sum":
+            body = self.files[command[1]] + ("tampered" if self.corrupt else "")
+            out = f"{hashlib.sha256(body.encode()).hexdigest()}  {command[1]}\n"
+        else:
+            out = "".join(content for name, content in sorted(self.files.items()) if name.endswith(".keys"))
+        self._out[len(self._out) + 1] = out
+        return {"data": {"pid": len(self._out)}}
+
+    def request(self, method, path, params=None, **kwargs):
+        return {"data": {"exited": 1, "exitcode": 0, "out-data": self._out[params["pid"]]}}
+
+
+def sync_with(db_path, client):
+    backend = ProxmoxBackend(settings_for(db_path), client=client, access=ACCESS)
+    with _placement_lock(str(db_path)) as db:
+        backend._sync_bastion(db, ACCESS)
+        owner = pve_access.instance_owner(db)
+        return backend, owner, pve_access.leases(db)
+
+
+def test_sync_bastion_rewrites_only_this_instances_file_confirms_it_and_drops_orphans(tmp_path):
     db_path = tmp_path / "r.db"
     reserve_with_lease(db_path)
     with _placement_lock(str(db_path)) as db:     # an orphan lease whose worker was reaped elsewhere
@@ -708,19 +804,103 @@ def test_sync_bastion_writes_full_file_then_renames_and_drops_orphans(tmp_path):
                    (900150, "10.99.0.11", "gone", HOST, PUBKEY, "SHA256:y", "2099-01-01T00:00:00+00:00",
                     "active", "now"))
         db.commit()
-    client = Mock()
-    client.bastion_write.return_value = {"data": {"pid": 7}}
-    client.request.return_value = {"data": {"exited": 1, "exitcode": 0}}
-    backend = ProxmoxBackend(settings_for(db_path), client=client, access=ACCESS)
+    other = pve_access.bastion_keys_file("b" * 32)
+    other_line = f'restrict,port-forwarding,permitopen="10.99.0.40:2222" {PUBKEY} cr-lease-900170\n'
+    client = BastionClient({other: other_line})
+    _, owner, remaining = sync_with(db_path, client)
+    mine = client.files[pve_access.bastion_keys_file(owner)]
+    assert f'permitopen="{IP}:2222"' in mine and "10.99.0.11" not in mine
+    assert client.files[other] == other_line                       # never touches another instance's file
+    assert [command[0] for command in client.commands] == [
+        "/usr/bin/mv", "/usr/bin/sha256sum", "/usr/local/sbin/cr-bastion-keys"]
+    assert [lease["vmid"] for lease in remaining] == [VMID]        # orphan released only after confirmation
+
+
+def test_sync_bastion_keeps_the_address_when_the_readback_does_not_match(tmp_path):
+    db_path = tmp_path / "r.db"
+    reserve_with_lease(db_path)
     with _placement_lock(str(db_path)) as db:
-        backend._sync_bastion(db, ACCESS)
-        remaining = pve_access.leases(db)
-    staged = client.bastion_write.call_args_list[0]
-    assert staged.kwargs["data"]["file"] == pve_access.BASTION_KEYS_STAGING
-    content = staged.kwargs["data"]["content"]
-    assert f'permitopen="{IP}:2222"' in content and "10.99.0.11" not in content
-    assert client.bastion_write.call_args_list[1].kwargs["data"] == {"command": list(BASTION_MOVE_COMMAND)}
-    assert [lease["vmid"] for lease in remaining] == [VMID]
+        db.execute("INSERT INTO pve_access_leases VALUES(?,?,?,?,?,?,?,?,?)",
+                   (900150, "10.99.0.11", "gone", HOST, PUBKEY, "SHA256:y", "2099-01-01T00:00:00+00:00",
+                    "revoke_pending", "now"))
+        db.commit()
+    with pytest.raises(ProxmoxBackendError, match="readback"):
+        sync_with(db_path, BastionClient(corrupt=True))
+    assert sorted(lease["vmid"] for lease in leases_in(tmp_path)) == [VMID, 900150]
+
+
+def test_address_still_keyed_by_any_instance_is_not_released(tmp_path):
+    db_path = tmp_path / "r.db"
+    reserve_with_lease(db_path)
+    with _placement_lock(str(db_path)) as db:
+        db.execute("INSERT INTO pve_access_leases VALUES(?,?,?,?,?,?,?,?,?)",
+                   (900150, "10.99.0.11", "gone", HOST, PUBKEY, "SHA256:y", "2099-01-01T00:00:00+00:00",
+                    "revoke_pending", "now"))
+        db.commit()
+    stale = {pve_access.bastion_keys_file("c" * 32):
+             f'restrict,port-forwarding,permitopen="10.99.0.11:2222" {PUBKEY} cr-lease-900150\n'}
+    _, _, remaining = sync_with(db_path, BastionClient(stale))
+    assert sorted(lease["vmid"] for lease in remaining) == [VMID, 900150]
+
+
+def test_farm_evidence_excludes_live_worker_addresses_and_any_keyed_address(tmp_path):
+    client = BastionClient({pve_access.bastion_keys_file("c" * 32):
+                            f'restrict,port-forwarding,permitopen="10.99.0.20:2222" {PUBKEY} x\n'})
+    other_worker = training_config(description=training_description(access_ip="10.99.0.21"),
+                                   ipconfig0="ip=10.99.0.22/24")
+    configs = {900160: other_worker}
+
+    def request(method, path, params=None, **kwargs):
+        if path in {"/api2/json/nodes/pve4-bbf/qemu/900002/agent/exec-status"}:
+            return BastionClient.request(client, method, path, params=params)
+        if path == "/api2/json/pools/cr-range":
+            return {"data": {"members": [{"vmid": 900000}, {"vmid": 900002}, {"vmid": 900160}]}}
+        return {"data": configs[int(path.split("/")[-2])]}
+    client.request = request
+    backend = ProxmoxBackend(settings_for(tmp_path / "r.db"), client=client, access=ACCESS)
+    used = backend._farm_used_access_ips(ACCESS)
+    assert used == {"10.99.0.20", "10.99.0.21", "10.99.0.22"}
+    key = pve_access.StudentKey("x", PUBKEY, "SHA256:a")
+    with _placement_lock(str(tmp_path / "r.db")) as db:
+        lease = pve_access.allocate_lease(db, ACCESS, vmid=VMID, scenario_id=SCENARIO, host_id=HOST, key=key,
+                                          farm_used=used | {"10.99.0.3"})
+    assert lease["ip"] == "10.99.0.4"
+
+
+def test_registry_rows_are_pruned_only_once_the_bastion_no_longer_keys_them(tmp_path):
+    key = pve_access.StudentKey("x", PUBKEY, "SHA256:a")
+    with _placement_lock(str(tmp_path / "r.db")) as db:
+        lease = pve_access.allocate_lease(db, ACCESS, vmid=VMID, scenario_id=SCENARIO, host_id=HOST, key=key)
+        db.execute("DELETE FROM pve_access_leases")   # crash window: registry row without a local lease
+        db.commit(); db.execute("BEGIN EXCLUSIVE")
+        pve_access.prune_registry(db, ACCESS, confirmed_absent=set())
+        assert lease["ip"] in pve_access.registry_ips(ACCESS)
+        pve_access.prune_registry(db, ACCESS, confirmed_absent={lease["ip"]})
+        assert lease["ip"] not in pve_access.registry_ips(ACCESS)
+
+
+def test_delete_lease_refuses_an_active_lease_and_frees_the_registry_only_after_revoke(tmp_path):
+    key = pve_access.StudentKey("x", PUBKEY, "SHA256:a")
+    with _placement_lock(str(tmp_path / "r.db")) as db:
+        lease = pve_access.allocate_lease(db, ACCESS, vmid=VMID, scenario_id=SCENARIO, host_id=HOST, key=key)
+        pve_access.delete_lease(db, VMID, ACCESS)                 # active: no-op
+        assert pve_access.lease_for(db, VMID) and lease["ip"] in pve_access.registry_ips(ACCESS)
+        pve_access.mark_revoke_pending(db, VMID)
+        pve_access.delete_lease(db, VMID, ACCESS)
+        assert pve_access.lease_for(db, VMID) is None and pve_access.registry_ips(ACCESS) == {}
+
+
+def test_training_vmid_choice_skips_vmids_that_still_hold_a_lease(tmp_path):
+    backend, _, _ = deploy_backend(tmp_path)
+    with _placement_lock(str(tmp_path / "r.db")) as db:
+        pve_access.ensure_schema(db)
+        db.execute("INSERT INTO pve_access_leases VALUES(?,?,?,?,?,?,?,?,?)",
+                   (VMID, IP, "old", HOST, PUBKEY, "SHA256:old", "2099-01-01T00:00:00+00:00", "revoke_pending", "n"))
+        db.commit()
+    backend._next_vmid = Mock(return_value=VMID + 1)
+    result = backend.up(SCENARIO, source_compose(), host_id=HOST, deploy_mode="training")
+    assert backend._next_vmid.call_args.kwargs == {"exclude": {VMID}}
+    assert result["ok"] and result["vmid"] == VMID + 1 and result["access"]["access_ip"] != IP
 
 
 def test_manager_never_records_the_private_key(monkeypatch):
@@ -763,7 +943,7 @@ def test_analysis_preflight_can_read_but_never_write_the_bastion_pool_member():
     for method, path, data in (("POST", "/api2/json/nodes/pve4-bbf/qemu/900002/status/start", {}),
                                ("PUT", "/api2/json/nodes/pve4-bbf/qemu/900002/config", {"name": "x"}),
                                ("DELETE", "/api2/json/nodes/pve4-bbf/qemu/900002", {}),
-                               ("POST", f"{BASTION}/exec", {"command": list(BASTION_MOVE_COMMAND)})):
+                               ("POST", f"{BASTION}/exec", {"command": list(pve_access.BASTION_KEYS_COMMAND)})):
         with pytest.raises(PveError):
             client._guard(method, path, {}, data)
 

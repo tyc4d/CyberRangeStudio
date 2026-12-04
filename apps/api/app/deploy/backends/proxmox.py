@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 import yaml
 
-from app.deploy.pve_client import (BASTION_MOVE_COMMAND, PveClient, PveError, PveSettings, PROTECTED_VMIDS,
+from app.deploy.pve_client import (PveClient, PveError, PveSettings, PROTECTED_VMIDS,
                                    redact, redact_output)
 from app.deploy.backends.probe_supervisor import PROBE_SUPERVISOR_PATH, PROBE_SUPERVISOR_SCRIPT
 from app.deploy.backends import pve_access
@@ -735,7 +735,15 @@ class ProxmoxBackend:
             if not training_ready["ok"]:
                 return {"ok": False, "state": "preflight_failed", "preflight": ready,
                         "training_preflight": training_ready}
-        vmid = self._next_vmid()
+        if access is None:
+            vmid = self._next_vmid()
+        else:
+            leased_vmids = {lease["vmid"] for lease in pve_access.leases(reservation_db)}
+            vmid = self._next_vmid(exclude=leased_vmids)
+            if vmid in leased_vmids:
+                # Another (possibly unconfirmed-revoked) worker's lease: never released from here.
+                return {"ok": False, "state": "reservation_conflict", "vmid": vmid,
+                        "error": "candidate VMID still holds an access lease awaiting bastion confirmation"}
         if any(held["vmid"] == vmid for held in held_reservations):
             raise ProxmoxBackendError("candidate VMID already holds a durable reservation; manual reconciliation required")
         bridge_v1_before = self.bridge_v1_report()
@@ -758,6 +766,7 @@ class ProxmoxBackend:
                                  delete_intent="not_requested")
             generation_id = _reservation(reservation_db, vmid)["generation_id"]
         lease: dict[str, Any] | None = None
+        lease_created = False
         student_key: pve_access.StudentKey | None = None
         bastion_published = False
         description_fields: dict[str, Any] = {}
@@ -766,17 +775,20 @@ class ProxmoxBackend:
                 student_key = pve_access.generate_student_key(f"cr-lab-{vmid}")
                 if reservation_written:
                     lease = pve_access.allocate_lease(reservation_db, access, vmid=vmid, scenario_id=scenario_id,
-                                                      host_id=host_id, key=student_key)
+                                                      host_id=host_id, key=student_key,
+                                                      farm_used=self._farm_used_access_ips(access))
+                    lease_created = True
                 else:
                     lease = {"vmid": vmid, "ip": access.pool()[0], "state": "planned",
                              "expires_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat()}
                 compose_yaml, parsed_compose = pve_access.training_compose(parsed_compose, scenario_id,
                                                                            access, lease["ip"])
-            except AccessError as exc:
+            except (AccessError, PveError, ProxmoxBackendError) as exc:
                 if reservation_written:
                     _clear_reservation(reservation_db, scenario_id=scenario_id, host_id=host_id, vmid=vmid)
-                    self._release_lease(reservation_db, vmid, bastion_published=False)
-                return {"ok": False, "state": "failed", "vmid": vmid, "error": str(exc)}
+                    if lease_created:   # only ever the lease THIS call created
+                        self._release_lease(reservation_db, vmid, bastion_published=False)
+                return {"ok": False, "state": "failed", "vmid": vmid, "error": str(redact(str(exc)))}
             if len(compose_yaml.encode()) > 60_000:
                 raise ProxmoxBackendError("normalized Compose document exceeds the PVE guest-agent 60 KB write bound")
             digest = hashlib.sha256(compose_yaml.encode()).hexdigest()
@@ -1013,7 +1025,7 @@ class ProxmoxBackend:
                 result["recoverable_orphan"] = {"vmid": vmid, "scenario_id": scenario_id,
                                                  "host_id": host_id, "pending_name": pending_name,
                                                  "state": "requires_manual_reconciliation"}
-            if access is not None and reservation_written:
+            if access is not None and reservation_written and lease_created:
                 result["access_revocation"] = self._release_lease(reservation_db, vmid,
                                                                   bastion_published=bastion_published,
                                                                   access=access)
@@ -1373,10 +1385,12 @@ class ProxmoxBackend:
         except AccessError as exc:
             raise ProxmoxBackendError(str(exc)) from None
         self._guest_write(vmid, pve_access.NFT_GUEST, ruleset, scenario_id, host_id)
-        applied = self._guest_exec(vmid, ["/usr/sbin/nft", "-f", pve_access.NFT_GUEST],
+        # Applied through the template's mandatory boot unit (ordered before docker.service), so the
+        # same ruleset comes back on ANY reboot, managed or not. No unit => fail closed.
+        applied = self._guest_exec(vmid, ["/usr/bin/systemctl", "restart", pve_access.NFT_UNIT],
                                    scenario_id=scenario_id, host_id=host_id, timeout=30)
         if int(applied.get("exitcode", 1)) != 0:
-            raise ProxmoxBackendError("guest access filter (nftables) could not be applied")
+            raise ProxmoxBackendError(f"guest access filter unit {pve_access.NFT_UNIT} could not be applied")
         return iface
 
     def _training_reset_gate(self, reservation_db: sqlite3.Connection, config: Mapping[str, Any],
@@ -1470,8 +1484,21 @@ class ProxmoxBackend:
                 guest_errors.append("guest has a default route (or it is unreadable)")
             if int(addresses.get("exitcode", 1)) != 0 or assigned != [ip]:
                 guest_errors.append("guest access interface does not hold exactly the leased address")
-            guest_errors += (pve_access.nft_errors(nft.get("stdout", ""), iface)
+            guest_errors += (pve_access.nft_errors(nft.get("stdout", ""), iface, ip)
                              if int(nft.get("exitcode", 1)) == 0 else ["guest access filter is not loaded"])
+            unit = self._guest_exec(vmid, ["/usr/bin/systemctl", "show", pve_access.NFT_UNIT,
+                                           "--property=UnitFileState,ActiveState,Before,ExecStart"],
+                                    scenario_id=scenario_id, host_id=host_id, timeout=20)
+            guest_errors += (pve_access.nft_unit_errors(unit.get("stdout", ""))
+                             if int(unit.get("exitcode", 1)) == 0 else [f"{pve_access.NFT_UNIT} is unreadable"])
+            jump = self._guest_exec(vmid, ["/usr/bin/docker", "inspect", "--format", "{{json .HostConfig}}",
+                                           f"{_project_name(scenario_id)}-{pve_access.JUMP_SERVICE}"],
+                                    scenario_id=scenario_id, host_id=host_id, timeout=30)
+            try:
+                jump_hostconfig = json.loads(jump.get("stdout", "")) if int(jump.get("exitcode", 1)) == 0 else None
+            except (TypeError, ValueError):
+                jump_hostconfig = None
+            guest_errors += pve_access.jump_hostconfig_errors(jump_hostconfig, ip)
             # 4. Compose view: targets unchanged (internal + isolated, no ports); only cr-jump bridges.
             compose_config = self._guest_exec(
                 vmid, _compose_command(scenario_id, "config", "--format", "json"),
@@ -1527,41 +1554,74 @@ class ProxmoxBackend:
             details.append(str(redact(str(exc))))
             return report
 
-    def _bastion_exec_move(self) -> None:
+    def _bastion_exec(self, command: list[str], purpose: str, timeout: float = 30) -> str:
+        """Run one allowlisted bastion command via QGA; returns stdout or raises."""
         path = f"/api2/json/nodes/pve4-bbf/qemu/{pve_access.BASTION_VMID}/agent"
-        response = _data(self.client.bastion_write(f"{path}/exec",
-                                                   data={"command": list(BASTION_MOVE_COMMAND)},
-                                                   purpose="atomically install bastion authorized_keys"))
+        response = _data(self.client.bastion_write(f"{path}/exec", data={"command": list(command)},
+                                                   purpose=purpose))
         pid = int(response.get("pid", 0)) if isinstance(response, Mapping) else 0
         if pid <= 0:
-            raise ProxmoxBackendError("bastion key install did not start")
-        deadline = time.monotonic() + 30
+            raise ProxmoxBackendError(f"bastion command did not start: {purpose}")
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = _data(self.client.request("GET", f"{path}/exec-status", params={"pid": pid},
-                                               purpose="poll bastion key install"))
+                                               purpose=f"poll: {purpose}"))
             if isinstance(result, Mapping) and result.get("exited"):
                 if int(result.get("exitcode", 1)) != 0:
-                    raise ProxmoxBackendError("bastion key install failed")
-                return
+                    raise ProxmoxBackendError(f"bastion command failed: {purpose}")
+                return str(result.get("out-data", "") or "")
             time.sleep(self.settings.task_poll_interval)
-        raise ProxmoxBackendError("bastion key install exceeded timeout")
+        raise ProxmoxBackendError(f"bastion command exceeded timeout: {purpose}")
+
+    def _bastion_keyed_ips(self) -> set[str]:
+        """Every address ANY instance's bastion key file still permits (farm-global, read-only)."""
+        self.client.access = self.client.access or self._access
+        return pve_access.permitopen_ips(self._bastion_exec(list(pve_access.BASTION_KEYS_COMMAND),
+                                                            "list all bastion keys"))
+
+    def _farm_used_access_ips(self, access: AccessSettings) -> set[str]:
+        """Live farm evidence, independent of any one reservation DB: the access IP of every cr-range
+        worker (any instance) plus every address any bastion key still opens."""
+        used = set(self._bastion_keyed_ips())
+        pool = self._get("/api2/json/pools/cr-range")
+        for member in sorted(_pool_vmids(pool.get("members", []) if isinstance(pool, Mapping) else [])):
+            if member < 900100 or member in PROTECTED_VMIDS:
+                continue
+            config = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{member}/config")
+            access_ip = _description(config.get("description", "")).get("access_ip")
+            match = re.fullmatch(r"ip=(\d{1,3}(?:\.\d{1,3}){3})/\d{1,2}", str(config.get("ipconfig0", "")))
+            for candidate in (access_ip, match.group(1) if match else None):
+                if isinstance(candidate, str):
+                    used.add(candidate)
+        return used
 
     def _sync_bastion(self, reservation_db: sqlite3.Connection, access: AccessSettings) -> None:
-        """Rewrite the bastion's whole key file from the durable leases (single source of truth)."""
+        """Rewrite ONLY this instance's bastion key file, confirm it by checksum, then release exactly
+        the addresses that no bastion key of any instance still opens."""
         if self.settings.mode == "dry-run":
             return
+        owner = pve_access.instance_owner(reservation_db)
         reserved = {(row["vmid"], row["scenario_id"], row["host_id"]) for row in _reservations(reservation_db)}
         for lease in pve_access.leases(reservation_db):
             if lease["state"] == "active" and (lease["vmid"], lease["scenario_id"], lease["host_id"]) not in reserved:
                 pve_access.mark_revoke_pending(reservation_db, lease["vmid"])   # worker reaped elsewhere
-        content = pve_access.render_bastion_authorized_keys(pve_access.leases(reservation_db))
+        content = pve_access.render_bastion_authorized_keys(pve_access.leases(reservation_db), owner)
+        target = pve_access.bastion_keys_file(owner)
         self.client.bastion_write(f"/api2/json/nodes/pve4-bbf/qemu/{pve_access.BASTION_VMID}/agent/file-write",
-                                  data={"file": pve_access.BASTION_KEYS_STAGING, "content": content},
-                                  purpose="stage bastion authorized_keys")
-        self._bastion_exec_move()
+                                  data={"file": pve_access.bastion_staging_file(owner), "content": content},
+                                  purpose="stage this instance's bastion key file")
+        self._bastion_exec(["/usr/bin/mv", "-f", pve_access.bastion_staging_file(owner), target],
+                           "install this instance's bastion key file")
+        checksum = self._bastion_exec(["/usr/bin/sha256sum", target], "confirm bastion key file").split()
+        if not checksum or checksum[0] != hashlib.sha256(content.encode("utf-8")).hexdigest():
+            raise ProxmoxBackendError("bastion key file readback does not match; revocation not confirmed")
+        still_keyed = self._bastion_keyed_ips()
         for lease in pve_access.leases(reservation_db):
-            if lease["state"] == "revoke_pending" and not any(item[0] == lease["vmid"] for item in reserved):
-                pve_access.delete_lease(reservation_db, lease["vmid"])
+            if (lease["state"] == "revoke_pending" and not any(item[0] == lease["vmid"] for item in reserved)
+                    and lease["ip"] not in still_keyed):
+                pve_access.delete_lease(reservation_db, lease["vmid"], access)
+        pve_access.prune_registry(reservation_db, access,
+                                  confirmed_absent=set(access.pool()) - still_keyed)
 
     def _revoke_lease(self, reservation_db: sqlite3.Connection, vmid: int,
                       access: AccessSettings | None = None) -> dict[str, Any]:
@@ -1581,14 +1641,14 @@ class ProxmoxBackend:
         self._drop_lease_if_worker_gone(reservation_db, vmid, revocation)
         return revocation
 
-    @staticmethod
-    def _drop_lease_if_worker_gone(reservation_db: sqlite3.Connection, vmid: int,
+    def _drop_lease_if_worker_gone(self, reservation_db: sqlite3.Connection, vmid: int,
                                    revocation: dict[str, Any]) -> None:
-        # An address is reusable only when the bastion forgot the key AND no worker (reserved,
-        # possibly an orphan awaiting reconciliation) can still hold it on the access bridge.
-        if (revocation.get("bastion_synced") and _reservation(reservation_db, vmid) is None
+        # An address is reusable only when the bastion CONFIRMED it forgot the key AND no worker
+        # (reserved, possibly an orphan awaiting reconciliation) can still hold it on the bridge.
+        if (revocation.get("bastion_synced") and self._access is not None
+                and _reservation(reservation_db, vmid) is None
                 and pve_access.lease_for(reservation_db, vmid) is not None):
-            pve_access.delete_lease(reservation_db, vmid)
+            pve_access.delete_lease(reservation_db, vmid, self._access)
         revocation["lease_released"] = pve_access.lease_for(reservation_db, vmid) is None
 
     def _release_lease(self, reservation_db: sqlite3.Connection, vmid: int, *, bastion_published: bool,
@@ -1922,9 +1982,9 @@ class ProxmoxBackend:
             removed["access_revocation"] = self._finish_revocation(reservation_db, vmid, access_revocation)
         return removed
 
-    def _next_vmid(self) -> int:
+    def _next_vmid(self, exclude: set[int] | frozenset[int] = frozenset()) -> int:
         for vmid in range(900100, 901000):
-            if vmid in PROTECTED_VMIDS:
+            if vmid in PROTECTED_VMIDS or vmid in exclude:
                 continue
             try:
                 result = self._get("/api2/json/cluster/nextid", params={"vmid": vmid})

@@ -28,6 +28,7 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -42,8 +43,11 @@ ACCESS_DOCKER_BRIDGE = "cr-acc0"
 JUMP_USER = "student"
 # Approved farm design §4.5: the single bastion VM lives in our template sub-range.
 BASTION_VMID = 900002
-BASTION_KEYS_PATH = "/etc/cr-bastion/authorized_keys"
-BASTION_KEYS_STAGING = "/etc/cr-bastion/authorized_keys.new"
+# One key file PER API INSTANCE (reservation-DB owner token): instances never overwrite each other's keys.
+# sshd reads the union through AuthorizedKeysCommand (infra/templates/access/bastion/cr-bastion-keys).
+BASTION_KEYS_DIR = "/etc/cr-bastion/keys.d"
+BASTION_KEYS_COMMAND = ("/usr/local/sbin/cr-bastion-keys", "cr")
+NFT_UNIT = "cr-access-nft.service"
 JUMP_KEYS_GUEST = "/opt/cr-runtime/access/authorized_keys"
 NFT_GUEST = "/opt/cr-runtime/access/cr-access.nft"
 TRAINING_GUEST_FILES = frozenset({JUMP_KEYS_GUEST, NFT_GUEST})
@@ -59,6 +63,34 @@ _BRIDGE_RE = re.compile(r"^vmbr\d{1,4}$")
 _IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}(?::[A-Za-z0-9._-]{1,64})?(?:@sha256:[a-f0-9]{64})?$")
 _PUBKEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]{68}$")
 _IFACE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,15}$")
+OWNER_RE = re.compile(r"^[a-f0-9]{32}$")
+# cr-jump runtime allowlist (must equal the rendered spec; see training_compose).
+JUMP_CAP_ADD = frozenset({"CHOWN", "SETUID", "SETGID", "SYS_CHROOT", "AUDIT_WRITE", "NET_BIND_SERVICE"})
+JUMP_KEYS_TARGET = "/etc/cr-jump/authorized_keys"
+# Targets may add only what the IaC generator allows (app/iac/generator.py _ALLOWED_CAP_ADD).
+TARGET_CAP_ADD = frozenset({"NET_BIND_SERVICE", "CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER"})
+_HOST_NAMESPACE_KEYS = ("network_mode", "pid", "ipc", "userns_mode", "uts", "cgroup")
+
+
+def bastion_keys_file(owner: str) -> str:
+    if not OWNER_RE.fullmatch(owner or ""):
+        raise AccessError("invalid reservation owner token")
+    return f"{BASTION_KEYS_DIR}/{owner}.keys"
+
+
+def bastion_staging_file(owner: str) -> str:
+    return bastion_keys_file(owner) + ".new"
+
+
+def normalize_caps(values: Any) -> set[str]:
+    """Docker accepts NET_ADMIN, net_admin, CAP_NET_ADMIN and ALL; compare one canonical spelling."""
+    if not isinstance(values, (list, tuple)):
+        return set() if values in (None, "") else {"<invalid>"}
+    caps = set()
+    for value in values:
+        name = str(value).strip().upper()
+        caps.add(name[4:] if name.startswith("CAP_") else name)
+    return caps
 
 
 class AccessError(RuntimeError):
@@ -74,6 +106,8 @@ class AccessSettings:
     jump_image: str = "cr-jump:1"
     key_ttl_hours: int = 8
     attacker_service: str = "attacker"
+    # Farm-global access-IP registry (SQLite), shared by EVERY API instance that may enable training.
+    registry: str = ""
 
     @classmethod
     def from_env(cls) -> "AccessSettings":
@@ -83,7 +117,8 @@ class AccessSettings:
                    bastion_ip=os.getenv("CR_PVE_ACCESS_BASTION_IP", ""),
                    jump_image=os.getenv("CR_PVE_ACCESS_JUMP_IMAGE", "cr-jump:1"),
                    key_ttl_hours=int(os.getenv("CR_PVE_ACCESS_KEY_TTL_HOURS", "8")),
-                   attacker_service=os.getenv("CR_PVE_ACCESS_ATTACKER_SERVICE", "attacker"))
+                   attacker_service=os.getenv("CR_PVE_ACCESS_ATTACKER_SERVICE", "attacker"),
+                   registry=os.getenv("CR_PVE_ACCESS_REGISTRY", ""))
 
     @property
     def network(self) -> ipaddress.IPv4Network:
@@ -111,6 +146,9 @@ class AccessSettings:
             raise AccessError("CR_PVE_ACCESS_KEY_TTL_HOURS must be 1-72")
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", self.attacker_service or ""):
             raise AccessError("CR_PVE_ACCESS_ATTACKER_SERVICE is invalid")
+        if not self.registry or not os.path.isabs(self.registry):
+            raise AccessError("CR_PVE_ACCESS_REGISTRY must be the absolute path of the farm-global access-IP "
+                              "registry shared by every API instance")
 
     def pool(self) -> list[str]:
         """Worker addresses: every host except .1 (reserved) and the bastion."""
@@ -160,9 +198,9 @@ def render_jump_authorized_keys(public_key: str, expires_at: str, vmid: int) -> 
     return f'restrict,pty,expiry-time="{_expiry(expires_at)}" {public_key} cr-lease-{int(vmid)}\n'
 
 
-def render_bastion_authorized_keys(leases: list[Mapping[str, Any]]) -> str:
-    """One line per active lease; each key may only open a TCP channel to its own jump box."""
-    lines = ["# managed by CyberRange; rewritten in full on every change\n"]
+def render_bastion_authorized_keys(leases: list[Mapping[str, Any]], owner: str = "") -> str:
+    """One line per active lease of ONE instance; each key may only open a channel to its own jump box."""
+    lines = [f"# managed by CyberRange instance {owner or '-'}; this instance rewrites only this file\n"]
     for lease in sorted(leases, key=lambda item: int(item["vmid"])):
         if lease.get("state") != "active":
             continue
@@ -173,6 +211,17 @@ def render_bastion_authorized_keys(leases: list[Mapping[str, Any]]) -> str:
                      f'expiry-time="{_expiry(lease["expires_at"])}" {lease["public_key"]} '
                      f'cr-lease-{int(lease["vmid"])}\n')
     return "".join(lines)
+
+
+def permitopen_ips(text: str) -> set[str]:
+    """Every address any bastion key (of any instance) may still open; these are never re-leased."""
+    found = set()
+    for match in re.finditer(r'permitopen="(\d{1,3}(?:\.\d{1,3}){3}):\d+"', text or ""):
+        try:
+            found.add(str(ipaddress.IPv4Address(match.group(1))))
+        except ValueError:
+            continue
+    return found
 
 
 def client_ssh_config(*, bastion_host: str, access_ip: str, vmid: int) -> str:
@@ -218,27 +267,85 @@ def lease_for(connection: sqlite3.Connection, vmid: int) -> dict[str, Any] | Non
     return next((lease for lease in leases(connection) if lease["vmid"] == vmid), None)
 
 
+def instance_owner(connection: sqlite3.Connection) -> str:
+    row = connection.execute("SELECT value FROM pve_backend_meta WHERE key='reservation_owner'").fetchone()
+    if row is None or not OWNER_RE.fullmatch(str(row[0])):
+        raise AccessError("reservation database owner token is missing or invalid")
+    return str(row[0])
+
+
+@contextmanager
+def _registry(settings: AccessSettings):
+    """Farm-global IP registry, always locked AFTER the instance's reservation DB (no lock cycle)."""
+    path = Path(settings.registry)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path, timeout=60, isolation_level=None)
+    try:
+        connection.execute("PRAGMA busy_timeout=60000")
+        connection.execute("BEGIN EXCLUSIVE")
+        connection.execute("CREATE TABLE IF NOT EXISTS access_ip_registry (ip TEXT PRIMARY KEY, "
+                           "owner TEXT NOT NULL, vmid INTEGER NOT NULL, updated_at TEXT NOT NULL)")
+        yield connection
+        connection.commit()
+    finally:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        connection.close()
+
+
+def registry_ips(settings: AccessSettings) -> dict[str, tuple[str, int]]:
+    with _registry(settings) as registry:
+        return {row[0]: (row[1], int(row[2]))
+                for row in registry.execute("SELECT ip, owner, vmid FROM access_ip_registry").fetchall()}
+
+
 def allocate_lease(connection: sqlite3.Connection, settings: AccessSettings, *, vmid: int,
-                   scenario_id: str, host_id: str, key: StudentKey) -> dict[str, Any]:
-    """Durably reserve one access IP. revoke_pending rows keep their IP until the bastion forgets them."""
+                   scenario_id: str, host_id: str, key: StudentKey,
+                   farm_used: set[str] | frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Durably reserve one access IP, unique across the whole farm.
+
+    An address is unavailable while ANY instance's registry entry, ANY local lease (active or
+    revoke_pending) or ANY live farm evidence (a worker's access_ip, a bastion permitopen of any
+    instance) names it. It becomes available only after delete_lease, i.e. after the bastion confirmed.
+    """
     ensure_schema(connection)
     if lease_for(connection, vmid) is not None:
         raise AccessError("worker VMID already holds an access lease; reconcile before reuse")
-    used = {lease["ip"] for lease in leases(connection)}
-    free = [ip for ip in settings.pool() if ip not in used]
-    if not free:
-        raise AccessError("access IP pool is exhausted")
+    owner = instance_owner(connection)
     now = datetime.now(timezone.utc)
-    lease = {"vmid": vmid, "ip": free[0], "scenario_id": scenario_id, "host_id": host_id,
+    with _registry(settings) as registry:
+        used = {row[0] for row in registry.execute("SELECT ip FROM access_ip_registry").fetchall()}
+        used |= {lease["ip"] for lease in leases(connection)} | set(farm_used)
+        free = [ip for ip in settings.pool() if ip not in used]
+        if not free:
+            raise AccessError("access IP pool is exhausted")
+        ip = free[0]
+        registry.execute("INSERT INTO access_ip_registry(ip, owner, vmid, updated_at) VALUES(?,?,?,?)",
+                         (ip, owner, vmid, now.isoformat()))
+    # Registry committed FIRST: a crash before the local row leaves the address held farm-wide (an
+    # orphan registry row that prune_registry frees once proven unused), never handed out twice.
+    lease = {"vmid": vmid, "ip": ip, "scenario_id": scenario_id, "host_id": host_id,
              "public_key": key.public_key, "fingerprint": key.fingerprint,
              "expires_at": (now + timedelta(hours=settings.key_ttl_hours)).replace(microsecond=0).isoformat(),
              "state": "active"}
     connection.execute("INSERT INTO pve_access_leases(vmid, ip, scenario_id, host_id, public_key, "
                        "fingerprint, expires_at, state, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                       (vmid, lease["ip"], scenario_id, host_id, key.public_key, key.fingerprint,
+                       (vmid, ip, scenario_id, host_id, key.public_key, key.fingerprint,
                         lease["expires_at"], "active", now.isoformat()))
     _commit(connection)
     return lease
+
+
+def prune_registry(connection: sqlite3.Connection, settings: AccessSettings, *,
+                   confirmed_absent: set[str]) -> None:
+    """Free this instance's registry rows that have no local lease AND whose address the bastion
+    confirmed holds no key (confirmed_absent = pool minus every permitopen of every instance)."""
+    owner = instance_owner(connection)
+    local = {lease["ip"] for lease in leases(connection)}
+    with _registry(settings) as registry:
+        for ip, in registry.execute("SELECT ip FROM access_ip_registry WHERE owner=?", (owner,)).fetchall():
+            if ip not in local and ip in confirmed_absent:
+                registry.execute("DELETE FROM access_ip_registry WHERE ip=? AND owner=?", (ip, owner))
 
 
 def mark_revoke_pending(connection: sqlite3.Connection, vmid: int) -> None:
@@ -247,9 +354,17 @@ def mark_revoke_pending(connection: sqlite3.Connection, vmid: int) -> None:
     _commit(connection)
 
 
-def delete_lease(connection: sqlite3.Connection, vmid: int) -> None:
-    connection.execute("DELETE FROM pve_access_leases WHERE vmid=? AND state='revoke_pending'", (vmid,))
-    _commit(connection)
+def delete_lease(connection: sqlite3.Connection, vmid: int, settings: AccessSettings) -> None:
+    """Only for a revoke_pending lease whose bastion removal was CONFIRMED (or never published)."""
+    lease = lease_for(connection, vmid)
+    if lease is None or lease["state"] != "revoke_pending":
+        return
+    owner = instance_owner(connection)
+    with _registry(settings) as registry:
+        connection.execute("DELETE FROM pve_access_leases WHERE vmid=? AND state='revoke_pending'", (vmid,))
+        registry.execute("DELETE FROM access_ip_registry WHERE ip=? AND owner=? AND vmid=?",
+                         (lease["ip"], owner, vmid))
+        _commit(connection)
 
 
 # --------------------------------------------------------------------------- PVE config values
@@ -345,6 +460,9 @@ def training_compose(parsed: Mapping[str, Any], scenario_id: str, settings: Acce
     for name, service in services.items():
         if service.get("ports") or service.get("network_mode"):
             raise AccessError(f"scenario service {name} must not publish ports in training mode")
+        problems = target_privilege_errors(name, service)
+        if problems:
+            raise AccessError("; ".join(problems))
     for name, network in networks.items():
         if network.get("internal") is not True or (network.get("driver_opts") or {}).get(ISOLATED_OPT) != "isolated":
             raise AccessError(f"scenario network {name} is not internal + isolated")
@@ -404,30 +522,235 @@ def render_guest_nft(iface: str, ip: str) -> str:
         f"}}\n")
 
 
-def nft_errors(ruleset_json: str, iface: str) -> list[str]:
-    """Read back `nft -j list table inet cr_access`: three base chains hooked at the expected points."""
+def expected_nft_rules(iface: str, ip: str) -> dict[str, list[list[dict[str, Any]]]]:
+    """The exact `nft -j` rule expressions render_guest_nft produces (nftables 1.1.x JSON schema 1).
+
+    Captured from a real `nft -f` + `nft -j list table` of the rendered ruleset; any other rule,
+    order, chain, set or policy in the table fails the readback (fail closed on drift)."""
+    def meta(key: str, right: Any) -> dict[str, Any]:
+        return {"match": {"op": "==", "left": {"meta": {"key": key}}, "right": right}}
+    established = {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}}
+    both = {"set": [iface, ACCESS_DOCKER_BRIDGE]}
+    return {
+        "input": [[meta("iifname", both), established, {"accept": None}],
+                  [meta("iifname", both), {"drop": None}]],
+        "forward": [[meta("iifname", iface), meta("oifname", ACCESS_DOCKER_BRIDGE),
+                     {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}},
+                     {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
+                     {"match": {"op": "==", "left": {"ct": {"key": "ip daddr", "dir": "original"}},
+                                "right": str(ipaddress.IPv4Address(ip))}},
+                     {"match": {"op": "==", "left": {"ct": {"key": "proto-dst", "dir": "original"}},
+                                "right": ACCESS_SSH_PORT}},
+                     {"accept": None}],
+                    [meta("iifname", iface), {"drop": None}],
+                    [meta("oifname", iface), established, {"accept": None}],
+                    [meta("oifname", iface), {"drop": None}]],
+        "output": [[meta("oifname", iface), established, {"accept": None}],
+                   [meta("oifname", iface), {"drop": None}]],
+    }
+
+
+def nft_errors(ruleset_json: str, iface: str, ip: str | None = None) -> list[str]:
+    """Read back `nft -j list table inet cr_access` and require it to EQUAL the rendered ruleset.
+
+    The isolation report always passes the leased `ip`. Without it, the structure is still compared
+    exactly, using the address found in the listing's DNAT rule."""
     try:
         items = json.loads(ruleset_json).get("nftables", [])
+        if not isinstance(items, list):
+            raise ValueError
     except (TypeError, ValueError, AttributeError):
         return ["guest access nftables table is unreadable"]
-    chains = {item["chain"]["name"]: item["chain"] for item in items
-              if isinstance(item, dict) and isinstance(item.get("chain"), dict)
-              and item["chain"].get("table") == NFT_TABLE}
+    chains: dict[str, Any] = {}
+    rules: dict[str, list[Any]] = {}
+    tables = 0
+    for item in items:
+        if not isinstance(item, dict) or len(item) != 1:
+            return ["guest access nftables listing has an unexpected object"]
+        kind, body = next(iter(item.items()))
+        if kind == "metainfo":
+            continue
+        if not isinstance(body, dict):
+            return ["guest access nftables listing has an unexpected object"]
+        if kind == "table" and body.get("family") == "inet" and body.get("name") == NFT_TABLE:
+            tables += 1
+        elif kind == "chain" and body.get("table") == NFT_TABLE:
+            chains[str(body.get("name"))] = body
+        elif kind == "rule" and body.get("table", NFT_TABLE) == NFT_TABLE:
+            rules.setdefault(str(body.get("chain")), []).append(body.get("expr"))
+        else:
+            return [f"guest access nftables table holds an unexpected {kind}"]
     errors = []
-    for name in ("input", "forward", "output"):
-        chain = chains.get(name)
-        if not chain or chain.get("hook") != name or chain.get("type") != "filter":
-            errors.append(f"guest access nftables chain {name} is missing")
-    drops = [item["rule"] for item in items if isinstance(item, dict) and isinstance(item.get("rule"), dict)
-             and any("drop" in expr for expr in item["rule"].get("expr", []) if isinstance(expr, dict))]
-    text = json.dumps(drops)
-    if len(drops) < 4 or f'"{iface}"' not in text:
-        errors.append("guest access nftables drop rules for the access interface are missing")
+    if tables != 1:
+        errors.append("guest access nftables table is missing")
+    if set(chains) != {"input", "forward", "output"}:
+        errors.append("guest access nftables chains are not exactly input/forward/output")
+    for name, chain in chains.items():
+        if (chain.get("type") != "filter" or chain.get("hook") != name or chain.get("prio") != -10
+                or chain.get("policy") != "accept" or chain.get("family") != "inet"):
+            errors.append(f"guest access nftables chain {name} has the wrong hook, priority or policy")
+    if ip is None:
+        found = re.search(r'"key": "ip daddr", "dir": "original"\}\}, "right": "([0-9.]+)"',
+                          json.dumps(rules.get("forward", []), sort_keys=False))
+        try:
+            ip = str(ipaddress.IPv4Address(found.group(1))) if found else ""
+        except ValueError:
+            ip = ""
+        if not ip:
+            return errors + ["guest access nftables DNAT rule is missing"]
+    expected = expected_nft_rules(iface, ip)
+    canonical = lambda value: json.dumps(value, sort_keys=True)
+    if {name: [canonical(rule) for rule in rules.get(name, [])] for name in set(expected) | set(rules)} != \
+            {name: [canonical(rule) for rule in expected.get(name, [])] for name in set(expected) | set(rules)}:
+        errors.append("guest access nftables rules differ from the rendered ruleset")
+    return errors
+
+
+def nft_unit_errors(show_output: str) -> list[str]:
+    """`systemctl show cr-access-nft.service`: the boot-time unit re-applies layer 3 before Docker."""
+    props: dict[str, str] = {}
+    for line in str(show_output or "").splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            props[key.strip()] = value.strip()
+    errors = []
+    if props.get("UnitFileState") != "enabled":
+        errors.append(f"{NFT_UNIT} is not enabled (template must ship it; see ws-access-ops.md §5)")
+    if props.get("ActiveState") != "active":
+        errors.append(f"{NFT_UNIT} is not active")
+    if "docker.service" not in props.get("Before", "").split():
+        errors.append(f"{NFT_UNIT} is not ordered before docker.service")
+    if f"argv[]=/usr/sbin/nft -f {NFT_GUEST} " not in props.get("ExecStart", "") + " ":
+        errors.append(f"{NFT_UNIT} does not apply {NFT_GUEST}")
+    return errors
+
+
+def _flag(value: Any) -> bool:
+    return value is True or str(value).strip().lower() in {"1", "true", "yes"}
+
+
+def _no_new_privileges(options: Any) -> bool:
+    values = [str(item).strip().lower().replace("=", ":") for item in options] if isinstance(options, list) else []
+    return any(item in {"no-new-privileges", "no-new-privileges:true"} for item in values)
+
+
+def _unconfined(options: Any) -> bool:
+    return isinstance(options, list) and any("unconfined" in str(item).lower() for item in options)
+
+
+def _sysctl(sysctls: Any, key: str) -> str | None:
+    if isinstance(sysctls, Mapping):
+        value = sysctls.get(key)
+        return None if value is None else str(value)
+    if isinstance(sysctls, list):
+        for item in sysctls:
+            name, sep, value = str(item).partition("=")
+            if sep and name.strip() == key:
+                return value.strip()
+    return None
+
+
+def _host_namespace(service: Mapping[str, Any]) -> list[str]:
+    return [key for key in _HOST_NAMESPACE_KEYS if service.get(key) not in (None, "", "private")]
+
+
+def target_privilege_errors(name: str, service: Any) -> list[str]:
+    """A target that could reach VM root (and so remove layers 1-3) is refused in training mode.
+    Mirrors the IaC generator's rules, re-applied here because ProxmoxBackend.up trusts its input."""
+    if not isinstance(service, Mapping):
+        return [f"target service {name} is not a mapping"]
+    errors = []
+    if _flag(service.get("privileged")):
+        errors.append(f"target service {name} is privileged")
+    for key in _host_namespace(service):
+        errors.append(f"target service {name} sets {key}")
+    for key in ("devices", "volumes", "volumes_from", "device_cgroup_rules"):
+        if service.get(key):
+            errors.append(f"target service {name} sets {key}")
+    caps = normalize_caps(service.get("cap_add"))
+    if not caps <= TARGET_CAP_ADD:
+        errors.append(f"target service {name} adds capabilities outside the allowed set: {sorted(caps - TARGET_CAP_ADD)}")
+    if _unconfined(service.get("security_opt")):
+        errors.append(f"target service {name} disables a security profile")
+    return errors
+
+
+def _jump_volume_ok(volumes: Any) -> bool:
+    if not isinstance(volumes, list) or len(volumes) != 1:
+        return False
+    volume = volumes[0]
+    if isinstance(volume, str):
+        return volume == f"{JUMP_KEYS_GUEST}:{JUMP_KEYS_TARGET}:ro"
+    return (isinstance(volume, Mapping) and volume.get("type") == "bind" and volume.get("source") == JUMP_KEYS_GUEST
+            and volume.get("target") == JUMP_KEYS_TARGET and volume.get("read_only") is True)
+
+
+def jump_spec_errors(service: Any, ip: str) -> list[str]:
+    """cr-jump declaration (`docker compose config`) must equal the rendered spec (allowlist)."""
+    if not isinstance(service, Mapping):
+        return ["cr-jump service is unreadable"]
+    errors = []
+    attached = service.get("networks")
+    if ACCESS_NETWORK not in set(attached if isinstance(attached, (list, dict)) else []):
+        errors.append("cr-jump is not attached to the access network")
+    ports = service.get("ports") or []
+    published = [(str(p.get("host_ip")), str(p.get("published")), int(p.get("target", 0)), p.get("protocol", "tcp"))
+                 for p in ports if isinstance(p, Mapping)]
+    if published != [(ip, str(ACCESS_SSH_PORT), 22, "tcp")] or len(published) != len(ports):
+        errors.append("cr-jump must publish exactly <access IP>:2222 -> 22/tcp")
+    if "ALL" not in normalize_caps(service.get("cap_drop")):
+        errors.append("cr-jump must drop all capabilities")
+    if normalize_caps(service.get("cap_add")) != JUMP_CAP_ADD:
+        errors.append("cr-jump capabilities differ from the allowlist (no ALL/NET_ADMIN/NET_RAW/SYS_ADMIN)")
+    if not _no_new_privileges(service.get("security_opt")) or _unconfined(service.get("security_opt")):
+        errors.append("cr-jump must run with no-new-privileges and its default security profiles")
+    if _sysctl(service.get("sysctls"), "net.ipv4.ip_forward") != "0":
+        errors.append("cr-jump must run with net.ipv4.ip_forward=0")
+    if not _jump_volume_ok(service.get("volumes")):
+        errors.append("cr-jump must mount only its authorized_keys file, read-only")
+    if _flag(service.get("privileged")) or _host_namespace(service) or service.get("devices") \
+            or service.get("volumes_from"):
+        errors.append("cr-jump must not be privileged or share host namespaces/devices")
+    return errors
+
+
+def jump_hostconfig_errors(hostconfig: Any, ip: str) -> list[str]:
+    """cr-jump RUNTIME (`docker inspect .HostConfig`) must match the same allowlist."""
+    if not isinstance(hostconfig, Mapping):
+        return ["cr-jump runtime configuration is unreadable"]
+    errors = []
+    if hostconfig.get("Privileged") is not False:
+        errors.append("cr-jump runtime is privileged (or unproven)")
+    if "ALL" not in normalize_caps(hostconfig.get("CapDrop")):
+        errors.append("cr-jump runtime does not drop all capabilities")
+    if not normalize_caps(hostconfig.get("CapAdd")) <= JUMP_CAP_ADD:
+        errors.append("cr-jump runtime holds a capability outside the allowlist")
+    if not _no_new_privileges(hostconfig.get("SecurityOpt")) or _unconfined(hostconfig.get("SecurityOpt")):
+        errors.append("cr-jump runtime lacks no-new-privileges or disables a security profile")
+    if _sysctl(hostconfig.get("Sysctls"), "net.ipv4.ip_forward") != "0":
+        errors.append("cr-jump runtime does not set net.ipv4.ip_forward=0")
+    for key in ("PidMode", "IpcMode", "UsernsMode", "UTSMode", "NetworkMode"):
+        value = str(hostconfig.get(key) or "")
+        if value == "host" or value.startswith("container:"):
+            errors.append(f"cr-jump runtime shares the host/another container's {key}")
+    if hostconfig.get("Devices"):
+        errors.append("cr-jump runtime has devices")
+    mounts = [(m.get("Type"), m.get("Source"), m.get("Target"), bool(m.get("ReadOnly")))
+              for m in hostconfig.get("Mounts") or [] if isinstance(m, Mapping)]
+    for bind in hostconfig.get("Binds") or []:
+        parts = str(bind).split(":")
+        mounts.append(("bind", parts[0], parts[1] if len(parts) > 1 else "", "ro" in parts[2:]))
+    if mounts != [("bind", JUMP_KEYS_GUEST, JUMP_KEYS_TARGET, True)]:
+        errors.append("cr-jump runtime mounts more than its read-only authorized_keys file")
+    bindings = hostconfig.get("PortBindings")
+    if bindings != {"22/tcp": [{"HostIp": ip, "HostPort": str(ACCESS_SSH_PORT)}]}:
+        errors.append("cr-jump runtime publishes something other than <access IP>:2222 -> 22/tcp")
     return errors
 
 
 def compose_errors(compose_document: Mapping[str, Any], scenario_id: str, ip: str) -> list[str]:
-    """Guest `docker compose config` proof: only cr-jump touches the access network or publishes a port."""
+    """Guest `docker compose config` proof: only cr-jump touches the access network or publishes a port,
+    cr-jump equals its allowlisted spec, and no target can reach VM root."""
     errors: list[str] = []
     services = compose_document.get("services") if isinstance(compose_document, Mapping) else None
     networks = compose_document.get("networks") if isinstance(compose_document, Mapping) else None
@@ -439,27 +762,17 @@ def compose_errors(compose_document: Mapping[str, Any], scenario_id: str, ip: st
     if (access.get("internal") is True or access.get("driver") not in (None, "bridge")
             or (access.get("driver_opts") or {}) != {MASQ_OPT: "false", BRIDGE_NAME_OPT: ACCESS_DOCKER_BRIDGE}):
         errors.append("access network must be a non-masquerading bridge named cr-acc0")
+    if JUMP_SERVICE not in services:
+        errors.append("cr-jump service is missing")
     for name, service in services.items():
+        if name == JUMP_SERVICE:
+            errors.extend(jump_spec_errors(service, ip))
+            continue
         attached = service.get("networks") if isinstance(service, Mapping) else None
         attached = set(attached if isinstance(attached, (list, dict)) else [])
-        ports = service.get("ports") if isinstance(service, Mapping) else None
-        if name == JUMP_SERVICE:
-            if ACCESS_NETWORK not in attached:
-                errors.append("cr-jump is not attached to the access network")
-            published = [(str(p.get("host_ip")), str(p.get("published")), int(p.get("target", 0)),
-                          p.get("protocol", "tcp")) for p in ports or [] if isinstance(p, Mapping)]
-            if published != [(ip, str(ACCESS_SSH_PORT), 22, "tcp")]:
-                errors.append("cr-jump must publish exactly <access IP>:2222 -> 22/tcp")
-            caps = set(service.get("cap_add") or [])
-            if "ALL" not in set(service.get("cap_drop") or []) or caps & {"NET_ADMIN", "NET_RAW", "SYS_ADMIN"}:
-                errors.append("cr-jump must drop all capabilities and never hold NET_ADMIN/NET_RAW/SYS_ADMIN")
-            if service.get("privileged"):
-                errors.append("cr-jump must not be privileged")
-            continue
         if ACCESS_NETWORK in attached:
             errors.append(f"target service {name} is attached to the access network")
-        if ports:
+        if isinstance(service, Mapping) and service.get("ports"):
             errors.append(f"target service {name} publishes a port")
-        if service.get("network_mode") or service.get("privileged"):
-            errors.append(f"target service {name} uses host networking or privileged mode")
+        errors.extend(target_privilege_errors(name, service))
     return errors
