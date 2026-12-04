@@ -28,9 +28,12 @@ good, other = a.generate_student_key("cr-lab-900101"), a.generate_student_key("c
 for name, key in (("student", good), ("other", other)):
     (out / name).write_text(key.private_key); (out / name).chmod(0o600)
 lease = {"vmid": 900101, "ip": ip, "public_key": good.public_key, "expires_at": "2099-01-01T00:00:00+00:00", "state": "active"}
+import shlex
 A, B = "a" * 32, "b" * 32                     # two API instances sharing the bastion
+for owner in (A, B):                           # the backend's exact install sequence, one command per line
+    (out / f"install_{owner}.sh").write_text("".join(shlex.join(c) + "\n" for c in a.bastion_install_commands(owner)))
 (out / "jump_keys").write_text(a.render_jump_authorized_keys(good.public_key, lease["expires_at"], 900101))
-for name, leases in (("keys", [lease]), ("keys_revoked", [{**lease, "state": "revoke_pending"}]),
+for name, leases in (("keys", [lease]), ("keys_bug", [lease]), ("keys_revoked", [{**lease, "state": "revoke_pending"}]),
                      ("keys_expired", [{**lease, "expires_at": "2020-01-01T00:00:00+00:00"}])):
     d = out / name; d.mkdir(); (d / f"{A}.keys").write_text(a.render_bastion_authorized_keys(leases, A))
     # instance B's student ("other") is keyed only for B's own lab address, never for A's lab
@@ -38,7 +41,7 @@ for name, leases in (("keys", [lease]), ("keys_revoked", [{**lease, "state": "re
         [{"vmid": 900150, "ip": "10.199.0.50", "public_key": other.public_key,
           "expires_at": "2099-01-01T00:00:00+00:00", "state": "active"}], B))
 EOF
-chmod 644 "$OUT"/jump_keys "$OUT"/keys*/*.keys; chmod 755 "$OUT"/keys*
+chmod 644 "$OUT"/jump_keys
 
 docker network create --subnet "$SUBNET" "$NET" >/dev/null
 docker run -d --name cr-acc-selftest-jump --network "$NET" --ip "$JUMP_IP" \
@@ -48,8 +51,22 @@ docker run -d --name cr-acc-selftest-jump --network "$NET" --ip "$JUMP_IP" \
   -v "$OUT/jump_keys:/etc/cr-jump/authorized_keys:ro" cr-jump:selftest >/dev/null
 docker run -d --name cr-acc-selftest-worker --network "$NET" --ip "$WORKER_IP" --entrypoint socat \
   cr-jump:selftest TCP-LISTEN:2222,fork,reuseaddr "TCP:$JUMP_IP:22" >/dev/null
-docker run -d --name cr-acc-selftest-bastion --network "$NET" --ip "$BASTION_IP" \
-  -v "$OUT/keys:/etc/cr-bastion/keys.d:ro" cr-bastion:selftest >/dev/null
+docker run -d --name cr-acc-selftest-bastion --network "$NET" --ip "$BASTION_IP" cr-bastion:selftest >/dev/null
+# Install key files exactly as the platform does: QGA file-write leaves root 0600 (umask 077 here),
+# then the backend's own command list (chmod 0644 staging, mv into place). No manual chmod.
+install_keys() { # install_keys <dir> [skip-install-commands]
+  local f owner
+  for f in "$1"/*.keys; do
+    owner=$(basename "$f" .keys)
+    docker exec -i cr-acc-selftest-bastion sh -c "umask 077; cat > /etc/cr-bastion/keys.d/$owner.keys.new" < "$f"
+    if [ -z "${2:-}" ]; then
+      while IFS= read -r line; do eval "docker exec cr-acc-selftest-bastion $line"; done < "$OUT/install_$owner.sh"
+    else # the R2-1 bug: rename without the chmod (file stays 0600)
+      docker exec cr-acc-selftest-bastion /usr/bin/mv -f "/etc/cr-bastion/keys.d/$owner.keys.new" "/etc/cr-bastion/keys.d/$owner.keys"
+    fi
+  done
+}
+install_keys "$OUT/keys_bug" skip   # first, prove the test sees the real mode
 sleep 3
 
 O=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=8 -o IdentitiesOnly=yes)
@@ -63,6 +80,11 @@ check() { local name=$1 expect=$2; shift 2; local got; got=$("$@" 2>&1); local r
     echo "PASS  $name"; pass=$((pass+1)); else echo "FAIL  $name (rc=$rc) ${got:0:200}"; fail=$((fail+1)); fi
   printf '%s\n' "--- $name rc=$rc" "$got" >> "$OUT/transcript.txt"; }
 
+check "key file left 0600 by QGA (no chmod) => sshd cannot read it, login refused" denied \
+  via student "$WORKER_IP" 2222 true
+install_keys "$OUT/keys"
+check "installed key file is 0644 root:root (backend readback form)" ok \
+  bash -c "docker exec cr-acc-selftest-bastion /usr/bin/stat -c '%a %U:%G' /etc/cr-bastion/keys.d/$(printf 'a%.0s' {1..32}).keys | grep -qx '644 root:root'"
 t_whoami()   { via student "$WORKER_IP" 2222 id -un | grep -qx student; }
 t_caps()     { via student "$WORKER_IP" 2222 'grep CapEff /proc/self/status' | grep -q 0000000000000000; }
 t_shell()    { ssh "${O[@]}" -tt -i "$OUT/student" "cr@$BASTION_IP" id 2>&1 | grep -q uid=; }
@@ -85,13 +107,9 @@ check "bastion lists the union of all instance key files" ok \
 check "root login on jump refused" denied \
   ssh "${O[@]}" -i "$OUT/student" -o "ProxyCommand=ssh ${O[*]} -i $OUT/student -W %h:%p cr@$BASTION_IP" -p 2222 "root@$WORKER_IP" true
 
-docker rm -f cr-acc-selftest-bastion >/dev/null
-docker run -d --name cr-acc-selftest-bastion --network "$NET" --ip "$BASTION_IP" \
-  -v "$OUT/keys_expired:/etc/cr-bastion/keys.d:ro" cr-bastion:selftest >/dev/null; sleep 2
+install_keys "$OUT/keys_expired"
 check "expired lease refused at bastion" denied via student "$WORKER_IP" 2222 true
-docker rm -f cr-acc-selftest-bastion >/dev/null
-docker run -d --name cr-acc-selftest-bastion --network "$NET" --ip "$BASTION_IP" \
-  -v "$OUT/keys_revoked:/etc/cr-bastion/keys.d:ro" cr-bastion:selftest >/dev/null; sleep 2
+install_keys "$OUT/keys_revoked"
 check "revoked lease (teardown) refused at bastion" denied via student "$WORKER_IP" 2222 true
 
 echo "passed=$pass failed=$fail (transcript: $OUT/transcript.txt)"

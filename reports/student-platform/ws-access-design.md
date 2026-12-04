@@ -19,6 +19,21 @@ these are lifecycle and readback fixes.
 | **F4** target privilege surface | `target_privilege_errors` (mirrors the IaC generator) runs pre-deploy in `training_compose` **and** in the guest readback. It rejects privileged, host `pid/ipc/userns/uts/cgroup/network_mode`, `devices`, `volumes`, `volumes_from`, `device_cgroup_rules`, any cap outside the generator's allowlist (normalized), and `unconfined` security profiles. |
 | **F6** non-persistent guest nftables | `infra/templates/access/worker/cr-access-nft.service` is now a **mandatory** template item (ops §5.4). It is enabled, runs before and is `RequiredBy` `docker.service` (a failed load ⇒ no containers), and has `RemainAfterExit`. The platform applies the ruleset by `systemctl restart` of that unit, not by an ad-hoc `nft -f`. Every training readback requires `UnitFileState=enabled`, `ActiveState=active`, `Before` ∋ `docker.service`, and the exact `ExecStart`. Missing ⇒ deploy refused and the VM cleaned up. Analysis workers have no ruleset file, so the unit's condition skips it there. |
 
+**Round 3 (re-review PASS, non-blocking items):**
+- **R2-1 (functional)**: qemu-ga writes files as root `0600`, but sshd's `AuthorizedKeysCommandUser cr-keys` must read
+  them. Every student login would have failed while deploy reported success. The platform now runs
+  `pve_access.bastion_install_commands(owner)` = `chmod 0644 <owner>.keys.new` **before** the atomic `mv` (so the live
+  file is never unreadable). It then reads back both the checksum and `stat -c '%a %U:%G'` == `644 root:root`, and fails
+  closed otherwise. The guard allowlist is generated from the same functions: chmod exactly `0644` on the instance's
+  own staging file, and stat with that exact format on its own live file. The self-test no longer chmods by hand. It
+  writes keys as QGA does (root, umask 077) and runs the backend's literal command list. A new negative case
+  (rename without chmod ⇒ `Permission denied (publickey)`) proves it would have caught this. Result: **14/14**.
+- **R2-2**: the jump sysctl readback (declared and runtime) must now be **exactly** `{net.ipv4.ip_forward: "0"}`. Any extra
+  key (e.g. `net.ipv4.conf.all.forwarding=1`) or a missing one fails.
+- R2-3 (registry is single-host SQLite) and R2-4 (QGA output truncation on the all-keys listing) are documented as known
+  limitations in `ws-access-ops.md` §9. There is no code change for these.
+- Tests: **710 passed**, with the same 2 pre-existing fixture failures (602 pre-existing + 92 in `test_training_access.py` + 16/16 review proofs).
+
 Not changed (informational items in the review): setting `CR_PVE_TRAINING_ENABLED=false` is still not a kill switch for
 running labs; host keys are TOFU; stdio pivots through the jump are possible by design; IPv6 is covered by the nft
 `inet` table, `ndp=0` and the DROP policies.

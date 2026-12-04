@@ -82,6 +82,22 @@ def bastion_staging_file(owner: str) -> str:
     return bastion_keys_file(owner) + ".new"
 
 
+# QGA file-write creates files 0600 root, but sshd's AuthorizedKeysCommandUser (cr-keys) must read them.
+# The staged file is made 0644 BEFORE the atomic rename, so the live file is never unreadable.
+BASTION_KEYS_MODE = "644 root:root"
+
+
+def bastion_install_commands(owner: str) -> list[list[str]]:
+    """Exact commands that turn the QGA-written staging file into the live per-instance key file."""
+    staged, final = bastion_staging_file(owner), bastion_keys_file(owner)
+    return [["/usr/bin/chmod", "0644", staged], ["/usr/bin/mv", "-f", staged, final]]
+
+
+def bastion_readback_commands(owner: str) -> dict[str, list[str]]:
+    final = bastion_keys_file(owner)
+    return {"checksum": ["/usr/bin/sha256sum", final], "mode": ["/usr/bin/stat", "-c", "%a %U:%G", final]}
+
+
 def normalize_caps(values: Any) -> set[str]:
     """Docker accepts NET_ADMIN, net_admin, CAP_NET_ADMIN and ALL; compare one canonical spelling."""
     if not isinstance(values, (list, tuple)):
@@ -638,6 +654,24 @@ def _unconfined(options: Any) -> bool:
     return isinstance(options, list) and any("unconfined" in str(item).lower() for item in options)
 
 
+JUMP_SYSCTLS = {"net.ipv4.ip_forward": "0"}
+
+
+def _sysctl_map(sysctls: Any) -> dict[str, str] | None:
+    """Canonical {key: value}; any unexpected key (e.g. net.ipv4.conf.all.forwarding) makes it differ."""
+    if isinstance(sysctls, Mapping):
+        return {str(key).strip(): str(value).strip() for key, value in sysctls.items()}
+    if isinstance(sysctls, list):
+        result = {}
+        for item in sysctls:
+            name, sep, value = str(item).partition("=")
+            if not sep:
+                return None
+            result[name.strip()] = value.strip()
+        return result
+    return None
+
+
 def _sysctl(sysctls: Any, key: str) -> str | None:
     if isinstance(sysctls, Mapping):
         value = sysctls.get(key)
@@ -704,8 +738,8 @@ def jump_spec_errors(service: Any, ip: str) -> list[str]:
         errors.append("cr-jump capabilities differ from the allowlist (no ALL/NET_ADMIN/NET_RAW/SYS_ADMIN)")
     if not _no_new_privileges(service.get("security_opt")) or _unconfined(service.get("security_opt")):
         errors.append("cr-jump must run with no-new-privileges and its default security profiles")
-    if _sysctl(service.get("sysctls"), "net.ipv4.ip_forward") != "0":
-        errors.append("cr-jump must run with net.ipv4.ip_forward=0")
+    if _sysctl_map(service.get("sysctls")) != JUMP_SYSCTLS:
+        errors.append("cr-jump sysctls must be exactly net.ipv4.ip_forward=0 (nothing else)")
     if not _jump_volume_ok(service.get("volumes")):
         errors.append("cr-jump must mount only its authorized_keys file, read-only")
     if _flag(service.get("privileged")) or _host_namespace(service) or service.get("devices") \
@@ -727,8 +761,8 @@ def jump_hostconfig_errors(hostconfig: Any, ip: str) -> list[str]:
         errors.append("cr-jump runtime holds a capability outside the allowlist")
     if not _no_new_privileges(hostconfig.get("SecurityOpt")) or _unconfined(hostconfig.get("SecurityOpt")):
         errors.append("cr-jump runtime lacks no-new-privileges or disables a security profile")
-    if _sysctl(hostconfig.get("Sysctls"), "net.ipv4.ip_forward") != "0":
-        errors.append("cr-jump runtime does not set net.ipv4.ip_forward=0")
+    if _sysctl_map(hostconfig.get("Sysctls")) != JUMP_SYSCTLS:
+        errors.append("cr-jump runtime sysctls are not exactly net.ipv4.ip_forward=0 (nothing else)")
     for key in ("PidMode", "IpcMode", "UsernsMode", "UTSMode", "NetworkMode"):
         value = str(hostconfig.get(key) or "")
         if value == "host" or value.startswith("container:"):

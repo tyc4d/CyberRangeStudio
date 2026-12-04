@@ -121,6 +121,10 @@ install -m 0755 -o root -g root infra/templates/access/bastion/cr-bastion-keys /
 # 把 repo 的 infra/templates/access/bastion/sshd_config 放到 /etc/ssh/sshd_config，
 # 並把 <BASTION_LAN_IP> 換成實際的區網位址（sshd 只聽區網那一側）。
 # 它用 AuthorizedKeysCommand 讀 keys.d；不要改回單一的 AuthorizedKeysFile。
+# 平台用 QGA 寫入金鑰檔時，檔案權限是 0600（只有 root 能讀），但 sshd 是以 cr-keys 身分讀取。
+# 所以平台會先執行 `/usr/bin/chmod 0644 <檔>.new`，再 `mv` 成正式檔，最後讀回 `stat -c '%a %U:%G'`，
+# 必須是 `644 root:root`。這些指令需要 /usr/bin/{chmod,mv,stat,sha256sum}（Debian 預設就有）。
+# 不要把 keys.d 或其中的檔案改成其他擁有者或權限。
 ssh-keygen -A && sshd -t
 echo 'net.ipv4.ip_forward=0' > /etc/sysctl.d/90-cr-bastion.conf && sysctl --system
 ```
@@ -231,3 +235,14 @@ print(json.dumps(ProxmoxBackend.from_env().training_preflight(), indent=1))"
   `cr-access-nft.service` 為 active，且第 3、4 項的結果不變。
 - 清除後確認：跳板機 `keys.d/<owner>.keys` 已經沒有這把金鑰、舊私鑰連不上、`pve_access_leases` 是空的、
   登記檔中沒有這個位址、`cr-range` 回到 `[900000, 900002]`。
+
+## 9. 已知限制（目前不改程式）
+
+- **R2-3 登記檔只適合單一主機。** `CR_PVE_ACCESS_REGISTRY` 是 SQLite 檔案，靠檔案鎖確保同一個位址不會配給兩個實驗環境。
+  NFS 等網路檔案系統上的 SQLite 鎖不可靠。因此**所有會開啟連入模式的 API 執行個體，請放在同一台主機上**，
+  並指向這台主機本機磁碟上的同一個檔案。平台配發位址前另有即時檢查：工作 VM 已使用的位址，以及跳板機上仍有
+  金鑰的位址，這些都不會再配發，可擋住大部分錯誤設定；但兩台主機在同一瞬間配發同一個空位址的情況擋不住。
+  若日後需要跨主機，要改成由跳板機（或其他單一服務）統一配發。
+- **R2-4 QGA 輸出可能被截斷。** 平台讀取跳板機上全部金鑰時，透過 guest agent 取回指令輸出；輸出太大時，PVE 可能截斷。
+  截斷後「仍有金鑰的位址」清單會不完整，可能提早釋放位址。以目前規模（每把金鑰約 200 位元組、位址池 252 個）
+  遠低於上限，但同時存在的金鑰若大幅增加，要改成讀取時檢查截斷旗標，或分批讀取。

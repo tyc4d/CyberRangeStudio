@@ -600,18 +600,20 @@ _BASTION_KEYS_FILE_RE = re.compile(r"^/etc/cr-bastion/keys\.d/[a-f0-9]{32}\.keys
 
 
 def bastion_command_allowed(command: Any) -> bool:
-    """The only commands ever run on the bastion: install this instance's staged key file, read back its
-    checksum, and list every instance's keys (read-only) to prove which addresses are still keyed."""
+    """The only commands ever run on the bastion: make this instance's staged key file 0644 and rename it
+    into place, read back its checksum and mode, and list every instance's keys (read-only)."""
     from app.deploy.backends import pve_access
     if not isinstance(command, (list, tuple)) or not all(isinstance(part, str) for part in command):
         return False
-    command = tuple(command)
-    if command == pve_access.BASTION_KEYS_COMMAND:
+    command = list(command)
+    if tuple(command) == pve_access.BASTION_KEYS_COMMAND:
         return True
-    if (len(command) == 4 and command[:2] == ("/usr/bin/mv", "-f") and _BASTION_KEYS_FILE_RE.fullmatch(command[3])
-            and command[2] == command[3] + ".new"):
-        return True
-    return len(command) == 2 and command[0] == "/usr/bin/sha256sum" and bool(_BASTION_KEYS_FILE_RE.fullmatch(command[1]))
+    owner = re.search(r"/etc/cr-bastion/keys\.d/([a-f0-9]{32})\.keys", " ".join(command))
+    if not owner:
+        return False
+    allowed = [*pve_access.bastion_install_commands(owner.group(1)),
+               *pve_access.bastion_readback_commands(owner.group(1)).values()]
+    return command in allowed
 
 
 def _training_access(client: Any) -> Any:

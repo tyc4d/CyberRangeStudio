@@ -1606,15 +1606,18 @@ class ProxmoxBackend:
             if lease["state"] == "active" and (lease["vmid"], lease["scenario_id"], lease["host_id"]) not in reserved:
                 pve_access.mark_revoke_pending(reservation_db, lease["vmid"])   # worker reaped elsewhere
         content = pve_access.render_bastion_authorized_keys(pve_access.leases(reservation_db), owner)
-        target = pve_access.bastion_keys_file(owner)
         self.client.bastion_write(f"/api2/json/nodes/pve4-bbf/qemu/{pve_access.BASTION_VMID}/agent/file-write",
                                   data={"file": pve_access.bastion_staging_file(owner), "content": content},
                                   purpose="stage this instance's bastion key file")
-        self._bastion_exec(["/usr/bin/mv", "-f", pve_access.bastion_staging_file(owner), target],
-                           "install this instance's bastion key file")
-        checksum = self._bastion_exec(["/usr/bin/sha256sum", target], "confirm bastion key file").split()
+        for command in pve_access.bastion_install_commands(owner):
+            self._bastion_exec(command, "install this instance's bastion key file")
+        readback = pve_access.bastion_readback_commands(owner)
+        checksum = self._bastion_exec(readback["checksum"], "confirm bastion key file").split()
         if not checksum or checksum[0] != hashlib.sha256(content.encode("utf-8")).hexdigest():
             raise ProxmoxBackendError("bastion key file readback does not match; revocation not confirmed")
+        # sshd reads keys as cr-keys: an unreadable file would make every login fail while deploy succeeds.
+        if self._bastion_exec(readback["mode"], "confirm bastion key file mode").strip() != pve_access.BASTION_KEYS_MODE:
+            raise ProxmoxBackendError("bastion key file is not 0644 root:root; sshd could not read it")
         still_keyed = self._bastion_keyed_ips()
         for lease in pve_access.leases(reservation_db):
             if (lease["state"] == "revoke_pending" and not any(item[0] == lease["vmid"] for item in reserved)

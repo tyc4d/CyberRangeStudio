@@ -497,7 +497,8 @@ def test_bastion_writes_are_limited_to_this_instances_key_file_and_fixed_command
         client._guard("POST", f"{BASTION}/file-write", {}, {"file": staged, "content": "x"})
     client._bastion_proof = 900002
     client._guard("POST", f"{BASTION}/file-write", {}, {"file": staged, "content": "x"})
-    for command in (["/usr/bin/mv", "-f", staged, final], ["/usr/bin/sha256sum", final],
+    for command in (*pve_access.bastion_install_commands(OWNER_A),
+                    *pve_access.bastion_readback_commands(OWNER_A).values(),
                     list(pve_access.BASTION_KEYS_COMMAND)):
         client._guard("POST", f"{BASTION}/exec", {}, {"command": command})
     for data in ({"file": "/etc/ssh/sshd_config", "content": "x"}, {"file": "/root/.ssh/authorized_keys", "content": "x"},
@@ -510,6 +511,9 @@ def test_bastion_writes_are_limited_to_this_instances_key_file_and_fixed_command
                     ["/usr/bin/mv", "-f", pve_access.bastion_staging_file("b" * 32), final],   # other instance's file
                     ["/usr/bin/mv", "-f", staged, "/etc/ssh/sshd_config"],
                     ["/usr/bin/sha256sum", "/etc/shadow"],
+                    ["/usr/bin/chmod", "0666", staged], ["/usr/bin/chmod", "0644", "/etc/shadow"],
+                    ["/usr/bin/chmod", "-R", "0644", staged], ["/usr/bin/chmod", "0644", staged, final],
+                    ["/usr/bin/stat", "-c", "%n", final], ["/usr/bin/stat", "-c", "%a %U:%G", "/etc/shadow"],
                     [*pve_access.BASTION_KEYS_COMMAND, "extra"]):
         with pytest.raises(PveError):
             client._guard("POST", f"{BASTION}/exec", {}, {"command": command})
@@ -760,9 +764,11 @@ def test_down_keeps_the_address_reserved_when_the_bastion_cannot_be_updated(tmp_
 class BastionClient:
     """Fake QGA on the bastion: a keys.d directory shared by every instance."""
 
-    def __init__(self, files=None, corrupt=False):
+    def __init__(self, files=None, corrupt=False, chmod_works=True):
         self.files = dict(files or {})
+        self.modes = {name: "644" for name in self.files}
         self.corrupt = corrupt
+        self.chmod_works = chmod_works
         self.access = None
         self.commands = []
         self._out = {}
@@ -770,12 +776,20 @@ class BastionClient:
     def bastion_write(self, path, *, data, purpose):
         if path.endswith("/file-write"):
             self.files[data["file"]] = data["content"]
+            self.modes[data["file"]] = "600"          # qemu-ga creates files 0600 root
             return {"data": None}
         command = data["command"]
         self.commands.append(command)
-        if command[0] == "/usr/bin/mv":
-            self.files[command[3]] = self.files.pop(command[2])
+        if command[0] == "/usr/bin/chmod":
+            if self.chmod_works:
+                self.modes[command[2]] = command[1].lstrip("0")
             out = ""
+        elif command[0] == "/usr/bin/mv":
+            self.files[command[3]] = self.files.pop(command[2])
+            self.modes[command[3]] = self.modes.pop(command[2])
+            out = ""
+        elif command[0] == "/usr/bin/stat":
+            out = f"{self.modes[command[-1]]} root:root\n"
         elif command[0] == "/usr/bin/sha256sum":
             body = self.files[command[1]] + ("tampered" if self.corrupt else "")
             out = f"{hashlib.sha256(body.encode()).hexdigest()}  {command[1]}\n"
@@ -811,8 +825,10 @@ def test_sync_bastion_rewrites_only_this_instances_file_confirms_it_and_drops_or
     mine = client.files[pve_access.bastion_keys_file(owner)]
     assert f'permitopen="{IP}:2222"' in mine and "10.99.0.11" not in mine
     assert client.files[other] == other_line                       # never touches another instance's file
+    assert client.commands[:2] == pve_access.bastion_install_commands(owner)   # chmod 0644 BEFORE rename
     assert [command[0] for command in client.commands] == [
-        "/usr/bin/mv", "/usr/bin/sha256sum", "/usr/local/sbin/cr-bastion-keys"]
+        "/usr/bin/chmod", "/usr/bin/mv", "/usr/bin/sha256sum", "/usr/bin/stat", "/usr/local/sbin/cr-bastion-keys"]
+    assert client.modes[pve_access.bastion_keys_file(owner)] == "644"
     assert [lease["vmid"] for lease in remaining] == [VMID]        # orphan released only after confirmation
 
 
@@ -827,6 +843,14 @@ def test_sync_bastion_keeps_the_address_when_the_readback_does_not_match(tmp_pat
     with pytest.raises(ProxmoxBackendError, match="readback"):
         sync_with(db_path, BastionClient(corrupt=True))
     assert sorted(lease["vmid"] for lease in leases_in(tmp_path)) == [VMID, 900150]
+
+
+def test_sync_bastion_fails_closed_when_sshd_could_not_read_the_key_file(tmp_path):
+    """R2-1: a 0600 key file would make every student login fail while deploy reports success."""
+    db_path = tmp_path / "r.db"
+    reserve_with_lease(db_path)
+    with pytest.raises(ProxmoxBackendError, match="0644"):
+        sync_with(db_path, BastionClient(chmod_works=False))
 
 
 def test_address_still_keyed_by_any_instance_is_not_released(tmp_path):
@@ -961,3 +985,18 @@ def test_access_bridge_must_exist_without_uplink_or_host_address(tmp_path, row, 
     client.request.return_value = {"data": [row]}
     backend = ProxmoxBackend(settings_for(tmp_path / "r.db"), client=client, access=ACCESS)
     assert backend._access_bridge_report(ACCESS)["ok"] is ok
+
+
+@pytest.mark.parametrize("sysctls", [
+    {"net.ipv4.ip_forward": "0", "net.ipv4.conf.all.forwarding": "1"},
+    {"net.ipv4.ip_forward": "0", "net.ipv6.conf.all.forwarding": "1"},
+    {"net.ipv4.conf.all.forwarding": "1"},
+    {},
+    ["net.ipv4.ip_forward=0", "net.ipv4.conf.default.forwarding=1"],
+])
+def test_jump_sysctls_must_be_exactly_ip_forward_off(sysctls):
+    """R2-2: any extra (forwarding-enabling) sysctl fails the declaration AND the runtime readback."""
+    assert pve_access.compose_errors(guest_compose_config(jump_extra={"sysctls": sysctls}), SCENARIO, IP)
+    assert pve_access.jump_hostconfig_errors({**JUMP_HOSTCONFIG, "Sysctls": sysctls}, IP)
+    assert pve_access.compose_errors(guest_compose_config(), SCENARIO, IP) == []
+    assert pve_access.jump_hostconfig_errors(JUMP_HOSTCONFIG, IP) == []
