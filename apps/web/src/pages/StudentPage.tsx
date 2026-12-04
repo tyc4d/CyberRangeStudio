@@ -1,12 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useAuth } from "../lib/auth";
-import { api, type ApiError, type LabView } from "../lib/api";
+import { api, type ApiError, type FlagResult, type LabView } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
 import { ApiNotice, Busy, Empty, Notice, PageHead } from "../components/ui";
 import { getLocale, joinList, useT, type MsgKey } from "../i18n";
 
 // The student's own lab: start it, see how to connect with SSH, stop it.
-// Phase 5 adds the flag box in the slot marked below. Scoring is not part of this page yet.
+// Phase 5: the flag box below the lab panel submits the flag for the student's assigned exercise.
 
 const POLL_MS = 4000;
 const WAITING = new Set(["queued", "provisioning", "stopping"]);
@@ -108,6 +108,60 @@ function ReadyPanel({ lab, onStop, stopping }: { lab: LabView; onStop: () => voi
   );
 }
 
+/** The student's assigned exercise and its flag box. Shows nothing until an exercise is assigned. */
+function FlagBox() {
+  const t = useT();
+  const ex = useLoad(() => api.student.exercise(), []);
+  const [value, setValue] = useState("");
+  const [last, setLast] = useState<FlagResult | null>(null);
+  const submit = useAction((v: string) => api.student.submitFlag(v));
+  const mine = ex.data?.exercise;
+  if (!mine) return ex.error ? <ApiNotice error={ex.error} what={t("flag.what")} onRetry={() => void ex.reload()} /> : null;
+
+  const solved = last?.solved ?? mine.solved;
+  const attempts = last?.attempts ?? mine.attempts;
+  const onSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const v = value.trim();
+    if (!v) return;
+    const r = await submit.run(v);
+    if (r) { setLast(r); if (r.correct) setValue(""); }
+  };
+  const err = submit.error;
+  const code = codeOf(err);
+  const retry = (err?.data as { retry_after?: number } | undefined)?.retry_after;
+
+  return (
+    <div className="card flag-card" data-testid="flag-box">
+      <div className="flag-head">
+        <h2>{t("flag.title")}</h2>
+        <span className="badge">{t(`flag.difficulty.${mine.difficulty}` as MsgKey)}</span>
+        {solved && <span className="badge validated" data-testid="flag-solved">{t("flag.solved")}</span>}
+      </div>
+      <p><strong>{mine.title}</strong></p>
+      {mine.description && <p className="muted flag-desc">{mine.description}</p>}
+      {solved ? (
+        <Notice kind="info" title={t("flag.solvedTitle")}>{t("flag.solvedBody", { n: attempts })}</Notice>
+      ) : (
+        <form className="flag-form" onSubmit={(e) => void onSubmit(e)}>
+          <label htmlFor="flag-input" className="muted">{t("flag.label")}</label>
+          <div className="flag-row">
+            <input id="flag-input" className="mono" value={value} autoComplete="off" spellCheck={false} maxLength={512}
+              placeholder={t("flag.placeholder")} onChange={(e) => setValue(e.target.value)} />
+            <button className="primary" type="submit" disabled={submit.busy || !value.trim()}>{t("flag.submit")}</button>
+          </div>
+        </form>
+      )}
+      {!solved && last && !last.correct && <Notice kind="warn">{t("flag.wrong")}</Notice>}
+      {err && (code === "rate_limited"
+        ? <Notice kind="warn">{t("flag.rateLimited", { s: retry ?? 60 })}</Notice>
+        : code === "no_exercise" ? <Notice kind="warn">{t("flag.noExercise")}</Notice>
+        : <ApiNotice error={err} what={t("flag.submit")} />)}
+      <p className="muted" data-testid="flag-attempts">{t("flag.attempts", { n: attempts })}</p>
+    </div>
+  );
+}
+
 export function StudentPage() {
   const t = useT();
   const { user } = useAuth();
@@ -184,8 +238,8 @@ export function StudentPage() {
       <ActionError error={start.error} what={t("lab.start")} />
       <ActionError error={stop.error} what={t("lab.stop")} />
       {body}
-      {/* Phase 5 slot: the flag box goes here (exercise catalog + scoring). Intentionally empty for now. */}
-      <section className="lab-flag-slot" data-slot="flag" />
+      {/* Phase 5: flag box (exercise catalog + scoring). */}
+      <section className="lab-flag-slot" data-slot="flag"><FlagBox /></section>
     </div>
   );
 }

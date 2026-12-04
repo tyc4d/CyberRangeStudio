@@ -18,6 +18,7 @@ import { ReportPage } from "./pages/ReportPage";
 import { PocPage } from "./pages/PocPage";
 import { LoginPage } from "./pages/LoginPage";
 import { StudentPage } from "./pages/StudentPage";
+import { ExercisesPage } from "./pages/ExercisesPage";
 import { AuthProvider, useAuth } from "./lib/auth";
 import { LocaleProvider, useI18n, type MsgKey } from "./i18n";
 import { stackTables } from "./lib/stackTables";
@@ -35,6 +36,7 @@ export const STAGES: { path: string; label: MsgKey; key: string; element: ReactN
   { path: "/deploy", label: "stage.deploy", key: "deploy", element: <DeployPage /> },
   { path: "/report", label: "stage.report", key: "report", element: <ReportPage /> },
   { path: "/poc", label: "stage.poc", key: "poc", element: <PocPage /> },
+  { path: "/exercises", label: "stage.exercises", key: "exercises", element: <ExercisesPage /> },
 ];
 
 function BudgetChip() {

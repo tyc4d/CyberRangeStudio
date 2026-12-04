@@ -1,0 +1,187 @@
+"""Exercise catalog, assignment and flag scoring (student-platform Phase 5).
+
+Instructors (/api/instructor/...): mark a scenario as an exercise and set its flag (a typed value, or the
+scenario's real exploit marker so scoring matches validation truth), assign exercises to students and read
+progress. Students (/api/student/flag): submit a flag for their own assigned exercise.
+Flag values are never returned by any endpoint.
+"""
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+from app import store, store_auth
+from app.auth import require_user
+
+router = APIRouter(prefix="/api/instructor", tags=["exercises"])
+student_router = APIRouter(prefix="/api/student", tags=["exercises"])
+
+
+class ExerciseBody(BaseModel):
+    title: str | None = None
+    difficulty: Literal["easy", "medium", "hard"] | None = None
+    description: str | None = None
+    # Either a typed flag, or seed it from the scenario's vetted exploit marker. Neither keeps the current flag.
+    flag: str | None = None
+    seed_from_marker: bool = False
+    proof_id: str | None = None
+
+
+class AssignExerciseBody(BaseModel):
+    student_ids: list[int] = []
+    usernames: list[str] = []
+
+
+class FlagSubmitBody(BaseModel):
+    value: str
+    scenario_id: str | None = None
+
+
+# ---------- exploit marker (validation truth) ----------
+
+def exploit_markers(scenario_id: str) -> list[dict[str, Any]]:
+    """The runner-owned, SHA-pinned exploit proofs that apply to this scenario's services, with their expected
+    marker and whether a validation run has reached it. Same mapping the PoC runner uses (poc.service)."""
+    ir = store.get(scenario_id)
+    if not isinstance(ir, dict):
+        return []
+    from app.poc import service as poc_service
+    from app.poc import store as poc_store
+    from app.poc.runner import payloads
+
+    try:
+        runs = poc_store.get_runs(scenario_id)
+        chain = poc_store.get_chain(scenario_id) or {}
+    except Exception:
+        runs, chain = [], {}
+    objective = bool(chain.get("objective_reached"))
+    found: dict[str, dict[str, Any]] = {}
+    for svc in ir.get("services") or []:
+        proof_id = poc_service._proof_for_service(svc)
+        if not proof_id or proof_id in found:
+            continue
+        proof = payloads.KNOWN_POC_PROOFS[proof_id]
+        passed = any(isinstance(r, dict) and r.get("status") == "PASS" for r in runs)
+        found[proof_id] = {"proof_id": proof_id, "marker": proof["expected_marker"],
+                           "validated": passed or objective, "objective_reached": objective}
+    return list(found.values())
+
+
+def _marker_flag(scenario_id: str, proof_id: str | None) -> tuple[str, str]:
+    markers = exploit_markers(scenario_id)
+    if proof_id:
+        markers = [m for m in markers if m["proof_id"] == proof_id]
+    if not markers:
+        raise HTTPException(status_code=422, detail={"code": "no_marker",
+                                                     "message": "this scenario has no vetted exploit marker"})
+    return markers[0]["marker"], markers[0]["proof_id"]
+
+
+# ---------- instructor ----------
+
+def _require_scenario(scenario_id: str) -> None:
+    if store.get(scenario_id) is None:
+        raise HTTPException(status_code=404, detail="scenario not found")
+
+
+@router.get("/exercises")
+def list_exercises(_: dict = Depends(require_user("instructor"))):
+    return {"exercises": store_auth.list_exercises()}
+
+
+@router.get("/exercises/{scenario_id}/marker")
+def marker_info(scenario_id: str, _: dict = Depends(require_user("instructor"))):
+    """Whether a real exploit marker exists to seed the flag from (the marker value is not returned)."""
+    _require_scenario(scenario_id)
+    return {"markers": [{k: v for k, v in m.items() if k != "marker"} for m in exploit_markers(scenario_id)]}
+
+
+@router.put("/exercises/{scenario_id}")
+def upsert_exercise(scenario_id: str, body: ExerciseBody, _: dict = Depends(require_user("instructor"))):
+    _require_scenario(scenario_id)
+    if body.seed_from_marker and body.flag:
+        raise HTTPException(status_code=422, detail="give either a flag value or seed_from_marker, not both")
+    flag, source, proof_id = body.flag, "value", None
+    if body.seed_from_marker:
+        flag, proof_id = _marker_flag(scenario_id, body.proof_id)
+        source = "marker"
+    try:
+        return store_auth.upsert_exercise(scenario_id, title=body.title, difficulty=body.difficulty,
+                                          description=body.description, flag=flag, flag_source=source,
+                                          proof_id=proof_id)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@router.post("/exercises/{scenario_id}/assign")
+def assign_exercise(scenario_id: str, body: AssignExerciseBody, _: dict = Depends(require_user("instructor"))):
+    if store_auth.get_exercise(scenario_id) is None:
+        raise HTTPException(status_code=404, detail="exercise not found")
+    students: list[dict[str, Any]] = []
+    for sid in body.student_ids:
+        u = store_auth.get_user(sid)
+        if u is None:
+            raise HTTPException(status_code=404, detail=f"student {sid} not found")
+        students.append(u)
+    for name in body.usernames:
+        u = store_auth.get_user_by_username(name)
+        if u is None:
+            raise HTTPException(status_code=404, detail=f"student {name!r} not found")
+        students.append(u)
+    if not students:
+        raise HTTPException(status_code=422, detail="student_ids or usernames is required")
+    if any(u["role"] != "student" for u in students):
+        raise HTTPException(status_code=422, detail="assignee must be a student")
+    assigned = [store_auth.assign(u["id"], scenario_id) for u in {u["id"]: u for u in students}.values()]
+    return {"scenario_id": scenario_id, "assigned": assigned}
+
+
+@router.get("/students")
+def list_students(_: dict = Depends(require_user("instructor"))):
+    return {"students": [{"id": u["id"], "username": u["username"]} for u in store_auth.list_users("student")]}
+
+
+@router.get("/progress")
+def progress(_: dict = Depends(require_user("instructor"))):
+    return {"progress": store_auth.exercise_progress()}
+
+
+# ---------- student ----------
+
+def _student_exercise(student_id: int, scenario_id: str | None) -> dict[str, Any]:
+    mine = store_auth.assigned_exercises(student_id)
+    if scenario_id is not None:
+        mine = [e for e in mine if e["scenario_id"] == scenario_id]
+    if not mine:
+        raise HTTPException(status_code=404, detail={"code": "no_exercise",
+                                                     "message": "no exercise is assigned to you"})
+    return mine[-1]                      # the most recent assignment, as the lab uses
+
+
+@student_router.get("/exercise")
+def my_exercise(user: dict = Depends(require_user("student"))):
+    mine = store_auth.assigned_exercises(user["id"])
+    if not mine:
+        return {"exercise": None}
+    ex = mine[-1]
+    return {"exercise": {"scenario_id": ex["scenario_id"], "title": ex["title"], "difficulty": ex["difficulty"],
+                         "description": ex["description"],
+                         **store_auth.exercise_score(user["id"], ex["scenario_id"])}}
+
+
+@student_router.post("/flag")
+def submit_flag(body: FlagSubmitBody, user: dict = Depends(require_user("student"))):
+    ex = _student_exercise(user["id"], body.scenario_id)
+    try:
+        r = store_auth.submit_flag(user["id"], ex["scenario_id"], body.value)
+    except store_auth.RateLimited as e:
+        raise HTTPException(status_code=429, headers={"Retry-After": str(e.retry_after)},
+                            detail={"code": "rate_limited", "message": str(e), "retry_after": e.retry_after})
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail={"code": "bad_value", "message": str(e)})
+    except KeyError:
+        raise HTTPException(status_code=404, detail={"code": "no_exercise", "message": "no exercise is assigned to you"})
+    return {"scenario_id": r["scenario_id"], "correct": r["correct"], "solved": r["solved"],
+            "attempts": r["attempts"], "solved_at": r["solved_at"]}

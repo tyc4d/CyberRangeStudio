@@ -68,6 +68,8 @@ ROUTER_STATUS = {
     "auth": _safe_include("app.routers.auth"),           # student platform: auth & identity
     "student": _safe_include("app.routers.student"),     # student platform: per-student labs
     "instructor_labs": _safe_include("app.routers.student", "instructor_router"),
+    "exercises": _safe_include("app.routers.exercises"),                    # student platform: exercise catalog
+    "exercise_flag": _safe_include("app.routers.exercises", "student_router"),  # student platform: flag scoring
 }
 
 

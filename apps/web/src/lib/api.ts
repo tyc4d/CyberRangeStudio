@@ -196,6 +196,24 @@ export interface LabView {
   target_hint?: { scenario_name?: string | null; targets: string[] };
 }
 
+/* ---------- exercises + flag scoring (Phase 5). Flag values are never sent back by the API. ---------- */
+export type Difficulty = "easy" | "medium" | "hard";
+export interface Exercise {
+  scenario_id: string; title: string; difficulty: Difficulty; description: string;
+  flag_set: boolean; flag_source: "value" | "marker"; proof_id?: string | null;
+  created_at?: number; updated_at?: number;
+}
+export interface ExerciseScore { attempts: number; solved: boolean; solved_at?: number | null; last_attempt_at?: number | null }
+export interface MyExercise extends ExerciseScore { scenario_id: string; title: string; difficulty: Difficulty; description: string }
+export interface FlagResult { scenario_id: string; correct: boolean; solved: boolean; attempts: number; solved_at?: number | null }
+export interface ExerciseMarker { proof_id: string; validated: boolean; objective_reached: boolean }
+export interface ProgressRow extends ExerciseScore {
+  student_id: number; username: string; scenario_id: string; title: string; difficulty: Difficulty; assigned_at?: number;
+}
+export interface ExerciseInput {
+  title?: string; difficulty?: Difficulty; description?: string; flag?: string; seed_from_marker?: boolean; proof_id?: string;
+}
+
 /** The caller's lab private key as a file. Not JSON, so it does not go through req(). */
 async function labKey(): Promise<{ filename: string; text: string }> {
   const path = "/api/student/lab/key";
@@ -221,6 +239,19 @@ export const api = {
     start: () => post<LabView>("/api/student/lab/start"),
     stop: () => post<LabView>("/api/student/lab/stop"),
     key: labKey,
+    exercise: () => req<{ exercise: MyExercise | null }>("/api/student/exercise"),
+    submitFlag: (value: string) => post<FlagResult>("/api/student/flag", { value }),
+  },
+  // Phase 5 instructor exercise catalog, assignment and progress.
+  exercises: {
+    list: () => req<{ exercises: Exercise[] }>("/api/instructor/exercises"),
+    save: (scenarioId: string, body: ExerciseInput) =>
+      req<Exercise>(`/api/instructor/exercises/${enc(scenarioId)}`, { method: "PUT", body: JSON.stringify(body) }),
+    markers: (scenarioId: string) => req<{ markers: ExerciseMarker[] }>(`/api/instructor/exercises/${enc(scenarioId)}/marker`),
+    assign: (scenarioId: string, studentIds: number[]) =>
+      post<{ scenario_id: string; assigned: unknown[] }>(`/api/instructor/exercises/${enc(scenarioId)}/assign`, { student_ids: studentIds }),
+    students: () => req<{ students: { id: number; username: string }[] }>("/api/instructor/students"),
+    progress: () => req<{ progress: ProgressRow[] }>("/api/instructor/progress"),
   },
   // student-platform auth & identity (/api/auth). Instructor-only routes answer 403 for students.
   auth: {

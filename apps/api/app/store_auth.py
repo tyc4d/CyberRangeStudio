@@ -56,6 +56,14 @@ def _conn() -> sqlite3.Connection:
             submitted TEXT, correct INTEGER, ts REAL
         )"""
     )
+    c.execute(
+        """CREATE TABLE IF NOT EXISTS exercises (
+            scenario_id TEXT PRIMARY KEY, title TEXT NOT NULL, flag TEXT NOT NULL,
+            difficulty TEXT NOT NULL DEFAULT 'medium', description TEXT NOT NULL DEFAULT '',
+            flag_source TEXT NOT NULL DEFAULT 'value', proof_id TEXT, created_at REAL, updated_at REAL
+        )"""
+    )
+    c.execute("CREATE INDEX IF NOT EXISTS ix_flag_sub_student ON flag_submissions(student_id, scenario_id, ts)")
     return c
 
 
@@ -207,12 +215,18 @@ def set_flag(scenario_id: str, value: str) -> dict[str, Any]:
     now = time.time()
     with _LOCK, _conn() as c:
         c.execute("INSERT OR REPLACE INTO flags(scenario_id,value,updated_at) VALUES(?,?,?)", (scenario_id, value, now))
+        # Keep one source of truth: an exercise's flag follows the instructor's latest set-flag.
+        c.execute("UPDATE exercises SET flag=?, flag_source='value', proof_id=NULL, updated_at=? WHERE scenario_id=?",
+                  (value, now, scenario_id))
     return {"scenario_id": scenario_id, "updated_at": now}
 
 
 def get_flag(scenario_id: str) -> str | None:
+    """The scoring flag: the exercise's flag when the scenario is an exercise, else the plain per-scenario flag."""
     with _LOCK, _conn() as c:
-        row = c.execute("SELECT value FROM flags WHERE scenario_id=?", (scenario_id,)).fetchone()
+        row = c.execute("SELECT flag AS value FROM exercises WHERE scenario_id=?", (scenario_id,)).fetchone()
+        if row is None:
+            row = c.execute("SELECT value FROM flags WHERE scenario_id=?", (scenario_id,)).fetchone()
     return row["value"] if row else None
 
 
@@ -240,6 +254,145 @@ def list_submissions(student_id: int | None = None, scenario_id: str | None = No
     with _LOCK, _conn() as c:
         rows = c.execute(q + " ORDER BY id", args).fetchall()
     return [{**dict(r), "correct": bool(r["correct"])} for r in rows]
+
+
+# ---------- exercises (Phase 5: catalog + scoring) ----------
+
+DIFFICULTIES = ("easy", "medium", "hard")
+FLAG_SOURCES = ("value", "marker")
+MAX_FLAG_LEN = 512
+FLAG_RATE_MAX = int(os.getenv("CR_FLAG_RATE_MAX", "10"))           # attempts allowed ...
+FLAG_RATE_WINDOW = float(os.getenv("CR_FLAG_RATE_WINDOW", "60"))   # ... per this many seconds, per student+exercise
+
+
+class RateLimited(Exception):
+    def __init__(self, retry_after: int):
+        super().__init__(f"too many attempts; retry in {retry_after}s")
+        self.retry_after = retry_after
+
+
+def _exercise(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    """Public view of an exercise. The flag value itself is never part of it."""
+    if row is None:
+        return None
+    return {"scenario_id": row["scenario_id"], "title": row["title"], "difficulty": row["difficulty"],
+            "description": row["description"], "flag_set": bool(row["flag"]), "flag_source": row["flag_source"],
+            "proof_id": row["proof_id"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
+
+
+def upsert_exercise(scenario_id: str, *, title: str | None = None, difficulty: str | None = None,
+                    description: str | None = None, flag: str | None = None, flag_source: str = "value",
+                    proof_id: str | None = None) -> dict[str, Any]:
+    """Mark a scenario as an exercise, or update one. A new exercise needs a title and a flag; on update every
+    field left as None keeps its value. Raises ValueError on bad input."""
+    if not scenario_id:
+        raise ValueError("scenario_id is required")
+    if title is not None:
+        title = title.strip()
+        if not title:
+            raise ValueError("title must not be empty")
+    if difficulty is not None and difficulty not in DIFFICULTIES:
+        raise ValueError(f"difficulty must be one of {DIFFICULTIES}")
+    if flag is not None:
+        flag = flag.strip()
+        if not flag or len(flag) > MAX_FLAG_LEN:
+            raise ValueError(f"flag must be 1-{MAX_FLAG_LEN} characters")
+        if flag_source not in FLAG_SOURCES:
+            raise ValueError(f"flag_source must be one of {FLAG_SOURCES}")
+    now = time.time()
+    with _LOCK, _conn() as c:
+        row = c.execute("SELECT * FROM exercises WHERE scenario_id=?", (scenario_id,)).fetchone()
+        if row is None:
+            if not title or flag is None:
+                raise ValueError("a new exercise needs a title and a flag")
+            c.execute("INSERT INTO exercises(scenario_id,title,flag,difficulty,description,flag_source,proof_id,"
+                      "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                      (scenario_id, title, flag, difficulty or "medium", (description or "").strip(), flag_source,
+                       proof_id if flag_source == "marker" else None, now, now))
+        else:
+            c.execute("UPDATE exercises SET title=?, difficulty=?, description=?, updated_at=? WHERE scenario_id=?",
+                      (title if title is not None else row["title"],
+                       difficulty if difficulty is not None else row["difficulty"],
+                       description.strip() if description is not None else row["description"], now, scenario_id))
+            if flag is not None:
+                c.execute("UPDATE exercises SET flag=?, flag_source=?, proof_id=? WHERE scenario_id=?",
+                          (flag, flag_source, proof_id if flag_source == "marker" else None, scenario_id))
+        return _exercise(c.execute("SELECT * FROM exercises WHERE scenario_id=?", (scenario_id,)).fetchone())
+
+
+def get_exercise(scenario_id: str) -> dict[str, Any] | None:
+    with _LOCK, _conn() as c:
+        return _exercise(c.execute("SELECT * FROM exercises WHERE scenario_id=?", (scenario_id,)).fetchone())
+
+
+def list_exercises() -> list[dict[str, Any]]:
+    with _LOCK, _conn() as c:
+        rows = c.execute("SELECT * FROM exercises ORDER BY created_at, scenario_id").fetchall()
+    return [_exercise(r) for r in rows]
+
+
+def assigned_exercises(student_id: int) -> list[dict[str, Any]]:
+    """The student's assigned scenarios that are exercises, oldest assignment first."""
+    with _LOCK, _conn() as c:
+        rows = c.execute("SELECT e.* FROM assignments a JOIN exercises e ON e.scenario_id = a.scenario_id "
+                         "WHERE a.student_id=? ORDER BY a.id", (student_id,)).fetchall()
+    return [_exercise(r) for r in rows]
+
+
+def _score(c: sqlite3.Connection, student_id: int, scenario_id: str) -> dict[str, Any]:
+    row = c.execute("SELECT COUNT(*) AS n, MIN(CASE WHEN correct=1 THEN ts END) AS solved_at, MAX(ts) AS last "
+                    "FROM flag_submissions WHERE student_id=? AND scenario_id=?", (student_id, scenario_id)).fetchone()
+    return {"attempts": row["n"], "solved": row["solved_at"] is not None, "solved_at": row["solved_at"],
+            "last_attempt_at": row["last"]}
+
+
+def exercise_score(student_id: int, scenario_id: str) -> dict[str, Any]:
+    with _LOCK, _conn() as c:
+        return _score(c, student_id, scenario_id)
+
+
+def submit_flag(student_id: int, scenario_id: str, submitted: str, *, rate_max: int | None = None,
+                rate_window: float | None = None) -> dict[str, Any]:
+    """Score one flag attempt against the exercise's flag (constant-time) and record it.
+
+    Once solved, later submissions are checked but not recorded, so the attempt count stays the count to solve.
+    Raises KeyError when the scenario has no exercise flag, RateLimited when the student sent too many attempts
+    in the window, ValueError for an empty or oversized value. Check, count and insert run under one lock."""
+    value = (submitted or "").strip()
+    if not value or len(value) > MAX_FLAG_LEN:
+        raise ValueError(f"flag must be 1-{MAX_FLAG_LEN} characters")
+    rate_max = FLAG_RATE_MAX if rate_max is None else rate_max
+    rate_window = FLAG_RATE_WINDOW if rate_window is None else rate_window
+    now = time.time()
+    with _LOCK, _conn() as c:
+        row = c.execute("SELECT flag FROM exercises WHERE scenario_id=?", (scenario_id,)).fetchone()
+        if row is None:
+            raise KeyError(scenario_id)
+        correct = hmac.compare_digest(value.encode("utf-8"), row["flag"].encode("utf-8"))
+        score = _score(c, student_id, scenario_id)
+        if score["solved"]:
+            return {"scenario_id": scenario_id, "correct": correct, "solved": True, "already_solved": True,
+                    "attempts": score["attempts"], "solved_at": score["solved_at"]}
+        recent = c.execute("SELECT ts FROM flag_submissions WHERE student_id=? AND scenario_id=? AND ts > ? "
+                           "ORDER BY ts", (student_id, scenario_id, now - rate_window)).fetchall()
+        if len(recent) >= rate_max:
+            oldest = recent[len(recent) - rate_max]["ts"]
+            raise RateLimited(max(1, int(oldest + rate_window - now + 0.999)))
+        c.execute("INSERT INTO flag_submissions(student_id,scenario_id,submitted,correct,ts) VALUES(?,?,?,?,?)",
+                  (student_id, scenario_id, value, int(correct), now))
+        score = _score(c, student_id, scenario_id)
+    return {"scenario_id": scenario_id, "correct": correct, "solved": score["solved"], "already_solved": False,
+            "attempts": score["attempts"], "solved_at": score["solved_at"]}
+
+
+def exercise_progress() -> list[dict[str, Any]]:
+    """One row per (student, assigned exercise): who solved what, with attempt counts."""
+    with _LOCK, _conn() as c:
+        rows = c.execute(
+            "SELECT u.id AS student_id, u.username, e.scenario_id, e.title, e.difficulty, a.created_at AS assigned_at "
+            "FROM assignments a JOIN users u ON u.id = a.student_id JOIN exercises e ON e.scenario_id = a.scenario_id "
+            "WHERE u.role='student' ORDER BY u.username, a.id").fetchall()
+        return [{**dict(r), **_score(c, r["student_id"], r["scenario_id"])} for r in rows]
 
 
 # ---------- first-boot seed ----------
