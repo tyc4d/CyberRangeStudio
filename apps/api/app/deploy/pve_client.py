@@ -193,6 +193,8 @@ class PveClient:
                 if set(params) != {"pid"} or not str(params.get("pid", "")).isdigit():
                     raise PveError("QGA exec-status requires a numeric pid")
                 return
+            if _training_access(self) is not None and _training_get_allowed(path, params):
+                return
             if path not in {
                 "/api2/json/version", "/api2/json/nodes", "/api2/json/pools/cr-range",
                 "/api2/json/nodes/pve4-bbf/status", "/api2/json/nodes/pve4-bbf/storage/local-lvm/status",
@@ -205,6 +207,9 @@ class PveClient:
                 if not (path in {"/api2/json/nodes/pve4-bbf/qemu/900000/config",
                                  "/api2/json/nodes/pve4-bbf/qemu/900000/status/current"}
                         or re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/900[1-9]\d{2}/(?:config|status/current|agent/exec-status|snapshot(?:/deployed/config)?)", path)
+                        # Read-only: the bastion (900002) is a cr-range member, so pool preflight reads it.
+                        or path in {"/api2/json/nodes/pve4-bbf/qemu/900002/config",
+                                    "/api2/json/nodes/pve4-bbf/qemu/900002/status/current"}
                         or re.fullmatch(r"/api2/json/nodes/pve4-bbf/tasks/[^/]+/status", path)):
                     raise PveError("GET endpoint is not allowlisted")
             if params:
@@ -216,6 +221,9 @@ class PveClient:
             raise PveError("HTTP method is not allowlisted")
         if self.settings.mode == "probe":
             raise PveError("writes are disabled in probe mode")
+        access = _training_access(self)
+        if access is not None and _guard_training_write(self, access, method, path, data):
+            return
         if method == "POST" and re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/900000/clone", path):
             if set(data) - {"newid", "name", "pool", "full"}:
                 raise PveError("clone parameters are not allowlisted")
@@ -393,6 +401,64 @@ class PveClient:
         finally:
             self._owner_proof = None
 
+    # ------------------------------------------------------------------ training mode only
+    def configure_training_nic(self, vmid: int, *, scenario_id: str, host_id: str,
+                               backend_instance: str, net0: str, ipconfig0: str) -> Any:
+        """Attach the single access NIC to an owned training worker (never used in analysis mode)."""
+        if _training_access(self) is None:
+            raise PveError("training NIC requires enabled access settings")
+        self._verify_owned_vmid(vmid, scenario_id, host_id, backend_instance)
+        self._training_nic_proof = (vmid, net0, ipconfig0)
+        try:
+            return self.request("PUT", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config",
+                                data={"net0": net0, "ipconfig0": ipconfig0},
+                                purpose="attach single training access NIC")
+        finally:
+            self._training_nic_proof = None
+
+    def request_owned_firewall(self, method: str, vmid: int, suffix: str, *, scenario_id: str,
+                               host_id: str, backend_instance: str,
+                               data: Mapping[str, Any]) -> Any:
+        """Per-VM PVE firewall writes for an owned training worker."""
+        if _training_access(self) is None:
+            raise PveError("VM firewall writes require enabled access settings")
+        if suffix not in {"firewall/options", "firewall/ipset", f"firewall/ipset/{_IPFILTER_SET}",
+                          "firewall/rules"}:
+            raise PveError("firewall path is not allowlisted")
+        self._verify_owned_vmid(vmid, scenario_id, host_id, backend_instance)
+        self._owner_proof = vmid
+        try:
+            return self.request(method, f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/{suffix}", data=data,
+                                purpose="configure owned training worker firewall")
+        finally:
+            self._owner_proof = None
+
+    def verify_bastion(self) -> dict[str, Any]:
+        """The bastion is ours: cr-range member with cyberrange/cr-role-bastion tags and description."""
+        vmid = _BASTION_VMID
+        pool = self.request("GET", "/api2/json/pools/cr-range")
+        if vmid not in _pool_vmids(_response_data(pool).get("members", [])):
+            raise PveError("bastion VM is not a cr-range member")
+        config = _response_data(self.request("GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config"))
+        tags = set(filter(None, str(config.get("tags", "")).split(";")))
+        description = _parse_description(config.get("description", ""))
+        if not {"cyberrange", "cr-role-bastion"}.issubset(tags) or "cr-role-worker" in tags:
+            raise PveError("bastion ownership tags do not match")
+        if description.get("created_by") != "cyberrange" or description.get("role") != "bastion":
+            raise PveError("bastion ownership description does not match")
+        return config
+
+    def bastion_write(self, path: str, *, data: Mapping[str, Any], purpose: str) -> Any:
+        """Only the bastion keys staging write and its fixed atomic rename are ever sent."""
+        if _training_access(self) is None:
+            raise PveError("bastion writes require enabled access settings")
+        self.verify_bastion()
+        self._bastion_proof = _BASTION_VMID
+        try:
+            return self.request("POST", path, data=data, purpose=purpose)
+        finally:
+            self._bastion_proof = None
+
     def configure_creating_clone(self, vmid: int, *, pending_name: str,
                                  source_metadata: Mapping[str, Any], creation_nonce: str,
                                  data: Mapping[str, Any]) -> Any:
@@ -526,6 +592,99 @@ class PveClient:
             raise PveError("stopped PVE clone task has no terminal exit status")
         return {"status": status, "exitstatus": exitstatus if isinstance(exitstatus, str) else None,
                 "task": match.group("task"), "id": match.group("id"), "node": match.group("node")}
+
+
+_BASTION_VMID = 900002
+_IPFILTER_SET = "ipfilter-net0"
+BASTION_MOVE_COMMAND = ("/usr/bin/mv", "-f", "/etc/cr-bastion/authorized_keys.new",
+                        "/etc/cr-bastion/authorized_keys")
+
+
+def _training_access(client: Any) -> Any:
+    """Enabled, validated access settings attached by the backend for a training operation, else None."""
+    access = getattr(client, "access", None)
+    if access is None:
+        return None
+    try:
+        access.validate()
+    except Exception:
+        return None
+    return access
+
+
+def _training_get_allowed(path: str, params: Mapping[str, Any]) -> bool:
+    if params and not (path == f"/api2/json/nodes/pve4-bbf/qemu/{_BASTION_VMID}/agent/exec-status"
+                       and set(params) == {"pid"} and str(params.get("pid", "")).isdigit()):
+        return False
+    return bool(path == "/api2/json/cluster/firewall/options"
+                or re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/900[1-9]\d{2}/firewall/"
+                                r"(?:options|rules|ipset/ipfilter-net0)", path)
+                or re.fullmatch(rf"/api2/json/nodes/pve4-bbf/qemu/{_BASTION_VMID}/"
+                                r"(?:config|status/current|agent/exec-status)", path))
+
+
+def _guard_training_write(client: Any, access: Any, method: str, path: str,
+                          data: Mapping[str, Any]) -> bool:
+    """Validate a training-only write fully (True), or return False to fall through to the
+    unchanged analysis guard. Raises on a training-shaped request that is not exactly right."""
+    from app.deploy.backends import pve_access
+
+    bastion = re.fullmatch(rf"/api2/json/nodes/pve4-bbf/qemu/{_BASTION_VMID}/agent/(exec|file-write)", path)
+    if bastion:
+        if method != "POST" or getattr(client, "_bastion_proof", None) != _BASTION_VMID:
+            raise PveError("bastion write requires fresh bastion ownership proof")
+        if bastion.group(1) == "file-write":
+            if (set(data) != {"file", "content"} or data.get("file") != pve_access.BASTION_KEYS_STAGING
+                    or not isinstance(data.get("content"), str) or len(data["content"]) > 61440):
+                raise PveError("bastion file-write is not the authorized_keys staging file")
+        elif set(data) != {"command"} or tuple(data.get("command") or ()) != BASTION_MOVE_COMMAND:
+            raise PveError("bastion exec is limited to the fixed authorized_keys rename")
+        return True
+    match = re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/(900[1-9]\d{2})/(.+)", path)
+    if not match:
+        return False
+    vmid, suffix = int(match.group(1)), match.group(2)
+    if vmid in PROTECTED_VMIDS:
+        raise PveError("write VMID is protected")
+    if suffix.startswith("firewall/"):
+        if getattr(client, "_owner_proof", None) != vmid:
+            raise PveError("worker firewall write requires fresh ownership proof")
+        if method == "PUT" and suffix == "firewall/options":
+            if dict(data) != {key: value for key, value in pve_access.FIREWALL_OPTIONS.items()}:
+                raise PveError("worker firewall options must be exactly the training policy")
+        elif method == "POST" and suffix == "firewall/ipset":
+            if dict(data) != {"name": _IPFILTER_SET}:
+                raise PveError("only the ipfilter-net0 IP set may be created")
+        elif method == "POST" and suffix == f"firewall/ipset/{_IPFILTER_SET}":
+            import ipaddress
+            try:
+                address = ipaddress.IPv4Address(str(data.get("cidr", "")))
+            except ValueError:
+                raise PveError("ipfilter entry must be one IPv4 address") from None
+            if set(data) != {"cidr"} or str(address) not in access.pool():
+                raise PveError("ipfilter entry must be one address from the access pool")
+        elif method == "POST" and suffix == "firewall/rules":
+            if dict(data) != pve_access.firewall_rule(access):
+                raise PveError("worker firewall rule must be exactly the bastion SSH ingress rule")
+        else:
+            raise PveError("worker firewall write is not allowlisted")
+        return True
+    if suffix == "config" and method == "PUT" and set(data) == {"net0", "ipconfig0"}:
+        proof = getattr(client, "_training_nic_proof", None)
+        if (not isinstance(proof, tuple) or proof != (vmid, data.get("net0"), data.get("ipconfig0"))
+                or data.get("net0") != pve_access.net0_value(access)
+                or not re.fullmatch(r"ip=(\d{1,3}(?:\.\d{1,3}){3})/\d{1,2}", str(data.get("ipconfig0")))
+                or str(data["ipconfig0"])[3:].split("/")[0] not in access.pool()
+                or data.get("ipconfig0") != pve_access.ipconfig0_value(access, str(data["ipconfig0"])[3:].split("/")[0])):
+            raise PveError("training NIC must be exactly one access-bridge NIC with a pool address and no gateway")
+        return True
+    if suffix == "agent/file-write" and method == "POST" and data.get("file") in pve_access.TRAINING_GUEST_FILES:
+        if getattr(client, "_owner_proof", None) != vmid:
+            raise PveError("worker write requires fresh pool/tag/description ownership proof")
+        if set(data) != {"file", "content"} or not isinstance(data.get("content"), str) or len(data["content"]) > 61440:
+            raise PveError("training guest file-write exceeds the strict allowlist/bound")
+        return True
+    return False
 
 
 def _worker_vmid(value: Any) -> bool:

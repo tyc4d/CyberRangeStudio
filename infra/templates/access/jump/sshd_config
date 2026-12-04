@@ -1,0 +1,23 @@
+# cr-jump sshd: key-only login for the single lab user; no forwarding of any kind.
+Port 22
+HostKey /etc/ssh/ssh_host_ed25519_key
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+# Written by the platform through QGA, bind-mounted read-only, one restricted line per lease.
+AuthorizedKeysFile /etc/cr-jump/authorized_keys
+AllowUsers student
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no
+PermitUserEnvironment no
+PermitListen none
+ClientAliveInterval 60
+ClientAliveCountMax 3
+MaxSessions 4
+MaxAuthTries 3
+LogLevel VERBOSE

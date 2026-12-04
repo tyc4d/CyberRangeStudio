@@ -16,8 +16,11 @@ from urllib.parse import quote
 
 import yaml
 
-from app.deploy.pve_client import PveClient, PveError, PveSettings, PROTECTED_VMIDS, redact, redact_output
+from app.deploy.pve_client import (BASTION_MOVE_COMMAND, PveClient, PveError, PveSettings, PROTECTED_VMIDS,
+                                   redact, redact_output)
 from app.deploy.backends.probe_supervisor import PROBE_SUPERVISOR_PATH, PROBE_SUPERVISOR_SCRIPT
+from app.deploy.backends import pve_access
+from app.deploy.backends.pve_access import AccessError, AccessSettings
 
 WORKER_MEMORY_MIB = 4096
 WORKER_VCPUS = 2
@@ -39,6 +42,7 @@ _PROBE_TERMINAL_STATES = ("cancelled", "completed", "failed")
 _SHUTDOWN_FORCE_AFTER_SECONDS = 90
 _NONCE_RE = re.compile(r"^[a-f0-9]{12}$")
 _OWNER_TOKEN_RE = re.compile(r"^[a-f0-9]{32}$")
+DEPLOY_MODES = ("analysis", "training")
 
 
 class ProxmoxBackendError(RuntimeError):
@@ -457,9 +461,12 @@ def _demo_app_files(compose: Mapping[str, Any]) -> dict[str, str]:
 class ProxmoxBackend:
     """One disposable worker VM per scenario; no host Docker fallback exists here."""
 
-    def __init__(self, settings: PveSettings | None = None, *, client: PveClient | None = None):
+    def __init__(self, settings: PveSettings | None = None, *, client: PveClient | None = None,
+                 access: AccessSettings | None = None):
         self.settings = settings or PveSettings.from_env()
         self.client = client or PveClient(self.settings)
+        # Training (student SSH) settings; None means "read from env on first training use".
+        self._access = access
 
     @classmethod
     def from_env(cls) -> "ProxmoxBackend":
@@ -678,18 +685,22 @@ class ProxmoxBackend:
                 "attach_lab_network": False, "writes_sent": False}
 
     def up(self, scenario_id: str, compose_yaml: str, *, host_id: str = "worker",
-           attach_lab_network: bool = False, compose_sha256: str | None = None) -> dict[str, Any]:
+           attach_lab_network: bool = False, compose_sha256: str | None = None,
+           deploy_mode: str = "analysis") -> dict[str, Any]:
+        if deploy_mode not in DEPLOY_MODES:
+            raise ProxmoxBackendError("deploy_mode must be 'analysis' or 'training'")
         with _placement_lock(self.settings.reservation_db) as reservation_db:
             return self._up_locked(scenario_id, compose_yaml, host_id=host_id,
                                    attach_lab_network=attach_lab_network, compose_sha256=compose_sha256,
-                                   reservation_db=reservation_db)
+                                   reservation_db=reservation_db, training=deploy_mode == "training")
 
     def _up_locked(self, scenario_id: str, compose_yaml: str, *, host_id: str,
            attach_lab_network: bool = False, compose_sha256: str | None = None,
-           reservation_db: sqlite3.Connection) -> dict[str, Any]:
+           reservation_db: sqlite3.Connection, training: bool = False) -> dict[str, Any]:
         scenario_id, host_id = _safe_id(scenario_id, "scenario id"), _safe_id(host_id, "host id")
         if attach_lab_network:
             raise ProxmoxBackendError("PVE workers are zero-NIC; attach_lab_network is unsupported")
+        access = self._training_settings() if training else None
         held_reservations = _reservations(reservation_db) if self.settings.mode == "live" else []
         if any(held["state"] != "active" for held in held_reservations):
             return {"ok": False, "state": "reservation_conflict",
@@ -707,12 +718,23 @@ class ProxmoxBackend:
             raise ProxmoxBackendError("source Compose digest mismatch")
         compose_yaml, parsed_compose = _normalize_compose(compose_yaml, scenario_id)
         demo_files = _demo_app_files(parsed_compose)
+        if access is not None:
+            # Validate the training topology against a placeholder pool address before any write.
+            try:
+                pve_access.training_compose(parsed_compose, scenario_id, access, access.pool()[0])
+            except AccessError as exc:
+                raise ProxmoxBackendError(str(exc)) from None
         if len(compose_yaml.encode()) > 60_000:
             raise ProxmoxBackendError("normalized Compose document exceeds the PVE guest-agent 60 KB write bound")
         digest = hashlib.sha256(compose_yaml.encode()).hexdigest()
         ready = self.preflight()
         if not ready["ok"]:
             return {"ok": False, "state": "preflight_failed", "preflight": ready}
+        if access is not None:
+            training_ready = self.training_preflight()
+            if not training_ready["ok"]:
+                return {"ok": False, "state": "preflight_failed", "preflight": ready,
+                        "training_preflight": training_ready}
         vmid = self._next_vmid()
         if any(held["vmid"] == vmid for held in held_reservations):
             raise ProxmoxBackendError("candidate VMID already holds a durable reservation; manual reconciliation required")
@@ -735,11 +757,36 @@ class ProxmoxBackend:
                                  recovery_identity=_recovery_identity(scenario_id, host_id, nonce),
                                  delete_intent="not_requested")
             generation_id = _reservation(reservation_db, vmid)["generation_id"]
+        lease: dict[str, Any] | None = None
+        student_key: pve_access.StudentKey | None = None
+        bastion_published = False
+        description_fields: dict[str, Any] = {}
+        if access is not None:
+            try:
+                student_key = pve_access.generate_student_key(f"cr-lab-{vmid}")
+                if reservation_written:
+                    lease = pve_access.allocate_lease(reservation_db, access, vmid=vmid, scenario_id=scenario_id,
+                                                      host_id=host_id, key=student_key)
+                else:
+                    lease = {"vmid": vmid, "ip": access.pool()[0], "state": "planned",
+                             "expires_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat()}
+                compose_yaml, parsed_compose = pve_access.training_compose(parsed_compose, scenario_id,
+                                                                           access, lease["ip"])
+            except AccessError as exc:
+                if reservation_written:
+                    _clear_reservation(reservation_db, scenario_id=scenario_id, host_id=host_id, vmid=vmid)
+                    self._release_lease(reservation_db, vmid, bastion_published=False)
+                return {"ok": False, "state": "failed", "vmid": vmid, "error": str(exc)}
+            if len(compose_yaml.encode()) > 60_000:
+                raise ProxmoxBackendError("normalized Compose document exceeds the PVE guest-agent 60 KB write bound")
+            digest = hashlib.sha256(compose_yaml.encode()).hexdigest()
+            description_fields = {"deploy_mode": "training", "access_ip": lease["ip"]}
         description = json.dumps({"created_by": OWNER, "scenario_id": scenario_id, "host_id": host_id,
                                   "created_at": datetime.now(timezone.utc).isoformat(), "template": 900000,
                                   "compose_sha256": digest, "backend_instance": _BACKEND_INSTANCE, "role": "worker",
                                   "creation_nonce": nonce,
-                                  "reservation_owner": _reservation_owner(reservation_db)},
+                                  "reservation_owner": _reservation_owner(reservation_db),
+                                  **description_fields},
                                  sort_keys=True, separators=(",", ":"))
         vmname = f"cr-{_pve_vm_name_id(scenario_id[:20])}-worker"
         result: dict[str, Any] = {"ok": False, "vmid": vmid, "scenario_id": scenario_id,
@@ -771,13 +818,26 @@ class ProxmoxBackend:
                                                        "tags": f"cyberrange;cr-scn-{_pve_vm_name_id(scenario_id[:20])};cr-role-worker;cr-inst-{_BACKEND_INSTANCE}",
                                                        "description": description})
             ownership_configured = True
+            if access is not None:
+                self._configure_training_network(vmid, scenario_id, host_id, access, lease["ip"])
             if self.settings.mode == "dry-run":
-                return {"ok": True, "state": "planned", "vmid": vmid, "scenario_id": scenario_id,
-                        "compose_sha256": digest, "writes_sent": False, "plan": redact(self.client.records)}
+                planned = {"ok": True, "state": "planned", "vmid": vmid, "scenario_id": scenario_id,
+                           "compose_sha256": digest, "writes_sent": False, "plan": redact(self.client.records)}
+                if access is not None:
+                    planned["deploy_mode"] = "training"
+                    planned["access"] = {"access_ip": lease["ip"]}
+                return planned
             self._assert_owned(vmid, scenario_id, host_id)
             self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/start", {},
                               scenario_id, host_id, "start owned worker VM")
             self._wait_qga(vmid, scenario_id, host_id)
+            if access is not None:
+                # Guest filter goes up before any container (and so the jump port) exists.
+                self._guest_write(vmid, pve_access.JUMP_KEYS_GUEST,
+                                  pve_access.render_jump_authorized_keys(student_key.public_key,
+                                                                         lease["expires_at"], vmid),
+                                  scenario_id, host_id)
+                self._apply_guest_nft(vmid, scenario_id, host_id, lease["ip"])
             self._guest_write(vmid, "/opt/cr-runtime/docker-compose.yml", compose_yaml, scenario_id, host_id)
             generated_secret = secrets.token_urlsafe(24)
             compose_env = ("CR_BIND_IP=127.0.0.1\nCR_PG_AUTH_METHOD=trust\n"
@@ -808,7 +868,8 @@ class ProxmoxBackend:
                 if detail:
                     message += f": {detail}"
                 raise ProxmoxBackendError(message)
-            isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id)
+            isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id,
+                                              reservation_db=reservation_db)
             if not isolation.get("checked") or not isolation.get("isolated"):
                 raise ProxmoxBackendError("worker isolation verification failed; deployment rejected")
             self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/snapshot",
@@ -822,6 +883,15 @@ class ProxmoxBackend:
             if not bridge_v1_after.get("checked") or not bridge_v1_after.get("ok"):
                 detail = "; ".join(bridge_v1_after.get("errors", [])) or "bridge state is unverified"
                 raise ProxmoxBackendError(f"V1 isolated bridge check failed after deployment: {detail}")
+            if access is not None:
+                bastion_published = True   # from here on the bastion may hold the key
+                self._sync_bastion(reservation_db, access)
+                result.update(deploy_mode="training", access={
+                    "access_ip": lease["ip"], "ssh_port": pve_access.ACCESS_SSH_PORT,
+                    "user": pve_access.JUMP_USER, "key_fingerprint": student_key.fingerprint,
+                    "expires_at": lease["expires_at"],
+                    # Returned exactly once; never persisted by the backend.
+                    "private_key": student_key.private_key})
             result.update(ok=True, state="running", compose_sha256=digest, isolation=isolation,
                           containers=containers)
             if reservation_written:
@@ -943,6 +1013,10 @@ class ProxmoxBackend:
                 result["recoverable_orphan"] = {"vmid": vmid, "scenario_id": scenario_id,
                                                  "host_id": host_id, "pending_name": pending_name,
                                                  "state": "requires_manual_reconciliation"}
+            if access is not None and reservation_written:
+                result["access_revocation"] = self._release_lease(reservation_db, vmid,
+                                                                  bastion_published=bastion_published,
+                                                                  access=access)
             return result
 
     def status(self, scenario_id: str, *, vmid: int, host_id: str = "worker") -> dict[str, Any]:
@@ -984,7 +1058,8 @@ class ProxmoxBackend:
                     f"worker reset is blocked by {active_probe['state']} probe operation {active_probe['operation_id']}"
                 )
             config = self._assert_owned(vmid, scenario_id, host_id)
-            if any(re.fullmatch(r"net\d+", str(key)) and value for key, value in config.items()):
+            training_ip = self._training_reset_gate(reservation_db, config, vmid)
+            if training_ip is None and any(re.fullmatch(r"net\d+", str(key)) and value for key, value in config.items()):
                 raise ProxmoxBackendError("refusing reset because the worker is not zero-NIC")
             expected_digest = _description(config.get("description", "")).get("compose_sha256")
             if not isinstance(expected_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_digest):
@@ -1014,7 +1089,11 @@ class ProxmoxBackend:
             self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/start", {},
                               scenario_id, host_id, "start reset owned worker")
             self._wait_qga(vmid, scenario_id, host_id)
-            isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id)
+            if training_ip is not None:
+                # nftables state is not part of the disk snapshot; restore the guest filter first.
+                self._apply_guest_nft(vmid, scenario_id, host_id, training_ip)
+            isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id,
+                                              reservation_db=reservation_db)
             if not isolation.get("checked") or not isolation.get("isolated"):
                 raise ProxmoxBackendError("worker isolation could not be confirmed after reset; reservation retained")
             compose_start = self._guest_exec(
@@ -1027,7 +1106,8 @@ class ProxmoxBackend:
                 if detail:
                     message += f": {detail}"
                 raise ProxmoxBackendError(message)
-            isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id)
+            isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id,
+                                              reservation_db=reservation_db)
             if not isolation.get("checked") or not isolation.get("isolated"):
                 raise ProxmoxBackendError("worker isolation could not be confirmed after restoring services; reservation retained")
             compose = self._compose_ps(vmid, scenario_id, host_id)
@@ -1074,13 +1154,19 @@ class ProxmoxBackend:
         if expected_services is not None and not expected_services.issubset(observed_services):
             raise ProxmoxBackendError("worker Compose status omitted one or more planned services")
 
-    def isolation_report(self, scenario_id: str, *, vmid: int, host_id: str) -> dict[str, Any]:
+    def isolation_report(self, scenario_id: str, *, vmid: int, host_id: str,
+                         reservation_db: sqlite3.Connection | None = None) -> dict[str, Any]:
         """Fail-closed isolation evidence from PVE config and the owned guest's Docker networks."""
         scenario_id, host_id = _safe_id(scenario_id, "scenario id"), _safe_id(host_id, "host id")
         report: dict[str, Any] = {"isolated": False, "checked": False,
                                   "evidence": {"backend": "proxmox", "vmid": vmid}, "details": []}
         try:
             config = self._assert_owned(vmid, scenario_id, host_id)
+            if "deploy_mode" in _description(config.get("description", "")):
+                # Only a worker this backend created in training mode carries the marker; it is
+                # judged by the stricter training topology, never by relaxing the analysis rules.
+                return self._training_isolation_report(scenario_id, vmid=vmid, host_id=host_id,
+                                                       config=config, reservation_db=reservation_db)
             nic_fields = {key: value for key, value in config.items()
                           if re.fullmatch(r"net\d+", str(key)) and value}
             report["evidence"]["vm_has_nic"] = bool(nic_fields)
@@ -1161,6 +1247,361 @@ class ProxmoxBackend:
         except (PveError, ProxmoxBackendError, KeyError, TypeError, ValueError) as exc:
             report["details"].append(str(redact(str(exc))))
             return report
+
+    # ================================================================== training mode (student SSH)
+    # Everything below runs only for deploy_mode="training". Analysis workers never reach it.
+
+    def _training_settings(self) -> AccessSettings:
+        access = self._access or AccessSettings.from_env()
+        try:
+            access.validate()
+        except AccessError as exc:
+            raise ProxmoxBackendError(str(exc)) from None
+        self._access = access
+        # The client guard accepts training-only endpoints only while these settings are attached.
+        self.client.access = access
+        return access
+
+    def _access_bridge_report(self, access: AccessSettings) -> dict[str, Any]:
+        """Same read-only proof as V1, for the access bridge: no uplink port, no host address."""
+        try:
+            rows = self._get("/api2/json/nodes/pve4-bbf/network")
+            matches = [row for row in rows if isinstance(row, Mapping) and row.get("iface") == access.bridge] \
+                if isinstance(rows, list) else []
+            if len(matches) != 1:
+                return {"ok": False, "iface": access.bridge, "errors": [f"{access.bridge} does not exist on the node"]}
+            row = matches[0]
+            errors = []
+            if row.get("type") != "bridge":
+                errors.append("access interface is not a Linux bridge")
+            if "bridge_ports" not in row or row.get("bridge_ports") != "":   # missing = unknown, not empty
+                errors.append("access bridge has a member port (uplink) or it is unverifiable")
+            if any(row.get(key) not in (None, "") for key in ("address", "cidr", "gateway", "address6",
+                                                                  "cidr6", "gateway6")):
+                errors.append("access bridge has a host address or gateway")
+            if row.get("bridge_vlan_aware") not in (None, 0, "0", ""):
+                errors.append("access bridge must not be VLAN-aware (per-VM firewall is the separation)")
+            return {"ok": not errors, "iface": access.bridge, "errors": errors}
+        except (PveError, ProxmoxBackendError, TypeError, ValueError) as exc:
+            return {"ok": False, "iface": access.bridge, "errors": [str(redact(str(exc)))[:300]]}
+
+    def _datacenter_firewall_enabled(self) -> bool:
+        """Per-VM rules are inert unless the datacenter firewall is on. Unreadable means not proven."""
+        options = self._get("/api2/json/cluster/firewall/options")
+        return isinstance(options, Mapping) and str(options.get("enable", "0")) == "1"
+
+    def training_preflight(self) -> dict[str, Any]:
+        """Read-only, fail-closed checks that only the owner's one-time host setup can satisfy."""
+        report: dict[str, Any] = {"ok": False, "checks": {}, "errors": []}
+        try:
+            access = self._training_settings()
+        except ProxmoxBackendError as exc:
+            report["errors"].append(str(exc))
+            return report
+        bridge = self._access_bridge_report(access)
+        report["checks"]["access_bridge"] = bridge
+        report["errors"].extend(bridge["errors"])
+        try:
+            enabled = self._datacenter_firewall_enabled()
+            report["checks"]["datacenter_firewall"] = enabled
+            if not enabled:
+                report["errors"].append("datacenter firewall is not enabled; per-VM rules would not apply")
+        except (PveError, ProxmoxBackendError, TypeError, ValueError):
+            report["checks"]["datacenter_firewall"] = None
+            report["errors"].append("datacenter firewall state is unreadable (token needs Sys.Audit on /)")
+        try:
+            self.client.verify_bastion()
+            state = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{pve_access.BASTION_VMID}/status/current")
+            report["checks"]["bastion"] = state.get("status") if isinstance(state, Mapping) else None
+            if report["checks"]["bastion"] != "running":
+                report["errors"].append("bastion VM is not running")
+        except (PveError, ProxmoxBackendError, TypeError, ValueError) as exc:
+            report["checks"]["bastion"] = None
+            report["errors"].append(f"bastion VM is not verified: {redact(str(exc))}"[:300])
+        report["ok"] = not report["errors"]
+        return report
+
+    def _configure_training_network(self, vmid: int, scenario_id: str, host_id: str,
+                                    access: AccessSettings, ip: str) -> None:
+        """While the clone is still stopped: one NIC + hypervisor firewall, then read both back."""
+        if self.settings.mode == "dry-run":
+            return
+        self._await_operation(self.client.configure_training_nic(
+            vmid, scenario_id=scenario_id, host_id=host_id, backend_instance=_BACKEND_INSTANCE,
+            net0=pve_access.net0_value(access), ipconfig0=pve_access.ipconfig0_value(access, ip)))
+        for method, suffix, data in (
+                ("PUT", "firewall/options", dict(pve_access.FIREWALL_OPTIONS)),
+                ("POST", "firewall/ipset", {"name": pve_access.IPFILTER_SET}),
+                ("POST", f"firewall/ipset/{pve_access.IPFILTER_SET}", {"cidr": ip}),
+                ("POST", "firewall/rules", pve_access.firewall_rule(access))):
+            self._await_operation(self.client.request_owned_firewall(
+                method, vmid, suffix, scenario_id=scenario_id, host_id=host_id,
+                backend_instance=_BACKEND_INSTANCE, data=data))
+        errors = self._training_static_errors(vmid, self._assert_owned(vmid, scenario_id, host_id), access, ip)
+        if errors:
+            raise ProxmoxBackendError("training network read-back failed: " + "; ".join(errors))
+
+    def _training_static_errors(self, vmid: int, config: Mapping[str, Any], access: AccessSettings,
+                                ip: str) -> list[str]:
+        errors = pve_access.training_nic_errors(config, access, ip)
+        base = f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/firewall"
+        errors += pve_access.firewall_errors(self._get(f"{base}/options"), self._get(f"{base}/rules"),
+                                             self._get(f"{base}/ipset/{pve_access.IPFILTER_SET}"), access, ip)
+        return errors
+
+    def _guest_access_iface(self, vmid: int, config: Mapping[str, Any], scenario_id: str,
+                            host_id: str) -> str:
+        """Map net0's PVE MAC to the guest interface name (never guess `ens18`)."""
+        mac = pve_access.parse_net(str(config.get("net0", ""))).get("macaddr", "").lower()
+        links = self._guest_exec(vmid, ["/usr/sbin/ip", "-j", "link", "show"],
+                                 scenario_id=scenario_id, host_id=host_id, timeout=20)
+        try:
+            rows = json.loads(links.get("stdout", "")) if int(links.get("exitcode", 1)) == 0 else []
+        except (TypeError, ValueError):
+            rows = []
+        names = [row.get("ifname") for row in rows if isinstance(row, Mapping)
+                 and str(row.get("address", "")).lower() == mac and mac]
+        if len(names) != 1 or not isinstance(names[0], str):
+            raise ProxmoxBackendError("guest access interface could not be matched to net0's MAC address")
+        return names[0]
+
+    def _apply_guest_nft(self, vmid: int, scenario_id: str, host_id: str, ip: str) -> str:
+        config = self._assert_owned(vmid, scenario_id, host_id)
+        iface = self._guest_access_iface(vmid, config, scenario_id, host_id)
+        try:
+            ruleset = pve_access.render_guest_nft(iface, ip)
+        except AccessError as exc:
+            raise ProxmoxBackendError(str(exc)) from None
+        self._guest_write(vmid, pve_access.NFT_GUEST, ruleset, scenario_id, host_id)
+        applied = self._guest_exec(vmid, ["/usr/sbin/nft", "-f", pve_access.NFT_GUEST],
+                                   scenario_id=scenario_id, host_id=host_id, timeout=30)
+        if int(applied.get("exitcode", 1)) != 0:
+            raise ProxmoxBackendError("guest access filter (nftables) could not be applied")
+        return iface
+
+    def _training_reset_gate(self, reservation_db: sqlite3.Connection, config: Mapping[str, Any],
+                             vmid: int) -> str | None:
+        """None for analysis workers (zero-NIC rule applies unchanged); the lease IP for training."""
+        description = _description(config.get("description", ""))
+        if "deploy_mode" not in description:
+            return None
+        if description.get("deploy_mode") != "training":
+            raise ProxmoxBackendError("worker carries an unknown deploy mode")
+        access = self._training_settings()
+        lease = pve_access.lease_for(reservation_db, vmid)
+        if lease is None or lease["state"] != "active" or lease["ip"] != description.get("access_ip"):
+            raise ProxmoxBackendError("training worker has no matching active access lease")
+        errors = self._training_static_errors(vmid, config, access, lease["ip"])
+        if errors:
+            raise ProxmoxBackendError("refusing reset: training topology is not exact: " + "; ".join(errors))
+        return lease["ip"]
+
+    def _training_isolation_report(self, scenario_id: str, *, vmid: int, host_id: str,
+                                   config: Mapping[str, Any],
+                                   reservation_db: sqlite3.Connection | None) -> dict[str, Any]:
+        if reservation_db is None:
+            with _placement_lock(self.settings.reservation_db) as db:
+                return self._training_isolation_report(scenario_id, vmid=vmid, host_id=host_id,
+                                                       config=config, reservation_db=db)
+        report: dict[str, Any] = {"isolated": False, "checked": False,
+                                  "evidence": {"backend": "proxmox", "vmid": vmid, "deploy_mode": "training"},
+                                  "details": []}
+        details = report["details"]
+        try:
+            description = _description(config.get("description", ""))
+            if description.get("deploy_mode") != "training":
+                details.append("worker carries an unknown deploy mode")
+                return report
+            access = self._training_settings()
+            # 1. Ownership nonce + durable lease agree with what PVE says about this VM.
+            held = _reservation(reservation_db, vmid)
+            try:
+                held_nonce = json.loads(held.get("recovery_identity_json") or "{}").get("creation_nonce") \
+                    if held else None
+            except (TypeError, ValueError):
+                held_nonce = None
+            if (held is None or held["scenario_id"] != scenario_id or held["host_id"] != host_id
+                    or not held_nonce or held_nonce != description.get("creation_nonce")):
+                details.append("training worker does not match its durable reservation and creation nonce")
+                return report
+            lease = pve_access.lease_for(reservation_db, vmid)
+            ip = description.get("access_ip")
+            if (lease is None or lease["state"] != "active" or lease["ip"] != ip
+                    or lease["scenario_id"] != scenario_id or lease["host_id"] != host_id):
+                details.append("training worker has no matching active access lease")
+                return report
+            report["evidence"]["access_ip"] = ip
+            # 2. Hypervisor view: exactly one access NIC, no gateway, per-VM firewall exact, datacenter on.
+            static_errors = self._training_static_errors(vmid, config, access, ip)
+            report["evidence"]["vm_nics"] = sorted(key for key, value in config.items()
+                                                   if re.fullmatch(r"net\d+", str(key)) and value)
+            try:
+                datacenter = self._datacenter_firewall_enabled()
+            except (PveError, ProxmoxBackendError, TypeError, ValueError):
+                datacenter = False
+            report["evidence"]["datacenter_firewall"] = datacenter
+            if not datacenter:
+                static_errors.append("datacenter firewall is not proven enabled")
+            if static_errors:
+                report["checked"] = True
+                details.extend(static_errors)
+                return report
+            status = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/current")
+            report["evidence"]["vm_state"] = status.get("status", "unknown")
+            if status.get("status") != "running":
+                details.append("guest isolation could not be checked while VM is stopped")
+                return report
+            # 3. Guest view: no default route, only the leased address, filter loaded.
+            iface = self._guest_access_iface(vmid, config, scenario_id, host_id)
+            routes = self._guest_exec(vmid, ["/usr/sbin/ip", "-j", "-4", "route", "show", "default"],
+                                      scenario_id=scenario_id, host_id=host_id, timeout=20)
+            addresses = self._guest_exec(vmid, ["/usr/sbin/ip", "-j", "-4", "addr", "show", "dev", iface],
+                                         scenario_id=scenario_id, host_id=host_id, timeout=20)
+            nft = self._guest_exec(vmid, ["/usr/sbin/nft", "-j", "list", "table", "inet", pve_access.NFT_TABLE],
+                                   scenario_id=scenario_id, host_id=host_id, timeout=20)
+            guest_errors: list[str] = []
+            try:
+                default_routes = json.loads(routes.get("stdout") or "[]")
+                assigned = [info.get("local") for row in json.loads(addresses.get("stdout") or "[]")
+                            for info in row.get("addr_info", [])]
+            except (TypeError, ValueError, AttributeError):
+                default_routes, assigned = None, None
+            if int(routes.get("exitcode", 1)) != 0 or default_routes != []:
+                guest_errors.append("guest has a default route (or it is unreadable)")
+            if int(addresses.get("exitcode", 1)) != 0 or assigned != [ip]:
+                guest_errors.append("guest access interface does not hold exactly the leased address")
+            guest_errors += (pve_access.nft_errors(nft.get("stdout", ""), iface)
+                             if int(nft.get("exitcode", 1)) == 0 else ["guest access filter is not loaded"])
+            # 4. Compose view: targets unchanged (internal + isolated, no ports); only cr-jump bridges.
+            compose_config = self._guest_exec(
+                vmid, _compose_command(scenario_id, "config", "--format", "json"),
+                scenario_id=scenario_id, host_id=host_id, timeout=60)
+            try:
+                compose_document = json.loads(compose_config.get("stdout", "")) \
+                    if int(compose_config.get("exitcode", 1)) == 0 else {}
+            except (TypeError, ValueError):
+                compose_document = {}
+            guest_errors += pve_access.compose_errors(compose_document, scenario_id, ip)
+            networks: list[dict[str, Any]] = []
+            access_name = pve_access.access_network_name(scenario_id)
+            jump_name = f"{_project_name(scenario_id)}-{pve_access.JUMP_SERVICE}"
+            for network_config in (compose_document.get("networks") or {}).values():
+                name = network_config.get("name") if isinstance(network_config, dict) else None
+                if not isinstance(name, str) or not name.startswith(_project_name(scenario_id) + "-") \
+                        or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name):
+                    guest_errors.append("scenario Compose network name is invalid")
+                    continue
+                inspected = self._guest_exec(
+                    vmid, ["/usr/bin/docker", "network", "inspect", "--format", "{{json .}}", name],
+                    scenario_id=scenario_id, host_id=host_id, timeout=30)
+                try:
+                    network = json.loads(inspected.get("stdout", "")) if int(inspected.get("exitcode", 1)) == 0 else None
+                except (TypeError, ValueError):
+                    network = None
+                if not isinstance(network, dict) or network.get("Name") != name:
+                    guest_errors.append(f"Docker network inspect failed for {name}")
+                    continue
+                options = network.get("Options") if isinstance(network.get("Options"), dict) else {}
+                members = sorted(str(member.get("Name")) for member in (network.get("Containers") or {}).values()
+                                 if isinstance(member, dict))
+                entry = {"name": name, "internal": network.get("Internal") is True, "driver": network.get("Driver"),
+                         "isolated_gateway": options.get(_ISOLATED_BRIDGE_OPT) == "isolated"}
+                if name == access_name:
+                    entry.update(access=True, containers=members)
+                    if (entry["internal"] or entry["driver"] != "bridge"
+                            or options.get(pve_access.MASQ_OPT) != "false"
+                            or options.get(pve_access.BRIDGE_NAME_OPT) != pve_access.ACCESS_DOCKER_BRIDGE
+                            or members != [jump_name]):
+                        guest_errors.append("access network must be a non-masquerading bridge holding only cr-jump")
+                elif not (entry["internal"] and entry["driver"] == "bridge" and entry["isolated_gateway"]):
+                    guest_errors.append(f"lab network {name} is not bridge/internal/isolated")
+                networks.append(entry)
+            report["evidence"]["docker_networks"] = networks
+            report["checked"] = True
+            details.extend(guest_errors)
+            report["isolated"] = not guest_errors and any(item.get("access") for item in networks)
+            if not report["isolated"] and not guest_errors:
+                details.append("access network evidence is missing")
+            return report
+        except (PveError, ProxmoxBackendError, AccessError, KeyError, TypeError, ValueError) as exc:
+            details.append(str(redact(str(exc))))
+            return report
+
+    def _bastion_exec_move(self) -> None:
+        path = f"/api2/json/nodes/pve4-bbf/qemu/{pve_access.BASTION_VMID}/agent"
+        response = _data(self.client.bastion_write(f"{path}/exec",
+                                                   data={"command": list(BASTION_MOVE_COMMAND)},
+                                                   purpose="atomically install bastion authorized_keys"))
+        pid = int(response.get("pid", 0)) if isinstance(response, Mapping) else 0
+        if pid <= 0:
+            raise ProxmoxBackendError("bastion key install did not start")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            result = _data(self.client.request("GET", f"{path}/exec-status", params={"pid": pid},
+                                               purpose="poll bastion key install"))
+            if isinstance(result, Mapping) and result.get("exited"):
+                if int(result.get("exitcode", 1)) != 0:
+                    raise ProxmoxBackendError("bastion key install failed")
+                return
+            time.sleep(self.settings.task_poll_interval)
+        raise ProxmoxBackendError("bastion key install exceeded timeout")
+
+    def _sync_bastion(self, reservation_db: sqlite3.Connection, access: AccessSettings) -> None:
+        """Rewrite the bastion's whole key file from the durable leases (single source of truth)."""
+        if self.settings.mode == "dry-run":
+            return
+        reserved = {(row["vmid"], row["scenario_id"], row["host_id"]) for row in _reservations(reservation_db)}
+        for lease in pve_access.leases(reservation_db):
+            if lease["state"] == "active" and (lease["vmid"], lease["scenario_id"], lease["host_id"]) not in reserved:
+                pve_access.mark_revoke_pending(reservation_db, lease["vmid"])   # worker reaped elsewhere
+        content = pve_access.render_bastion_authorized_keys(pve_access.leases(reservation_db))
+        self.client.bastion_write(f"/api2/json/nodes/pve4-bbf/qemu/{pve_access.BASTION_VMID}/agent/file-write",
+                                  data={"file": pve_access.BASTION_KEYS_STAGING, "content": content},
+                                  purpose="stage bastion authorized_keys")
+        self._bastion_exec_move()
+        for lease in pve_access.leases(reservation_db):
+            if lease["state"] == "revoke_pending" and not any(item[0] == lease["vmid"] for item in reserved):
+                pve_access.delete_lease(reservation_db, lease["vmid"])
+
+    def _revoke_lease(self, reservation_db: sqlite3.Connection, vmid: int,
+                      access: AccessSettings | None = None) -> dict[str, Any]:
+        pve_access.mark_revoke_pending(reservation_db, vmid)
+        try:
+            self._sync_bastion(reservation_db, access or self._training_settings())
+            return {"bastion_synced": True}
+        except (PveError, ProxmoxBackendError, AccessError) as exc:
+            # The IP stays reserved (revoke_pending) so it can never be handed to another student
+            # while the bastion might still route the old key to it.
+            return {"bastion_synced": False, "error": str(redact(str(exc)))[:300]}
+
+    def _finish_revocation(self, reservation_db: sqlite3.Connection, vmid: int,
+                           revocation: dict[str, Any]) -> dict[str, Any]:
+        if not revocation.get("bastion_synced"):
+            revocation = self._revoke_lease(reservation_db, vmid)
+        self._drop_lease_if_worker_gone(reservation_db, vmid, revocation)
+        return revocation
+
+    @staticmethod
+    def _drop_lease_if_worker_gone(reservation_db: sqlite3.Connection, vmid: int,
+                                   revocation: dict[str, Any]) -> None:
+        # An address is reusable only when the bastion forgot the key AND no worker (reserved,
+        # possibly an orphan awaiting reconciliation) can still hold it on the access bridge.
+        if (revocation.get("bastion_synced") and _reservation(reservation_db, vmid) is None
+                and pve_access.lease_for(reservation_db, vmid) is not None):
+            pve_access.delete_lease(reservation_db, vmid)
+        revocation["lease_released"] = pve_access.lease_for(reservation_db, vmid) is None
+
+    def _release_lease(self, reservation_db: sqlite3.Connection, vmid: int, *, bastion_published: bool,
+                       access: AccessSettings | None = None) -> dict[str, Any] | None:
+        if pve_access.lease_for(reservation_db, vmid) is None:
+            return None
+        if not bastion_published:
+            # The bastion never received this key; only the address itself still needs care.
+            pve_access.mark_revoke_pending(reservation_db, vmid)
+            revocation: dict[str, Any] = {"bastion_synced": True, "bastion_had_key": False}
+            self._drop_lease_if_worker_gone(reservation_db, vmid, revocation)
+            return revocation
+        return self._finish_revocation(reservation_db, vmid, self._revoke_lease(reservation_db, vmid, access))
 
     def down(self, scenario_id: str, *, vmid: int, host_id: str = "worker") -> dict[str, Any]:
         with _placement_lock(self.settings.reservation_db) as reservation_db:
@@ -1441,6 +1882,10 @@ class ProxmoxBackend:
             raise ProxmoxBackendError("worker creation nonce does not match the durable reservation")
         _persist_reservation(reservation_db, scenario_id=scenario_id, host_id=host_id,
                              vmid=vmid, state="deleting")
+        access_revocation = None
+        if pve_access.lease_for(reservation_db, vmid) is not None:
+            # Cut the student off at the bastion before anything else in teardown.
+            access_revocation = self._revoke_lease(reservation_db, vmid)
         config = self._assert_owned(vmid, scenario_id, host_id)
         if _description(config.get("description", "")).get("creation_nonce") != expected_nonce:
             raise ProxmoxBackendError("worker creation nonce changed before shutdown")
@@ -1471,8 +1916,11 @@ class ProxmoxBackend:
         # Keep terminal operation IDs as durable tombstones so a late duplicate
         # start cannot reuse one after this worker is destroyed and recreated.
         _clear_reservation(reservation_db, scenario_id=scenario_id, host_id=host_id, vmid=vmid)
-        return {"backend": "proxmox", "scenario_id": scenario_id, "vmid": vmid, "state": "removed", "ok": True,
-                "compose_cleanup": compose_cleanup}
+        removed = {"backend": "proxmox", "scenario_id": scenario_id, "vmid": vmid, "state": "removed", "ok": True,
+                   "compose_cleanup": compose_cleanup}
+        if access_revocation is not None:
+            removed["access_revocation"] = self._finish_revocation(reservation_db, vmid, access_revocation)
+        return removed
 
     def _next_vmid(self) -> int:
         for vmid in range(900100, 901000):
@@ -1604,7 +2052,8 @@ class ProxmoxBackend:
                 raise ProxmoxBackendError("public guest command requires its matching active durable reservation")
             self._assert_owned(vmid, scenario_id, host_id)
             if require_isolation:
-                isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id)
+                isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id,
+                                                  reservation_db=reservation_db)
                 if not isolation.get("checked") or not isolation.get("isolated"):
                     raise ProxmoxBackendError("guest command requires verified worker isolation")
             return self._guest_exec(vmid, command, scenario_id=scenario_id,
@@ -1990,11 +2439,14 @@ class ProxmoxBackend:
         allowed_paths = {"/opt/cr-runtime/docker-compose.yml", _COMPOSE_ENV_GUEST,
                          f"{_DEMO_APP_GUEST}/Dockerfile", f"{_DEMO_APP_GUEST}/server.py",
                          PROBE_SUPERVISOR_PATH}
+        if getattr(self.client, "access", None) is not None:
+            allowed_paths |= pve_access.TRAINING_GUEST_FILES
         if path not in allowed_paths or len(content.encode()) > 60_000:
             raise ProxmoxBackendError("guest file path or size is not allowed")
         self._assert_owned(vmid, scenario_id, host_id)
         self._guest_exec(vmid, ["/usr/bin/install", "-d", "-m", "0700", "/opt/cr-runtime",
-                                _DEMO_APP_GUEST],
+                                _DEMO_APP_GUEST, *(["/opt/cr-runtime/access"]
+                                                   if path in pve_access.TRAINING_GUEST_FILES else [])],
                          scenario_id=scenario_id, host_id=host_id, timeout=20)
         self.client.request_owned("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/agent/file-write",
                                   scenario_id=scenario_id, host_id=host_id, backend_instance=_BACKEND_INSTANCE,

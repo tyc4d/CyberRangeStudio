@@ -859,7 +859,25 @@ def detect_lan_ipv4() -> str:
         raise PlanError(["could not detect a primary LAN IPv4 address; provide lan_host explicitly"]) from exc
 
 
-def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = None) -> dict[str, Any]:
+def _training_access_response(access: Any, outcome: dict[str, Any]) -> dict[str, Any] | None:
+    """Only a fully verified running training worker hands out credentials."""
+    if not isinstance(access, dict) or outcome.get("ok") is not True or outcome.get("state") != "running":
+        return None
+    response = dict(access)
+    bastion_host = os.getenv("CR_PVE_ACCESS_BASTION_HOST", "").strip()
+    if bastion_host and isinstance(outcome.get("vmid"), int):
+        from app.deploy.backends.pve_access import client_ssh_config
+        response["ssh_config"] = client_ssh_config(bastion_host=bastion_host, access_ip=access["access_ip"],
+                                                   vmid=outcome["vmid"])
+    return response
+
+
+def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = None,
+          deploy_mode: str = "analysis") -> dict[str, Any]:
+    """deploy_mode="training" (student SSH access) is explicit, Proxmox-only and env-gated;
+    "analysis" (the zero-NIC default) is unchanged."""
+    if deploy_mode not in {"analysis", "training"}:
+        raise PlanError(["deploy_mode must be 'analysis' or 'training'"])
     scenario_id = validate_id(scenario_id)
     blockers = inventory_plan_blockers(store.get(scenario_id))
     if blockers:
@@ -868,6 +886,8 @@ def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = Non
     conflict = _backend_conflict(scenario_id, selected)
     if conflict:
         raise PlanError([conflict])
+    if deploy_mode == "training" and selected != "proxmox":
+        raise PlanError(["training deploy mode requires the Proxmox backend"])
     if selected == "proxmox":
         if expose != "internal" or lan_host is not None:
             raise PlanError(["Proxmox deployment only supports expose='internal'; no host LAN publishing is available"])
@@ -904,10 +924,16 @@ def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = Non
                     "command_result": {"returncode": 2, "stdout": "", "stderr": "existing deployment must be stopped first"}}
         backend = _proxmox_backend()
         try:
-            outcome = backend.up(scenario_id, compose, host_id="worker", attach_lab_network=False,
-                                 compose_sha256=source_digest)
+            if deploy_mode == "training":
+                outcome = backend.up(scenario_id, compose, host_id="worker", attach_lab_network=False,
+                                     compose_sha256=source_digest, deploy_mode="training")
+            else:
+                outcome = backend.up(scenario_id, compose, host_id="worker", attach_lab_network=False,
+                                     compose_sha256=source_digest)
         except Exception as exc:
             outcome = {"ok": False, "state": "failed", "error": f"Proxmox deployment failed: {type(exc).__name__}"}
+        # The student's private key is handed back exactly once and never written to the audit DB.
+        student_access = outcome.pop("access", None) if isinstance(outcome, dict) else None
         success = outcome.get("ok") is True and outcome.get("state") == "running"
         isolation = None
         if success:
@@ -948,7 +974,9 @@ def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = Non
                 "error": None if success or state == "planned" else outcome.get("error"),
                 "command_result": {"returncode": 0 if outcome.get("ok") else 2,
                                    "stdout": "", "stderr": "" if outcome.get("ok") else str(outcome.get("error", state))},
-                "deployment_record": audit, "preflight": outcome.get("preflight"), "host_isolation": isolation}
+                "deployment_record": audit, "preflight": outcome.get("preflight"), "host_isolation": isolation,
+                **({"deploy_mode": "training", "access": _training_access_response(student_access, outcome)}
+                   if deploy_mode == "training" else {})}
     if expose not in {"internal", "lan"}:
         raise PlanError(["expose must be 'internal' or 'lan'"])
     resolved_host = None
