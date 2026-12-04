@@ -115,3 +115,56 @@ root, which removes layers 1-3; that also exposes the student's TOFU jump sessio
    Sessions that are already open survive revocation until the VM is destroyed (documented).
 6. **isolation_report training branch**: a second NIC fails, a non-isolated target network fails, and a missing or
    mismatched nonce fails (`not held_nonce`). These are correct, but T7/T8 can be fooled (F2, F3).
+
+---
+
+## Round 2 — re-review of 6157f42 (agent/sp-access), 2026-12-04
+
+### VERDICT: PASS — safe to merge, but do not enable until the live layer-4 test in ops §8 passes (plus R2-1 below)
+
+- Suite (`pytest app ../../tests/unit` from `apps/api`): **704 passed, 2 failed**. The 2 failures are the known
+  `test_local_compose_integration.py` fixture failures.
+- Proof tests: **16/16 pass**. `test_training_access_review.py` is byte-identical to e24cf04 (`git diff e24cf04 6157f42` on that file is empty).
+
+### Each finding is really fixed (I read the code, not only the tests)
+- **F1**: `_up_locked` passes the leased VMIDs to `_next_vmid(exclude=...)`. If a leased VMID still comes back, the call
+  returns `reservation_conflict` and leaves the lease alone. The error path releases a lease only when `lease_created`
+  is true. A lease is deleted only by a `_sync_bastion` that passes two checks: the sha256 of this instance's own file
+  matches, and a fresh `cr-bastion-keys` read shows no `permitopen` for that IP from any instance. The other route is
+  `_drop_lease_if_worker_gone` after such a confirmed sync. A never-published lease from this same call still frees without a sync, which is correct.
+- **F5**: a farm-global registry (`BEGIN EXCLUSIVE`, always locked after the instance DB, so there is no lock cycle)
+  plus live farm evidence: `access_ip` and `ipconfig0` of every pool worker from any instance, and every `permitopen`
+  on the bastion. Key files are per instance (`keys.d/<owner>.keys`), and sshd reads their union through `AuthorizedKeysCommand`.
+  The client guard accepts only that path shape and three fixed argv commands (`mv -f`, `sha256sum`, the key-list script).
+  No shell runs, so there is no injection.
+- **F2**: the compose spec is an exact allowlist. The runtime `docker inspect .HostConfig` must also match: caps
+  normalized for `ALL`, `CAP_` and lowercase; no-new-privileges; ip_forward=0; exactly one read-only bind; exact
+  PortBindings; no host namespaces. **I checked it against real Docker 29 output:** the correct jump gives `[]`, and `CAP_ALL` is rejected.
+- **F3**: `nft_errors` now requires the listing to equal the rendered rules: exact rule order, chain type, hook,
+  priority, policy and family, with no extra objects.
+- **F4**: `target_privilege_errors` runs both at plan time (`training_compose`) and at readback. It rejects privileged,
+  host namespaces, volumes, devices, caps outside the generator allowlist, and unconfined profiles.
+- **F6**: nft is applied through `cr-access-nft.service` (`Before=docker.service`, `RequiredBy=docker.service`, a oneshot
+  with `RemainAfterExit`). The readback requires the unit to be enabled and active, ordered before Docker, and running the
+  right ExecStart. If the unit is missing, `systemctl restart` fails, so it fails closed.
+
+### Re-attack: no new escape path. Analysis mode is still unchanged.
+The only analysis-visible edits are `_next_vmid(exclude=frozenset())` (same default behaviour) and
+`_drop_lease_if_worker_gone` (training leases only). The analysis isolation branch, the normaliser, the zero-NIC
+reset rule and the base client guard are unchanged in this round.
+
+### Remaining non-blocking items
+- **R2-1 (functional, verify in the first live run): bastion logins may fail closed.** `AuthorizedKeysCommandUser cr-keys`
+  must read `keys.d/*.keys`. Those files are created by QGA `file-write` and then `mv`'d. qemu-ga normally creates files as
+  root with mode 0600, so `cr-keys` would get "permission denied" and every student would be refused. The platform's own
+  root-run readback would still pass, so deploys would report success. The selftest hides this because it `chmod 644`s the
+  files. Fix: allowlist a fixed `chmod 0644 <own staged file>` before the `mv`, or check readability as `cr-keys`.
+- **R2-2 (nit):** jump sysctls are checked only for `net.ipv4.ip_forward`. An extra `net.ipv4.conf.all.forwarding=1`
+  passes both readbacks (checked on real HostConfig). Today only our code writes this, and layers 3 and 4 still block
+  egress. Fix: require Sysctls to equal exactly `{net.ipv4.ip_forward: "0"}`.
+- **R2-3 (ops):** only convention makes `CR_PVE_ACCESS_REGISTRY` shared (the code checks only that the path is absolute).
+  Instances on different hosts fall back to farm evidence, which can race between two near-simultaneous allocations.
+  Rule: one host, one registry file.
+- **R2-4 (nit):** `_bastion_exec` ignores QGA `out-truncated`. A truncated key list makes `farm_used` and `still_keyed`
+  smaller. Own-file checksum confirmation and the registry still prevent a wrong release.
+- Unchanged: **layer 4 (the PVE per-VM firewall) has still never run on the farm.** The ops §8 J2 probes must pass before training is enabled.
