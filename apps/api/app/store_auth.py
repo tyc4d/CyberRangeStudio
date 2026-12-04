@@ -160,6 +160,13 @@ def get_session_user(token: str) -> dict[str, Any] | None:
     return _user(row)
 
 
+def has_live_session(user_id: int) -> bool:
+    """True while the user holds at least one unexpired session (lab lifecycle: logout/expiry teardown)."""
+    with _LOCK, _conn() as c:
+        return c.execute("SELECT 1 FROM sessions WHERE user_id=? AND expires_at > ? LIMIT 1",
+                         (user_id, time.time())).fetchone() is not None
+
+
 def delete_session(token: str) -> bool:
     with _LOCK, _conn() as c:
         return c.execute("DELETE FROM sessions WHERE token=?", (token,)).rowcount > 0

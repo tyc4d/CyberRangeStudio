@@ -177,7 +177,51 @@ export type Role = "student" | "instructor";
 export interface AuthUser { username: string; role: Role }
 export interface LoginResult extends AuthUser { token: string; expires_at?: number }
 
+/* ---------- student lab (/api/student/lab, Phase 4) ---------- */
+export type LabState = "none" | "queued" | "provisioning" | "ready" | "stopping" | "error";
+export interface LabConnection {
+  gateway_host: string; gateway_port: number; gateway_user: string;
+  host: string; port: number; username: string;
+  key_filename: string; key_fingerprint?: string | null; key_available: boolean;
+  ssh_command: string; ssh_config: string;
+}
+export interface LabView {
+  state: LabState;
+  service_available: boolean;
+  lab_id?: string; scenario_id?: string;
+  created_at?: number | null; ready_at?: number | null; expires_at?: number | null;
+  queue_position?: number | null; stop_reason?: string | null; cleanup_pending?: boolean;
+  error_code?: string;
+  connection?: LabConnection;
+  target_hint?: { scenario_name?: string | null; targets: string[] };
+}
+
+/** The caller's lab private key as a file. Not JSON, so it does not go through req(). */
+async function labKey(): Promise<{ filename: string; text: string }> {
+  const path = "/api/student/lab/key";
+  let r: Response;
+  try {
+    r = await fetch(path, { headers: authHeader(), cache: "no-store" });
+  } catch (e) {
+    throw new ApiError(0, e instanceof Error ? e.message : t("api.offline"), "GET", path, "offline");
+  }
+  const text = await r.text();
+  if (!r.ok) {
+    if (r.status === 401) onAuthLost?.();
+    throw new ApiError(r.status, text || r.statusText, "GET", path, r.status === 401 ? "auth" : "error");
+  }
+  const m = /filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") ?? "");
+  return { filename: m?.[1] ?? "cr-lab-key", text };
+}
+
 export const api = {
+  // student-platform labs: a student acts only on their own lab.
+  student: {
+    lab: () => req<LabView>("/api/student/lab"),
+    start: () => post<LabView>("/api/student/lab/start"),
+    stop: () => post<LabView>("/api/student/lab/stop"),
+    key: labKey,
+  },
   // student-platform auth & identity (/api/auth). Instructor-only routes answer 403 for students.
   auth: {
     login: (username: string, password: string) => post<LoginResult>("/api/auth/login", { username, password }),

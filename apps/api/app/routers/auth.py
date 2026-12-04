@@ -60,6 +60,13 @@ def me(user: dict = Depends(require_user())):
 @router.post("/logout")
 def logout(authorization: str | None = Header(default=None), user: dict = Depends(require_user())):
     store_auth.delete_session(bearer_token(authorization) or "")
+    if user["role"] == "student" and not store_auth.has_live_session(user["id"]):
+        # Logging out of the last session ends the student's lab (Phase 4 lifecycle).
+        try:
+            from app import provisioning
+            provisioning.stop_lab(user["id"], reason="logout")
+        except Exception:
+            pass   # logout must never fail; the periodic sweep stops labs without a live session
     return {"ok": True}
 
 

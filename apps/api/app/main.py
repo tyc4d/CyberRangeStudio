@@ -66,6 +66,8 @@ ROUTER_STATUS = {
     "attackflow": _safe_include("app.routers.attackflow"), # module 1-3 (Attack Flow STIX)
     "poc": _safe_include("app.routers.poc"),             # module 9    (poc discovery/validation/export)
     "auth": _safe_include("app.routers.auth"),           # student platform: auth & identity
+    "student": _safe_include("app.routers.student"),     # student platform: per-student labs
+    "instructor_labs": _safe_include("app.routers.student", "instructor_router"),
 }
 
 
