@@ -9,7 +9,7 @@ import { ApiNotice, Busy, DataView, Empty, fmtTime, NextStep, Notice, PageHead, 
 import { PlacementPanel } from "./PlacementPanel";
 import { InstructorAccess, type PublishedPort } from "./InstructorAccess";
 import { getLocale, live, t, type MsgKey } from "../i18n";
-import type { EnvHost, EnvNetwork } from "@contracts";
+import type { EnvConnection, EnvHost, EnvNetwork } from "@contracts";
 
 const POLL_MS = 5000;
 
@@ -242,6 +242,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
   // Host name for a compose service id, from the approved plan. The gateway is not in the plan: it is platform plumbing.
   const planHosts: EnvHost[] = (ir.environment_plan as any)?.hosts ?? [];
   const planNetworks: EnvNetwork[] = (ir.environment_plan as any)?.networks ?? [];
+  const planConnections: EnvConnection[] = (ir.environment_plan as any)?.connections ?? [];
   const roleOf = (svc: string): string | undefined => planHosts.find((h) => h.id === svc)?.role;
   // Ports bound right now, as the status endpoint reports them (the backend reads the running gateway; [] on Proxmox).
   const published: PublishedPort[] | undefined = s && typeof s === "object" && Array.isArray(s.published_ports) ? s.published_ports : undefined;
@@ -314,6 +315,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
       <PlacementPanel
         hosts={planHosts}
         networks={planNetworks}
+        connections={planConnections}
         containers={Array.isArray(containers) ? containers : []}
         target={placementTarget}
         actual={placementActual}

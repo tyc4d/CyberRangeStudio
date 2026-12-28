@@ -43,7 +43,13 @@ def redact(value: Any) -> Any:
 
 
 def redact_output(value: Any, limit: int = 65536) -> str:
-    """Redact secret-looking text in command output without the short journaling cap."""
+    """Redact secret-looking text in command output without the short journaling cap.
+
+    ``redact()`` caps strings at 8000 chars so request journals stay small. Guest command
+    output (e.g. a full ``docker inspect`` JSON the ownership guard parses) must survive
+    intact up to the transport cap, so it uses this larger limit while still removing
+    secret-shaped text.
+    """
     return _SECRET_TEXT.sub("[REDACTED]", str(value))[:max(0, limit)]
 
 

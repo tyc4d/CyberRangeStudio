@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import type { EnvHost, EnvNetwork } from "@contracts";
+import type { EnvConnection, EnvHost, EnvNetwork } from "@contracts";
 import { joinList, t } from "../i18n";
 import "./PlacementPanel.css";
 
@@ -68,6 +68,7 @@ export function PlacementPanel({
   hosts,
   networks,
   containers,
+  connections = [],
   target,
   actual,
   backend,
@@ -78,6 +79,7 @@ export function PlacementPanel({
   hosts: EnvHost[];
   networks: EnvNetwork[];
   containers: ContainerState[];
+  connections?: EnvConnection[];
   target?: PlacementTarget;
   actual?: ActualPlacement;
   backend?: string;
@@ -86,6 +88,41 @@ export function PlacementPanel({
   statusError: boolean;
 }) {
   const [selectedHostId, setSelectedHostId] = useState(hosts[0]?.id ?? "");
+  // Draw the planned host-to-host connections as topology-style edges over the map, measured from the
+  // real card positions so they track any layout. Endpoints hop to the card border nearest the peer.
+  const mapRef = useRef<HTMLDivElement | null>(null);
+  const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const [edges, setEdges] = useState<{ id: string; d: string; mx: number; my: number; label: string; cls: string }[]>([]);
+  useLayoutEffect(() => {
+    const compute = () => {
+      const map = mapRef.current;
+      if (!map) { setEdges([]); return; }
+      const base = map.getBoundingClientRect();
+      const out: { id: string; d: string; mx: number; my: number; label: string; cls: string }[] = [];
+      connections.forEach((c, i) => {
+        const a = cardRefs.current.get(c.from_host);
+        const b = cardRefs.current.get(c.to_host);
+        if (!a || !b) return;
+        const ar = a.getBoundingClientRect(), br = b.getBoundingClientRect();
+        const aCy = ar.top + ar.height / 2 - base.top, bCy = br.top + br.height / 2 - base.top;
+        const leftToRight = ar.left + ar.width / 2 <= br.left + br.width / 2;
+        const x1 = (leftToRight ? ar.right : ar.left) - base.left;
+        const x2 = (leftToRight ? br.left : br.right) - base.left;
+        const mx = (x1 + x2) / 2;
+        const d = `M ${x1} ${aCy} C ${mx} ${aCy}, ${mx} ${bCy}, ${x2} ${bCy}`;
+        const toState = containers.find((ct) => ct.service === c.to_host)?.state;
+        out.push({ id: `${c.from_host}-${c.to_host}-${i}`, d, mx, my: (aCy + bCy) / 2,
+          label: c.port ? `${c.port}/${c.protocol ?? "tcp"}` : "", cls: stateClass(toState) });
+      });
+      setEdges(out);
+    };
+    compute();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(compute) : null;
+    if (ro && mapRef.current) ro.observe(mapRef.current);
+    window.addEventListener("resize", compute);
+    const settle = window.setTimeout(compute, 80);
+    return () => { ro?.disconnect(); window.removeEventListener("resize", compute); clearTimeout(settle); };
+  }, [connections, hosts, containers, selectedHostId]);
   useEffect(() => {
     if (!hosts.some((host) => host.id === selectedHostId)) setSelectedHostId(hosts[0]?.id ?? "");
   }, [hosts, selectedHostId]);
@@ -166,7 +203,27 @@ export function PlacementPanel({
       )}
 
       <div className="placement-workspace">
-        <main className="placement-map">
+        <main className="placement-map" ref={mapRef}>
+          {edges.length > 0 && (
+            <svg className="placement-edges" aria-hidden="true">
+              <defs>
+                <marker id="pm-arrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+                  <path d="M0,0 L10,5 L0,10 z" fill="#8f8cff" />
+                </marker>
+              </defs>
+              {edges.map((e) => (
+                <g key={e.id}>
+                  <path d={e.d} className={`placement-edge ${e.cls}`} markerEnd="url(#pm-arrow)" />
+                  {e.label && (
+                    <g transform={`translate(${e.mx},${e.my})`}>
+                      <rect x={-24} y={-9} width={48} height={18} rx={9} className="placement-edge-chipbg" />
+                      <text className="placement-edge-chip" textAnchor="middle" dominantBaseline="central">{e.label}</text>
+                    </g>
+                  )}
+                </g>
+              ))}
+            </svg>
+          )}
           {hosts.length === 0 ? <div className="placement-empty">{t("pl.noHosts")}</div> : (
             <div className="placement-zones">
               {grouped.map(({ network, hosts: zoneHosts }) => (
@@ -185,6 +242,7 @@ export function PlacementPanel({
                       const hostLabel = hostStateLabel(container?.state, state, statusLoading, statusError);
                       return (
                         <button key={host.id} type="button"
+                          ref={(el) => { if (el) cardRefs.current.set(host.id, el); else cardRefs.current.delete(host.id); }}
                           className={`placement-host ${selectedHostId === host.id ? "is-selected" : ""}`}
                           onClick={() => setSelectedHostId(host.id)} aria-pressed={selectedHostId === host.id}>
                           <span className={`placement-host__status ${stateClass(hostState)}`} />
