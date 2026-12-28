@@ -20,3 +20,9 @@ PYTHONPATH=apps/api python -m pytest apps/api/app/planner/test_offline.py -q
 - Composed hosts join only the internal network: no host port and no egress. IaC generation refuses a composed or seeded host on an exposed network.
 - A plan names a dataset from `synthetic_data.py` by id. It never carries SQL.
 - Nothing is composed when no application target can be deployed.
+
+## Evidence guard
+
+Software that only prose names becomes a service when a verified quote names it, and the wording does not describe the attacker's own infrastructure or a file name. If the source already records another product on the host, the wording must also name the host. Mentions that fail are listed in `unattached_mentions` with the reason. A scenario with no evidence pool (written by hand) skips only the quote check.
+
+The composition pass also needs evidence: the application and the personal-data or login wording must trace to verified quotes or to the user. `implied_by` on each composed host records them.

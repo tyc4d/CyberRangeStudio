@@ -292,6 +292,37 @@ def _is_part_of_other_product(text: str, end: int) -> bool:
     return word[0].isupper() and word.casefold() not in _GENERIC_AFTER_PRODUCT
 
 
+# Wording that makes a named product part of the attacker's own infrastructure, not the victim's.
+_C2 = r"(?:C2|C&C|command[- ]and[- ]control)"
+_ATTACKER_OWNED_BEFORE_RE = re.compile(
+    r"\b(?:dummy|decoy|fake|bogus|spoofed|(?:attacker|actor|adversary)[- ](?:controlled|owned|operated|registered))"
+    r"\s+(?:[\w-]+\s+){0,3}$|"
+    rf"\b{_C2}\s+(?:server|domain|channel|site|website|infrastructure)s?\b[^.;]{{0,60}}"
+    r"\b(?:running|hosted on|set up with|built on|using)\s+(?:[\w-]+\s+){0,3}$", re.IGNORECASE)
+_ATTACKER_OWNED_AFTER_RE = re.compile(rf"^[^.;,]{{0,40}}\b(?:as|for)\s+(?:(?:an?|the|its|their)\s+)?{_C2}\b", re.IGNORECASE)
+# "httpd.exe" or "lib\\tomcat\\x.jar" names a file, not a running service.
+_FILE_NAME_AFTER_RE = re.compile(r"^(?:\\|[\w-]*\.[a-z]{2,4}\b)", re.IGNORECASE)
+
+
+def _not_victim_software(text: str, start: int, end: int) -> str | None:
+    """Why this mention does not say that a victim host runs the product, or None."""
+    if _ATTACKER_OWNED_BEFORE_RE.search(text[:start]) or _ATTACKER_OWNED_AFTER_RE.search(text[end:]):
+        return "the source describes it as the attacker's own infrastructure"
+    if text[:start].endswith("\\") or _FILE_NAME_AFTER_RE.search(text[end:]):
+        return "the source names a file, not a running service"
+    return None
+
+
+def _support_mentions(mentions: list[dict[str, Any]], sources: dict[str, str], *, citable: bool = True) -> None:
+    """Record which verified quotes name each product; without one, a mention is unsupported."""
+    for mention in mentions:
+        refs = [ref for ref, quote in sources.items()
+                if any(_mentions(quote, label) for label in (mention["name"], mention.get("matched_text")) if label)]
+        mention["evidence_refs"] = refs
+        if not refs and citable:
+            mention.setdefault("unsupported_reason", "no verified source quote names it")
+
+
 def _candidate_from_mentions(text: str, host_ref: str | None = None):
     aliases: list[str] = []
     for item in load_components():
@@ -313,7 +344,11 @@ def _candidate_from_mentions(text: str, host_ref: str | None = None):
             name = text[match.start():match.end()]
             # CVEs are linked by analysis/source evidence or explicit structured service data.
             # A trailing-text window can cross products and attach an unrelated CVE here.
-            yield _candidate(name, text[match.end():match.end() + 48], cves=[], host_ref=host_ref)
+            candidate = _candidate(name, text[match.end():match.end() + 48], cves=[], host_ref=host_ref)
+            reason = _not_victim_software(text, match.start(), match.end())
+            if reason:
+                candidate["unsupported_reason"] = reason
+            yield candidate
 
 
 def _collect_hosts(target_context: Any, actions: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -638,12 +673,21 @@ def _display_name(candidate: dict[str, Any], component: dict[str, Any]) -> str:
     return product
 
 
+def _verified_quotes(ir: dict[str, Any]) -> dict[str, str]:
+    return {str(item.get("id")): str(item.get("quote") or "") for item in ir.get("evidence", []) or []
+            if isinstance(item, dict) and item.get("quote_verified") is True}
+
+
 def _collect_candidates(ir: dict[str, Any], hosts: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     context = ir.get("target_context", {})
     candidates = list(_record_candidates(context))
     actions = ir.get("actions", [])
+    verified = _verified_quotes(ir)
     for action in actions:
         text = " ".join(str(action.get(key, "")) for key in ("name", "description"))
+        cited = {str(ref): verified[str(ref)] for ref in action.get("evidence_refs", []) or [] if str(ref) in verified}
+        # A scenario written without any evidence pool has nothing to cite; every analysed report has one.
+        citable = bool(ir.get("evidence")) and action.get("source") != "user"
         if re.search(r"\blog4shell\b", text, re.IGNORECASE):
             mention = _candidate("Log4Shell", text, host_ref=action.get("target_host_ref"))
             mention["matched_text"] = "Log4Shell"
@@ -651,6 +695,7 @@ def _collect_candidates(ir: dict[str, Any], hosts: dict[str, dict[str, Any]]) ->
             mention["name"] = "Log4j"
             mention["from_mention"] = True
             mention["host_explicit"] = bool(_is_host_ref(action.get("target_host_ref")))
+            _support_mentions([mention], cited, citable=citable)
             candidates.append(mention)
         mentions = list(_mentions_bound_to_hosts(text, hosts, action.get("target_host_ref")))
         # A vulnerability nickname can identify an affected product, but is not itself
@@ -659,18 +704,19 @@ def _collect_candidates(ir: dict[str, Any], hosts: dict[str, dict[str, Any]]) ->
             if mention["name"].casefold() == "log4shell":
                 mention["matched_text"] = "Log4Shell"
                 mention["name"] = "Log4j"
+        _support_mentions(mentions, cited, citable=citable)
         candidates.extend(mentions)
     # Verified source quotes cited for a host or service often carry the version and port the
     # structured record lacks ("runs nginx version 1.31.8 on TCP/80"); read them, bound to that host.
-    verified = {str(item.get("id")): str(item.get("quote") or "") for item in ir.get("evidence", []) or []
-                if isinstance(item, dict) and item.get("quote_verified") is True}
     for collection, host_key in (("hosts", "id"), ("services", "host_ref")):
         for entity in ir.get(collection, []) or []:
             if not isinstance(entity, dict) or entity.get("source") == "program":
                 continue
             for ref in entity.get("evidence_refs", []) or []:
                 if verified.get(str(ref)):
-                    candidates.extend(_mentions_bound_to_hosts(verified[str(ref)], hosts, entity.get(host_key)))
+                    mentions = list(_mentions_bound_to_hosts(verified[str(ref)], hosts, entity.get(host_key)))
+                    _support_mentions(mentions, {str(ref): verified[str(ref)]})
+                    candidates.extend(mentions)
     # A free-text supplement is the user's statement about the lab; software and host
     # associations it names are planned like any other, and marked as the user's.
     for supplement in ir.get("supplements", []) or []:
@@ -763,6 +809,10 @@ def _collect_candidates(ir: dict[str, Any], hosts: dict[str, dict[str, Any]]) ->
         if target is None:
             unique.append(candidate)
         else:
+            if not candidate.get("unsupported_reason"):
+                target.pop("unsupported_reason", None)  # one supported statement is enough
+                target["evidence_refs"] = list(dict.fromkeys(
+                    [*target.get("evidence_refs", []), *candidate.get("evidence_refs", [])]))
             target["cve"] = list(dict.fromkeys([*target.get("cve", []), *candidate.get("cve", [])]))
             target["port"] = target.get("port") or candidate.get("port")
             if candidate.get("matched_text"):
@@ -893,6 +943,7 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
 
     used_ids: set[str] = set()
     used_user_ids: set[str] = set()
+    unattached: list[dict[str, Any]] = []
     for candidate in candidates:
         name = candidate["name"]
         legacy_component, legacy_substitute = _match_component(name)
@@ -1088,6 +1139,15 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
             continue
 
         host_ref = candidate.get("host_ref")
+        if candidate.get("from_mention") and not candidate.get("from_supplement"):
+            # Prose alone may not put software on a host: it needs a quote that names it there.
+            recorded = next((item for item in existing_user_services if host_ref and item.get("host_ref") == host_ref), None)
+            reason = candidate.get("unsupported_reason")
+            if not reason and recorded and not candidate.get("host_explicit"):
+                reason = f"the source records {recorded.get('name')} on this host and does not say it also runs {name}"
+            if reason:
+                unattached.append({"name": name, **({"host_ref": host_ref} if host_ref else {}), "reason": reason})
+                continue
         suffix = f"-{host_ref}" if host_ref else ""
         service_id = f"svc-{component['id']}{suffix}"
         if candidate.get("version"):
@@ -1113,6 +1173,8 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
             "epistemic_status": "inferred",
             "source": "program",
         }
+        if candidate.get("evidence_refs"):
+            service["evidence_refs"] = list(candidate["evidence_refs"])
         if is_substitute:
             service["substitute_of"] = inventory.get("substitute_of")
         if candidate.get("from_supplement"):
@@ -1215,6 +1277,8 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
             "is_substitute": True,
             "epistemic_status": "inferred",
             "source": "program",
+            # The host record that states this function is what the substitute rests on.
+            **({"evidence_refs": list(host["evidence_refs"])} if host.get("evidence_refs") else {}),
         })
         generated_host_refs.setdefault(hid, []).append(service_id)
         add_missing(
@@ -1224,6 +1288,10 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
             status="substitute_chosen",
             resolution=f"Used {component['name']} ({component['id']}) as a role-based substitute. This is not asserted to be the original software or a full recreation.",
         )
+
+    result.pop("unattached_mentions", None)
+    if unattached:
+        result["unattached_mentions"] = [item for index, item in enumerate(unattached) if item not in unattached[:index]]
 
     known_service_cves = {cve for service in services for cve in _cves(service.get("cve", []))}
     mentioned_cves = list(dict.fromkeys(
