@@ -1,11 +1,11 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, type Difficulty, type Exercise } from "../lib/api";
+import { api, type Difficulty, type Exercise, type ProgressRow } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
 import { ApiNotice, Busy, Empty, Notice, PageHead } from "../components/ui";
 import { getLocale, useT, type MsgKey } from "../i18n";
 
 // Instructor exercises (student-platform Phase 5): (a) mark a scenario as an exercise and set its flag,
-// (b) assign it to students, (c) see who solved what. The API never sends a flag value back.
+// (b) assign it to students, (c) see who solved what. Delete, revoke and reset ask for confirmation first. The API never sends a flag value back.
 
 const DIFFICULTIES: Difficulty[] = ["easy", "medium", "hard"];
 
@@ -15,7 +15,9 @@ function fmtDateTime(epoch?: number | null): string {
     { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
-function CatalogCard({ exercises, onSaved }: { exercises: Exercise[]; onSaved: () => void }) {
+function CatalogCard({ exercises, assignments, onSaved, onChanged }: {
+  exercises: Exercise[]; assignments: ProgressRow[] | null; onSaved: () => void; onChanged: () => void;
+}) {
   const t = useT();
   const scenarios = useLoad(() => api.listScenarios(), []);
   const [sid, setSid] = useState("");
@@ -32,6 +34,24 @@ function CatalogCard({ exercises, onSaved }: { exercises: Exercise[]; onSaved: (
     title: title.trim(), difficulty, description,
     ...(source === "marker" ? { seed_from_marker: true } : flag.trim() ? { flag: flag.trim() } : {}),
   }));
+
+  const [done, setDone] = useState("");
+  const change = useAction((fn: () => Promise<unknown>) => fn().then(() => true));
+  const onDelete = async (ex: Exercise) => {
+    if (!window.confirm(t("ex.delete.confirm", { title: ex.title }))) return;
+    setDone("");
+    if (!(await change.run(() => api.exercises.remove(ex.scenario_id)))) return;
+    setDone(t("ex.delete.done", { title: ex.title }));
+    if (ex.scenario_id === sid) setSid("");
+    onChanged();
+  };
+  const onRevokeAll = async (ex: Exercise) => {
+    if (!window.confirm(t("ex.revokeAll.confirm", { title: ex.title }))) return;
+    setDone("");
+    if (!(await change.run(() => api.exercises.unassign(ex.scenario_id, { all: true })))) return;
+    setDone(t("ex.revokeAll.done", { title: ex.title }));
+    onChanged();
+  };
 
   // Selecting a scenario loads its exercise into the form (or a blank form for a new one).
   useEffect(() => {
@@ -109,19 +129,36 @@ function CatalogCard({ exercises, onSaved }: { exercises: Exercise[]; onSaved: (
 
       {exercises.length > 0 && (
         <table className="tbl ex-table">
-          <thead><tr><th>{t("ex.titleField")}</th><th>{t("ex.difficulty")}</th><th>{t("ex.flagSource")}</th><th /></tr></thead>
+          <thead><tr><th>{t("ex.titleField")}</th><th>{t("ex.difficulty")}</th><th>{t("ex.flagSource")}</th><th>{t("ex.assigned")}</th><th>{t("ex.actions")}</th></tr></thead>
           <tbody>
-            {exercises.map((e) => (
+            {exercises.map((e) => {
+              const names = assignments?.filter((a) => a.scenario_id === e.scenario_id).map((a) => a.username);
+              return (
               <tr key={e.scenario_id} className={e.scenario_id === sid ? "sel" : ""}>
                 <td data-label={t("ex.titleField")}>{e.title}</td>
                 <td data-label={t("ex.difficulty")}>{t(`flag.difficulty.${e.difficulty}` as MsgKey)}</td>
                 <td data-label={t("ex.flagSource")}>{t(e.flag_source === "marker" ? "ex.source.marker" : "ex.source.value")}</td>
-                <td><button className="small" type="button" onClick={() => setSid(e.scenario_id)}>{t("ex.edit")}</button></td>
+                <td data-label={t("ex.assigned")} style={{ overflowWrap: "anywhere" }}>
+                  {!names ? "—" : names.length === 0 ? <span className="muted">{t("ex.assigned.none")}</span> : names.join(", ")}
+                </td>
+                <td data-label={t("ex.actions")}>
+                  <div className="row">
+                    <button className="small" type="button" onClick={() => setSid(e.scenario_id)}>{t("ex.edit")}</button>
+                    {!!names?.length && (
+                      <button className="small" type="button" disabled={change.busy} onClick={() => void onRevokeAll(e)}>{t("ex.revokeAll")}</button>
+                    )}
+                    <button className="small danger" type="button" disabled={change.busy}
+                      aria-label={t("ex.delete.label", { title: e.title })} onClick={() => void onDelete(e)}>{t("ex.delete")}</button>
+                  </div>
+                </td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
       )}
+      <ApiNotice error={change.error} what={t("ex.change")} />
+      {done && <Notice kind="info">{done}</Notice>}
     </div>
   );
 }
@@ -129,7 +166,8 @@ function CatalogCard({ exercises, onSaved }: { exercises: Exercise[]; onSaved: (
 function AssignCard({ exercises, onAssigned }: { exercises: Exercise[]; onAssigned: () => void }) {
   const t = useT();
   const students = useLoad(() => api.exercises.students(), []);
-  const [sid, setSid] = useState("");
+  const [selected, setSid] = useState("");
+  const sid = exercises.some((e) => e.scenario_id === selected) ? selected : "";   // the exercise may be deleted
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [done, setDone] = useState(false);
   const assign = useAction(() => api.exercises.assign(sid, [...picked]));
@@ -172,9 +210,21 @@ function AssignCard({ exercises, onAssigned }: { exercises: Exercise[]; onAssign
   );
 }
 
-function ProgressCard({ reloadKey }: { reloadKey: number }) {
+function ProgressCard({ progress, onChanged }: {
+  progress: ReturnType<typeof useLoad<{ progress: ProgressRow[] }>>; onChanged: () => void;
+}) {
   const t = useT();
-  const progress = useLoad(() => api.exercises.progress(), [reloadKey]);
+  const [done, setDone] = useState("");
+  const change = useAction((fn: () => Promise<unknown>) => fn().then(() => true));
+  const act = async (kind: "revoke" | "reset", r: ProgressRow) => {
+    const vars = { student: r.username, title: r.title };
+    if (!window.confirm(t(kind === "revoke" ? "ex.revoke.confirm" : "ex.reset.confirm", vars))) return;
+    setDone("");
+    const send = kind === "revoke" ? api.exercises.unassign : api.exercises.resetProgress;
+    if (!(await change.run(() => send(r.scenario_id, { student_id: r.student_id })))) return;
+    setDone(t(kind === "revoke" ? "ex.revoke.done" : "ex.reset.done", vars));
+    onChanged();
+  };
   const rows = progress.data?.progress ?? [];
   const solved = rows.filter((r) => r.solved).length;
   return (
@@ -189,7 +239,7 @@ function ProgressCard({ reloadKey }: { reloadKey: number }) {
       ) : (<>
         <p className="muted">{t("ex.progress.summary", { solved, total: rows.length })}</p>
         <table className="tbl ex-table" data-testid="progress-table">
-          <thead><tr><th>{t("ex.progress.student")}</th><th>{t("ex.progress.exercise")}</th><th>{t("ex.progress.status")}</th><th>{t("ex.progress.attempts")}</th><th>{t("ex.progress.solvedAt")}</th></tr></thead>
+          <thead><tr><th>{t("ex.progress.student")}</th><th>{t("ex.progress.exercise")}</th><th>{t("ex.progress.status")}</th><th>{t("ex.progress.attempts")}</th><th>{t("ex.progress.solvedAt")}</th><th>{t("ex.actions")}</th></tr></thead>
           <tbody>
             {rows.map((r) => (
               <tr key={`${r.student_id}-${r.scenario_id}`}>
@@ -200,11 +250,21 @@ function ProgressCard({ reloadKey }: { reloadKey: number }) {
                   : <span className="badge">{t("ex.progress.notSolved")}</span>}</td>
                 <td data-label={t("ex.progress.attempts")}>{r.attempts}</td>
                 <td data-label={t("ex.progress.solvedAt")}>{fmtDateTime(r.solved_at)}</td>
+                <td data-label={t("ex.actions")}>
+                  <div className="row">
+                    <button className="small" type="button" disabled={change.busy || r.attempts === 0}
+                      aria-label={t("ex.reset.label", { student: r.username, title: r.title })} onClick={() => void act("reset", r)}>{t("ex.reset")}</button>
+                    <button className="small danger" type="button" disabled={change.busy}
+                      aria-label={t("ex.revoke.label", { student: r.username, title: r.title })} onClick={() => void act("revoke", r)}>{t("ex.revoke")}</button>
+                  </div>
+                </td>
               </tr>
             ))}
           </tbody>
         </table>
       </>)}
+      <ApiNotice error={change.error} what={t("ex.change")} />
+      {done && <Notice kind="info">{done}</Notice>}
     </div>
   );
 }
@@ -212,15 +272,16 @@ function ProgressCard({ reloadKey }: { reloadKey: number }) {
 export function ExercisesPage() {
   const t = useT();
   const list = useLoad(() => api.exercises.list(), []);
-  const [progressKey, setProgressKey] = useState(0);
+  const progress = useLoad(() => api.exercises.progress(), []);
+  const refresh = () => { void list.reload(true); void progress.reload(true); };
   const exercises = list.data?.exercises ?? [];
   return (
     <div className="page exercises-page">
       <PageHead title={t("ex.title")} desc={t("ex.desc")} />
       <ApiNotice error={list.error} what={t("ex.title")} onRetry={() => void list.reload()} />
-      <CatalogCard exercises={exercises} onSaved={() => void list.reload(true)} />
-      <AssignCard exercises={exercises} onAssigned={() => setProgressKey((k) => k + 1)} />
-      <ProgressCard reloadKey={progressKey} />
+      <CatalogCard exercises={exercises} assignments={progress.data?.progress ?? null} onSaved={refresh} onChanged={refresh} />
+      <AssignCard exercises={exercises} onAssigned={refresh} />
+      <ProgressCard progress={progress} onChanged={refresh} />
     </div>
   );
 }

@@ -221,6 +221,8 @@ export interface ExerciseMarker { proof_id: string; validated: boolean; objectiv
 export interface ProgressRow extends ExerciseScore {
   student_id: number; username: string; scenario_id: string; title: string; difficulty: Difficulty; assigned_at?: number;
 }
+/** One student, or explicitly all students of an exercise. */
+export type StudentTarget = { student_id: number } | { all: true };
 export interface ExerciseInput {
   title?: string; difficulty?: Difficulty; description?: string; flag?: string; seed_from_marker?: boolean; proof_id?: string;
 }
@@ -244,6 +246,14 @@ export const api = {
     markers: (scenarioId: string) => req<{ markers: ExerciseMarker[] }>(`/api/instructor/exercises/${enc(scenarioId)}/marker`),
     assign: (scenarioId: string, studentIds: number[]) =>
       post<{ scenario_id: string; assigned: unknown[] }>(`/api/instructor/exercises/${enc(scenarioId)}/assign`, { student_ids: studentIds }),
+    /** Deletes the exercise, its assignments and its recorded attempts. The scenario stays. */
+    remove: (scenarioId: string) =>
+      req<{ scenario_id: string; deleted: boolean; assignments: number; submissions: number }>(
+        `/api/instructor/exercises/${enc(scenarioId)}`, { method: "DELETE" }),
+    unassign: (scenarioId: string, target: StudentTarget) =>
+      post<{ scenario_id: string; removed: number }>(`/api/instructor/exercises/${enc(scenarioId)}/unassign`, target),
+    resetProgress: (scenarioId: string, target: StudentTarget) =>
+      post<{ scenario_id: string; removed: number }>(`/api/instructor/exercises/${enc(scenarioId)}/reset`, target),
     students: () => req<{ students: { id: number; username: string }[] }>("/api/instructor/students"),
     progress: () => req<{ progress: ProgressRow[] }>("/api/instructor/progress"),
   },

@@ -34,6 +34,12 @@ class AssignExerciseBody(BaseModel):
     usernames: list[str] = []
 
 
+class StudentTargetBody(BaseModel):
+    """Exactly one target: one student, or explicitly all of them."""
+    student_id: int | None = None
+    all: bool = False
+
+
 class FlagSubmitBody(BaseModel):
     value: str
     scenario_id: str | None = None
@@ -136,6 +142,37 @@ def assign_exercise(scenario_id: str, body: AssignExerciseBody, _: dict = Depend
         raise HTTPException(status_code=422, detail="assignee must be a student")
     assigned = [store_auth.assign(u["id"], scenario_id) for u in {u["id"]: u for u in students}.values()]
     return {"scenario_id": scenario_id, "assigned": assigned}
+
+
+@router.delete("/exercises/{scenario_id}")
+def delete_exercise(scenario_id: str, _: dict = Depends(require_user("instructor"))):
+    """Delete the exercise, its assignments and its flag submissions (idempotent). The scenario is kept, and so
+    the call also works when the scenario itself is already gone."""
+    return store_auth.delete_exercise(scenario_id)
+
+
+def _target_student(scenario_id: str, body: StudentTargetBody) -> int | None:
+    """The student id to act on, or None for all students."""
+    if store_auth.get_exercise(scenario_id) is None:
+        raise HTTPException(status_code=404, detail="exercise not found")
+    if body.all == (body.student_id is not None):
+        raise HTTPException(status_code=422, detail="give either student_id or all=true")
+    return body.student_id
+
+
+@router.post("/exercises/{scenario_id}/unassign")
+def unassign_exercise(scenario_id: str, body: StudentTargetBody, _: dict = Depends(require_user("instructor"))):
+    """Revoke the exercise from one student or from all. Recorded attempts are kept."""
+    target = _target_student(scenario_id, body)
+    return {"scenario_id": scenario_id, "removed": store_auth.unassign(scenario_id, target)}
+
+
+@router.post("/exercises/{scenario_id}/reset")
+def reset_exercise_progress(scenario_id: str, body: StudentTargetBody,
+                            _: dict = Depends(require_user("instructor"))):
+    """Clear the recorded attempts and solved state of one student or of all. Assignments are kept."""
+    target = _target_student(scenario_id, body)
+    return {"scenario_id": scenario_id, "removed": store_auth.reset_progress(scenario_id, target)}
 
 
 @router.get("/students")
