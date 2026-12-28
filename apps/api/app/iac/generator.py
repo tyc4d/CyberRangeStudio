@@ -16,6 +16,7 @@ from app import config, store
 from app.cti.missing import is_attacker_role
 from app.planner.catalogue import component_by_id
 from app.planner.inventory import resolve as resolve_inventory
+from app.planner.synthetic_data import SEED_SQL
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _PORT_MIN = 1
@@ -38,6 +39,10 @@ _GENERIC_FUNCTION_SUBSTITUTE_COMPONENTS = {
     "database service": frozenset({"oss-postgres"}),
     "database": frozenset({"oss-postgres"}),
 }
+# Supporting databases the planner may compose without a source service behind them, with the
+# account and server command each pinned image uses. Only these can be seeded.
+_COMPOSED_DATABASES = {"oss-postgres": (70, "postgres"), "oss-mysql": (999, "mysqld"), "oss-mariadb": (999, "mariadbd")}
+_SEED_DIR = "/docker-entrypoint-initdb.d"
 # The edge bridge exists only so a host port can be published. Containers on it must
 # not talk to each other through it and must not get working outbound NAT.
 _EDGE_DRIVER_OPTS = {"com.docker.network.bridge.enable_icc": "false",
@@ -262,6 +267,17 @@ def _service_plan_hosts(ir: dict[str, Any], service: dict[str, Any], target_host
     return matched
 
 
+def _is_composed_support_host(host: dict[str, Any], ir: dict[str, Any]) -> bool:
+    """A planner-composed database that rightly has no source service behind it.
+
+    The label alone is not trusted: only the safe database images qualify, and a host the
+    source describes can never be passed off as composed to escape the inventory checks.
+    """
+    source_ids = {_host_key(item.get("id")) for item in ir.get("hosts", []) or [] if isinstance(item, dict)}
+    return (host.get("epistemic_status") == "composed" and host.get("image_hint") in _COMPOSED_DATABASES
+            and _host_key(host.get("id")) not in source_ids)
+
+
 def inventory_plan_blockers(ir: Any) -> list[dict[str, str]]:
     """Reject substitute decisions or image plans that no longer agree with source IR.
 
@@ -290,7 +306,10 @@ def inventory_plan_blockers(ir: Any) -> list[dict[str, str]]:
     services = [item for item in ir.get("services", []) or [] if isinstance(item, dict)]
     plan = ir.get("environment_plan")
     plan_hosts = [item for item in plan.get("hosts", []) or [] if isinstance(item, dict)] if isinstance(plan, dict) else []
-    scenario_hosts = [host for host in plan_hosts if not is_attacker_role(host.get("role"))]
+    # Composed databases are not source hosts: they neither need a source service nor may
+    # they change which host an unbound source service belongs to.
+    scenario_hosts = [host for host in plan_hosts if not is_attacker_role(host.get("role"))
+                      and not _is_composed_support_host(host, ir)]
     target_hosts = [host for host in scenario_hosts if not not_deployed_marker(host)]
     target_host_ids = {_host_key(host.get("id")) for host in scenario_hosts if host.get("id")}
     plan_hosts_by_id = {_host_key(host.get("id")): host for host in plan_hosts if host.get("id")}
@@ -590,6 +609,9 @@ def inspect_plan(plan: Any, scenario_id: str) -> tuple[dict[str, Any], dict[str,
             host_report["base_image"] = resolved["base_image"]
         if resolved.get("catalogue"):
             host_report["catalogue_component"] = resolved["catalogue"]["id"]
+        if host.get("epistemic_status") == "composed":
+            host_report["epistemic_status"] = "composed"
+            host_report["rationale"] = str(host.get("rationale") or "")
         catalogue_for_host = resolved.get("catalogue") if resolved.get("component_mode") == "real" else None
         on_external_network = any(not network_by_id.get(n, {}).get("internal", True) for n in host.get("networks", []))
         isolated_only = _is_isolated_only(catalogue_for_host)
@@ -623,6 +645,20 @@ def inspect_plan(plan: Any, scenario_id: str) -> tuple[dict[str, Any], dict[str,
         else:
             host_report["reason"] = "mapped to a harmless local demo component"
         components.append(host_report)
+
+        seed = host.get("seed_data")
+        if (seed is not None or host.get("epistemic_status") == "composed") and on_external_network:
+            block(f"host {host_id} is composed or seeded and must stay on internal networks", "composed_host_exposed",
+                  f"主機 {host_id} 是系統補上的支援主機或存放合成資料，只能接在內部網段。",
+                  "把這台主機移回內部網段，或重新產生拓樸。", host=host_id)
+        if seed is not None:
+            dataset = seed.get("dataset") if isinstance(seed, dict) else None
+            if (not isinstance(dataset, str) or dataset not in SEED_SQL or resolved["component_mode"] != "real"
+                    or resolved["component"] not in _COMPOSED_DATABASES):
+                block(f"host {host_id} asks for unsupported seed data {dataset!r}", "unsupported_seed_data",
+                      f"主機 {host_id} 指定的合成資料無法載入。", "重新產生拓樸。", host=host_id)
+            else:
+                host_report["seed_data"] = {"dataset": dataset, "synthetic": True, "epistemic_status": "composed"}
 
         host_networks = host.get("networks", [])
         if not host_networks:
@@ -908,6 +944,15 @@ def compose_document(plan: dict[str, Any], scenario_id: str) -> str:
                            **normalized.get("wiring", {}).get(host_id, {}).get("environment", {})}
             if environment:
                 service["environment"] = environment
+            if host.get("seed_data"):
+                # No volume is needed: the fixed dataset is written to a tmpfs, and the image's
+                # own entrypoint loads it before the server accepts network connections.
+                uid, server = _COMPOSED_DATABASES[catalogue["id"]]
+                service["environment"] = {**service.get("environment", {}),
+                                          "CR_SEED_SQL": SEED_SQL[host["seed_data"]["dataset"]]}
+                service["tmpfs"].append(f"{_SEED_DIR}:rw,noexec,nosuid,size=1m,uid={uid},gid={uid},mode=0700")
+                service["entrypoint"] = ["sh", "-c", f"printf '%s' \"$$CR_SEED_SQL\" > {_SEED_DIR}/10-synthetic.sql "
+                                         f"&& exec docker-entrypoint.sh {server}"]
             if profile.get("healthcheck"):
                 service["healthcheck"] = copy.deepcopy(profile["healthcheck"])
             limits = {**_DEFAULT_LIMITS, **(profile.get("limits") or {})}
