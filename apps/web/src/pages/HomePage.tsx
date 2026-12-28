@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import gsap from "gsap";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
-import { useLoad } from "../lib/hooks";
+import { useAction, useLoad } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
 import { stageState } from "../lib/stages";
 import { ApiNotice, Busy, Empty, fmtTime, PageHead } from "../components/ui";
@@ -110,6 +110,11 @@ export function HomePage() {
   const rows = Array.isArray(list.data) ? list.data : [];
 
   const open = (id: string) => { select(id); nav("/analysis"); };
+  const del = useAction(async (id: string) => {
+    await api.deleteScenario(id);
+    if (id === currentId) select(null);
+    await list.reload();
+  });
 
   return (
     <div className="page">
@@ -143,12 +148,19 @@ export function HomePage() {
                   <td className="mono muted hide-sm">{s.id}</td>
                   <td className="nowrap muted hide-sm">{fmtTime(s.created_at)}</td>
                   <td className="nowrap muted">{fmtTime(s.updated_at)}</td>
-                  <td style={{ textAlign: "right" }}><button className="small" onClick={(e) => { e.stopPropagation(); open(s.id); }}>{t("home.open")}</button></td>
+                  <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                    <button className="small" onClick={(e) => { e.stopPropagation(); open(s.id); }}>{t("home.open")}</button>
+                    <button className="small" style={{ marginLeft: 6, color: "var(--err)" }} disabled={del.busy}
+                      onClick={(e) => { e.stopPropagation(); if (window.confirm(t("home.deleteConfirm", { name: s.name || s.id }))) void del.run(s.id); }}>
+                      {t("home.delete")}
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         )}
+        {del.error && <div style={{ padding: 14 }}><ApiNotice error={del.error} what={t("home.deleteWhat")} onRetry={() => del.clearError()} /></div>}
       </div>
 
       <BackendStatus />

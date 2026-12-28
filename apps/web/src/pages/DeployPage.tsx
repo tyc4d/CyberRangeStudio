@@ -7,7 +7,6 @@ import { isPlanApproved } from "../lib/plan";
 import { useScenario } from "../lib/scenario";
 import { ApiNotice, Busy, DataView, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGate } from "../components/ui";
 import { PlacementPanel } from "./PlacementPanel";
-import { InstructorAccess, type PublishedPort } from "./InstructorAccess";
 import { getLocale, live, t, type MsgKey } from "../i18n";
 import type { EnvConnection, EnvHost, EnvNetwork } from "@contracts";
 
@@ -244,8 +243,6 @@ function Body({ ir }: { ir: ScenarioIR }) {
   const planNetworks: EnvNetwork[] = (ir.environment_plan as any)?.networks ?? [];
   const planConnections: EnvConnection[] = (ir.environment_plan as any)?.connections ?? [];
   const roleOf = (svc: string): string | undefined => planHosts.find((h) => h.id === svc)?.role;
-  // Ports bound right now, as the status endpoint reports them (the backend reads the running gateway; [] on Proxmox).
-  const published: PublishedPort[] | undefined = s && typeof s === "object" && Array.isArray(s.published_ports) ? s.published_ports : undefined;
   const liveContainers = Array.isArray(containers) ? containers.length : 0;
   // Nothing was ever generated and nothing is running: a down would only fail and add a failed record.
   const downBlock = iacMissing && liveContainers === 0 && state !== "running" ? t("dp.block.down") : undefined;
@@ -299,18 +296,6 @@ function Body({ ir }: { ir: ScenarioIR }) {
       {up.error && !(staleApprovalRejected && stale409Recovered) && <CommandFailure error={up.error} what={t("dp.upWhat")} />}
       <CommandFailure error={down.error} what={t("dp.downWhat")} />
       {status.error && <ApiNotice error={status.error} what={t("dp.statusWhat")} onRetry={() => status.reload()} />}
-
-      <InstructorAccess
-        backend={backend}
-        state={state}
-        loading={status.loading}
-        failed={!!status.error}
-        published={published}
-        hosts={planHosts}
-        networks={planNetworks}
-        connections={(ir.environment_plan as any)?.connections ?? []}
-        hasPlan={!!ir.environment_plan}
-      />
 
       <PlacementPanel
         hosts={planHosts}

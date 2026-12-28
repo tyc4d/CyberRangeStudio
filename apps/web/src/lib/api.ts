@@ -251,6 +251,7 @@ export const api = {
 
   // scenarios (module 3 store)
   listScenarios: () => req<ScenarioSummary[]>("/api/scenario/list"),
+  deleteScenario: (id: string) => req<{ deleted: string }>(`/api/scenario/${enc(id)}`, { method: "DELETE" }),
   getScenario: (id: string) => req<any>(`/api/scenario/${enc(id)}`),
   saveScenario: (id: string, ir: ScenarioIR, note: string) =>
     req<any>(`/api/scenario/${enc(id)}`, { method: "PUT", body: JSON.stringify({ ir, note }) }),
