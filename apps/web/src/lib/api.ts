@@ -179,12 +179,6 @@ export interface LoginResult extends AuthUser { token: string; expires_at?: numb
 
 /* ---------- student lab (/api/student/lab, Phase 4) ---------- */
 export type LabState = "none" | "queued" | "provisioning" | "ready" | "stopping" | "error";
-export interface LabConnection {
-  gateway_host: string; gateway_port: number; gateway_user: string;
-  host: string; port: number; username: string;
-  key_filename: string; key_fingerprint?: string | null; key_available: boolean;
-  ssh_command: string; ssh_config: string;
-}
 export interface LabView {
   state: LabState;
   service_available: boolean;
@@ -192,9 +186,12 @@ export interface LabView {
   created_at?: number | null; ready_at?: number | null; expires_at?: number | null;
   queue_position?: number | null; stop_reason?: string | null; cleanup_pending?: boolean;
   error_code?: string;
-  connection?: LabConnection;
+  /** True when the lab is ready and accepts terminal commands. */
+  terminal_ready?: boolean;
   target_hint?: { scenario_name?: string | null; targets: string[] };
 }
+/** One terminal command's result (POST /api/student/lab/exec). Output is capped by the server. */
+export interface ExecResult { stdout: string; stderr: string; exitcode: number }
 
 /* ---------- exercises + flag scoring (Phase 5). Flag values are never sent back by the API. ---------- */
 export type Difficulty = "easy" | "medium" | "hard";
@@ -214,31 +211,13 @@ export interface ExerciseInput {
   title?: string; difficulty?: Difficulty; description?: string; flag?: string; seed_from_marker?: boolean; proof_id?: string;
 }
 
-/** The caller's lab private key as a file. Not JSON, so it does not go through req(). */
-async function labKey(): Promise<{ filename: string; text: string }> {
-  const path = "/api/student/lab/key";
-  let r: Response;
-  try {
-    r = await fetch(path, { headers: authHeader(), cache: "no-store" });
-  } catch (e) {
-    throw new ApiError(0, e instanceof Error ? e.message : t("api.offline"), "GET", path, "offline");
-  }
-  const text = await r.text();
-  if (!r.ok) {
-    if (r.status === 401) onAuthLost?.();
-    throw new ApiError(r.status, text || r.statusText, "GET", path, r.status === 401 ? "auth" : "error");
-  }
-  const m = /filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") ?? "");
-  return { filename: m?.[1] ?? "cr-lab-key", text };
-}
-
 export const api = {
   // student-platform labs: a student acts only on their own lab.
   student: {
     lab: () => req<LabView>("/api/student/lab"),
     start: () => post<LabView>("/api/student/lab/start"),
     stop: () => post<LabView>("/api/student/lab/stop"),
-    key: labKey,
+    exec: (command: string) => post<ExecResult>("/api/student/lab/exec", { command }),
     exercise: () => req<{ exercise: MyExercise | null }>("/api/student/exercise"),
     submitFlag: (value: string) => post<FlagResult>("/api/student/flag", { value }),
   },

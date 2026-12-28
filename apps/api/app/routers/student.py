@@ -1,13 +1,13 @@
-"""Student lab API (student-platform Phase 4): each student's own isolated training lab.
+"""Student lab API (student-platform Phase 4): each student's own zero-NIC lab.
 
-Students: GET/POST /api/student/lab[...] act only on the caller's own lab.
-Instructors: GET /api/instructor/labs lists every live lab (no keys).
+Students: GET/POST /api/student/lab[...] act only on the caller's own lab. POST /api/student/lab/exec
+runs one command in that lab (in-browser terminal, via the guest agent; no SSH).
+Instructors: GET /api/instructor/labs lists every live lab.
 Exercise catalog, flags and scoring are Phase 5 and are not here.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import PlainTextResponse
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from app import provisioning
@@ -22,6 +22,10 @@ router.add_event_handler("shutdown", provisioning.stop_sweeper)
 
 class StartBody(BaseModel):
     scenario_id: str | None = None
+
+
+class ExecBody(BaseModel):
+    command: str          # length and content are checked by provisioning.exec_in_lab (coded errors)
 
 
 def _lab_error(exc: provisioning.LabError) -> HTTPException:
@@ -46,16 +50,14 @@ def stop_lab(user: dict = Depends(require_user("student"))):
     return provisioning.stop_lab(user["id"], reason="student")
 
 
-@router.get("/lab/key", response_class=PlainTextResponse)
-def lab_key(user: dict = Depends(require_user("student"))):
-    """The caller's own private key, only while their lab is ready. Never cached."""
-    found = provisioning.private_key(user["id"])
-    if found is None:
-        raise HTTPException(status_code=404, detail={"code": "key_unavailable",
-                                                     "message": "no key is available for your lab"})
-    filename, key = found
-    return PlainTextResponse(key, headers={"Content-Disposition": f'attachment; filename="{filename}"',
-                                           "Cache-Control": "no-store", "Pragma": "no-cache"})
+@router.post("/lab/exec")
+def exec_in_lab(body: ExecBody, response: Response, user: dict = Depends(require_user("student"))):
+    """Run one command in the caller's own ready lab. The response is never cached."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return provisioning.exec_in_lab(user["id"], body.command)
+    except provisioning.LabError as exc:
+        raise _lab_error(exc)
 
 
 @instructor_router.get("/labs")

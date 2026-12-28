@@ -2,9 +2,10 @@
 reaper sweep and the /api/student + /api/instructor lab endpoints.
 
 No PVE: the backend is a fake farm that nevertheless uses the REAL concurrency primitives of the
-reviewed Proxmox backend: the placement lock (BEGIN EXCLUSIVE on the reservation DB), the
-pve_worker_reservations table (PK vmid, UNIQUE(scenario_id, host_id)) and the farm-global access-IP
-registry with pve_access.allocate_lease. So "distinct VMIDs and IPs" below is proven on real code.
+reviewed Proxmox backend: the placement lock (BEGIN EXCLUSIVE on the reservation DB) and the
+pve_worker_reservations table (PK vmid, UNIQUE(scenario_id, host_id)). So "distinct VMIDs" below is
+proven on real code. Labs are zero-NIC (analysis mode); students use the in-browser terminal
+(exec_in_lab -> guest_exec), never SSH.
 """
 import sys
 import threading
@@ -19,10 +20,8 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
 
 from app import config, provisioning, store, store_auth  # noqa: E402
-from app.deploy.backends import pve_access  # noqa: E402
 from app.deploy.backends.proxmox import (MAX_WORKER_VMS, ProxmoxBackendError, _clear_reservation,  # noqa: E402
                                          _persist_reservation, _placement_lock, _reservation, _reservations)
-from app.deploy.backends.pve_access import AccessSettings, StudentKey  # noqa: E402
 from app.deploy.pve_client import PROTECTED_VMIDS  # noqa: E402
 from app.iac import generator  # noqa: E402
 from app.main import app  # noqa: E402
@@ -38,12 +37,10 @@ COMPOSE = yaml.safe_dump({
 
 
 class FakeFarm:
-    """ProxmoxBackend stand-in: real reservation DB + real access-IP registry, fake PVE."""
+    """ProxmoxBackend stand-in: real reservation DB, fake PVE."""
 
     def __init__(self, tmp: Path, delay: float = 0.02):
         self.settings = SimpleNamespace(reservation_db=str(tmp / "reservations.sqlite3"), mode="live")
-        self.access = AccessSettings(enabled=True, bridge="vmbr991", subnet="10.99.0.0/24",
-                                     bastion_ip="10.99.0.2", registry=str(tmp / "registry.sqlite3"))
         self.delay = delay
         self.farm: dict[int, tuple[str, str]] = {}
         self.calls: list[tuple] = []
@@ -53,9 +50,13 @@ class FakeFarm:
         self.in_up = 0
         self.max_in_up = 0
         self._count = threading.Lock()
+        self.exec_result = {"stdout": "uid=0(root)\n", "stderr": "", "exitcode": 0}
+        self.exec_fail: Exception | None = None
+        self.exec_gate: threading.Event | None = None
 
-    def up(self, scenario_id, compose_yaml, *, host_id, attach_lab_network, compose_sha256, deploy_mode):
-        assert deploy_mode == "training" and attach_lab_network is False and compose_sha256
+    def up(self, scenario_id, compose_yaml, *, host_id, attach_lab_network, compose_sha256, **kwargs):
+        # The default (analysis = zero-NIC) mode: no deploy_mode override is ever passed.
+        assert kwargs == {} and attach_lab_network is False and compose_sha256
         with self._count:
             self.calls.append(("up", scenario_id, host_id))
             self.in_up += 1
@@ -71,24 +72,15 @@ class FakeFarm:
                     return {"ok": False, "state": "reservation_conflict", "error": "host already reserved"}
                 if len(held) >= MAX_WORKER_VMS:
                     return {"ok": False, "state": "reservation_conflict", "error": "worker limit reserved"}
-                pve_access.ensure_schema(db)
-                leased = {lease["vmid"] for lease in pve_access.leases(db)}
-                taken = set(self.farm) | leased | {h["vmid"] for h in held}
+                taken = set(self.farm) | {h["vmid"] for h in held}
                 vmid = next(v for v in range(900100, 901000) if v not in taken and v not in PROTECTED_VMIDS)
                 _persist_reservation(db, scenario_id=scenario_id, host_id=host_id, vmid=vmid,
                                      state="clone_requested", delete_intent="not_requested")
-                key = StudentKey(private_key=f"-----PRIVATE {vmid}-----\n", public_key="ssh-ed25519 " + "A" * 68,
-                                 fingerprint=f"SHA256:fp{vmid}")
-                lease = pve_access.allocate_lease(db, self.access, vmid=vmid, scenario_id=scenario_id,
-                                                  host_id=host_id, key=key)
                 time.sleep(self.delay)         # widen any race window
                 self.farm[vmid] = (scenario_id, host_id)
                 _persist_reservation(db, scenario_id=scenario_id, host_id=host_id, vmid=vmid, state="active")
                 generation = _reservation(db, vmid)["generation_id"]
-            return {"ok": True, "state": "running", "vmid": vmid, "generation_id": generation,
-                    "access": {"access_ip": lease["ip"], "ssh_port": 2222, "user": "student",
-                               "key_fingerprint": key.fingerprint, "expires_at": lease["expires_at"],
-                               "private_key": key.private_key}}
+            return {"ok": True, "state": "running", "vmid": vmid, "generation_id": generation}
         finally:
             with self._count:
                 self.in_up -= 1
@@ -96,6 +88,20 @@ class FakeFarm:
     def isolation_report(self, scenario_id, *, vmid, host_id):
         assert self.farm.get(vmid) == (scenario_id, host_id)
         return {"checked": True, "isolated": True, "evidence": {"vmid": vmid}}
+
+    def guest_exec(self, scenario_id, *, vmid, host_id, command, timeout=60, require_isolation=True):
+        # Same ownership rule as the real backend: the matching active reservation must exist.
+        self.calls.append(("exec", scenario_id, host_id, vmid, tuple(command), timeout))
+        if self.exec_gate is not None:
+            assert self.exec_gate.wait(10)
+        with _placement_lock(self.settings.reservation_db) as db:
+            held = _reservation(db, vmid)
+        if (held is None or held["scenario_id"] != scenario_id or held["host_id"] != host_id
+                or held["state"] != "active" or not require_isolation):
+            raise ProxmoxBackendError("public guest command requires its matching active durable reservation")
+        if self.exec_fail is not None:
+            raise self.exec_fail
+        return dict(self.exec_result)
 
     def down(self, scenario_id, *, vmid, host_id):
         self.calls.append(("down", scenario_id, host_id, vmid))
@@ -106,9 +112,6 @@ class FakeFarm:
             held = _reservation(db, vmid)
             if held is None or held["scenario_id"] != scenario_id or held["host_id"] != host_id:
                 raise ProxmoxBackendError("matching durable worker reservation is required for down")
-            if pve_access.lease_for(db, vmid):
-                pve_access.mark_revoke_pending(db, vmid)
-                pve_access.delete_lease(db, vmid, self.access)
             self.farm.pop(vmid, None)
             _clear_reservation(db, scenario_id=scenario_id, host_id=host_id, vmid=vmid)
         return {"ok": True, "state": "removed", "vmid": vmid}
@@ -126,9 +129,8 @@ class FakeFarm:
         with _placement_lock(self.settings.reservation_db) as db:
             return _reservations(db)
 
-    def leases(self):
-        with _placement_lock(self.settings.reservation_db) as db:
-            return pve_access.leases(db)
+    def execs(self):
+        return [c for c in self.calls if c[0] == "exec"]
 
 
 @pytest.fixture
@@ -139,12 +141,9 @@ def farm(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)          # audit records (deployments.db) stay in tmp
     monkeypatch.setattr(generator, "get_generated", lambda sid: {"compose": COMPOSE, "report": {}})
     monkeypatch.setattr(generator, "inventory_plan_blockers", lambda ir: [])
-    monkeypatch.setenv("CR_PVE_ACCESS_BASTION_HOST", "bastion.lab.test")
-    monkeypatch.setenv("CR_PVE_ACCESS_BASTION_PORT", "2200")
     monkeypatch.setenv("CR_MAX_CONCURRENT_LABS", "3")
     monkeypatch.setenv("CR_LAB_SWEEPER", "false")
     monkeypatch.delenv("CR_LAB_QUEUE", raising=False)
-    provisioning._KEYS.clear()
     fake = FakeFarm(tmp_path)
     provisioning.set_backend_factory(lambda: fake)
     yield fake
@@ -152,7 +151,6 @@ def farm(tmp_path, monkeypatch):
         fake.gate.set()
     provisioning.wait_idle(20)
     provisioning.set_backend_factory(None)
-    provisioning._KEYS.clear()
 
 
 def student(name: str, scenario: str = SCN) -> int:
@@ -172,7 +170,7 @@ def state(uid: int) -> str:
 
 # ----------------------------------------------------------------------------- concurrency
 
-def test_parallel_students_get_distinct_vmids_and_access_ips(farm):
+def test_parallel_students_get_distinct_vmids(farm):
     ids = [student(f"s{i}") for i in range(3)]          # all on the SAME scenario
     barrier = threading.Barrier(len(ids))
 
@@ -186,24 +184,21 @@ def test_parallel_students_get_distinct_vmids_and_access_ips(farm):
     settle()
     views = [provisioning.lab_view(uid) for uid in ids]
     assert [v["state"] for v in views] == ["ready"] * 3
-    vmids = {v["connection"]["key_filename"] for v in views}
-    ips = {v["connection"]["host"] for v in views}
-    assert len(vmids) == 3 and len(ips) == 3
+    assert all(v["terminal_ready"] is True for v in views)
+    vmids = {r["lab_id"]: r["vmid"] for r in provisioning.list_live()}
+    assert len(set(vmids.values())) == 3
     assert {r["host_id"] for r in farm.reservations()} == {f"lab-s{uid}" for uid in ids}
-    assert len({lease["ip"] for lease in farm.leases()}) == 3
-    # the farm-global registry holds exactly those addresses
-    assert set(pve_access.registry_ips(farm.access)) == ips
     assert farm.max_in_up == 1                            # backend calls are serialized in-process
 
 
 def test_backend_primitives_never_collide_under_true_parallelism(farm):
-    """Bypass the in-process lock: the reviewed placement lock + registry alone keep VMIDs/IPs unique."""
+    """Bypass the in-process lock: the reviewed placement lock alone keeps VMIDs unique."""
     results, barrier = [], threading.Barrier(MAX_WORKER_VMS + 2)
 
     def go(i):
         barrier.wait()
         results.append(farm.up(SCN, COMPOSE, host_id=f"lab-s{i}", attach_lab_network=False,
-                               compose_sha256="x", deploy_mode="training"))
+                               compose_sha256="x"))
 
     threads = [threading.Thread(target=go, args=(i,)) for i in range(MAX_WORKER_VMS + 2)]
     [t.start() for t in threads]
@@ -211,7 +206,6 @@ def test_backend_primitives_never_collide_under_true_parallelism(farm):
     ok = [r for r in results if r["ok"]]
     assert len(ok) == MAX_WORKER_VMS                       # the approved hard limit holds
     assert len({r["vmid"] for r in ok}) == len(ok)
-    assert len({r["access"]["access_ip"] for r in ok}) == len(ok)
     assert all(r["state"] == "reservation_conflict" for r in results if not r["ok"])
 
 
@@ -297,22 +291,24 @@ def test_ttl_expiry_tears_down_via_verified_down(farm):
     provisioning.start_lab(uid)
     settle()
     view = provisioning.lab_view(uid)
-    assert view["state"] == "ready" and provisioning.private_key(uid)
+    assert view["state"] == "ready" and view["terminal_ready"] is True
     report = provisioning.sweep(now=view["expires_at"] + 1, reap=False)
     settle()
     assert report["expired"] == [view["lab_id"]]
-    assert state(uid) == "none" and provisioning.private_key(uid) is None
-    assert farm.reservations() == [] and farm.leases() == [] and farm.farm == {}
-    assert pve_access.registry_ips(farm.access) == {}
+    assert state(uid) == "none"
+    assert farm.reservations() == [] and farm.farm == {}
+    with pytest.raises(provisioning.LabError) as exc:
+        provisioning.exec_in_lab(uid, "id")
+    assert exc.value.code == "lab_not_ready"
 
 
-def test_ttl_never_outlives_the_access_key(farm, monkeypatch):
-    monkeypatch.setenv("CR_LAB_TTL_SECONDS", str(24 * 3600))     # access key TTL is 8 h
-    uid = student("ttlkey")
+def test_ttl_follows_the_configured_lab_ttl(farm, monkeypatch):
+    monkeypatch.setenv("CR_LAB_TTL_SECONDS", str(3600))
+    uid = student("ttlcfg")
     provisioning.start_lab(uid)
     settle()
     view = provisioning.lab_view(uid)
-    assert view["expires_at"] - view["ready_at"] <= 8 * 3600 + 5
+    assert 3600 - 5 <= view["expires_at"] - view["ready_at"] <= 3600 + 5
 
 
 def test_session_expiry_tears_down_in_sweep(farm):
@@ -339,7 +335,7 @@ def test_stop_during_provisioning_tears_down_when_the_build_returns(farm):
     assert view["state"] == "stopping"
     farm.gate.set()
     settle()
-    assert state(uid) == "none" and farm.reservations() == [] and provisioning.private_key(uid) is None
+    assert state(uid) == "none" and farm.reservations() == []
     assert any(c[0] == "down" for c in farm.calls)
 
 
@@ -400,7 +396,6 @@ def test_api_restart_recovers_rows_of_the_previous_process(farm):
     settle()
     lab_id = provisioning.lab_view(uid)["lab_id"]
     provisioning._update(lab_id, state="provisioning", boot="old-process")   # interrupted mid-build
-    provisioning._KEYS.clear()
     report = provisioning.sweep(reap=False)
     assert report["recovered"] == [lab_id]
     settle()
@@ -413,12 +408,11 @@ def test_cleanup_is_keyed_on_the_lab_not_the_scenario(farm):
     provisioning.start_lab(a)
     provisioning.start_lab(b)
     settle()
-    keep = provisioning.lab_view(b)["connection"]["host"]
+    keep = {r["student_id"]: r["vmid"] for r in provisioning.list_live()}[b]
     provisioning.stop_lab(a)
     settle()
     assert state(a) == "none" and state(b) == "ready"
-    assert [r["host_id"] for r in farm.reservations()] == [f"lab-s{b}"]
-    assert [lease["ip"] for lease in farm.leases()] == [keep]
+    assert [(r["host_id"], r["vmid"]) for r in farm.reservations()] == [(f"lab-s{b}", keep)]
     assert not any(c[0] == "recover_down" for c in farm.calls)
 
 
@@ -437,10 +431,22 @@ def test_service_unavailable_fails_closed(farm, monkeypatch):
     with pytest.raises(provisioning.LabError) as exc:
         provisioning.start_lab(uid)
     assert exc.value.code == "service_unavailable" and exc.value.status == 503
-    provisioning.set_backend_factory(lambda: farm)
-    monkeypatch.setenv("CR_PVE_ACCESS_BASTION_HOST", "bad host;rm")
+    monkeypatch.setenv("CR_DEPLOY_BACKEND", "proxmox")
+    monkeypatch.setenv("CR_PVE_MODE", "probe")
+    assert provisioning.service_problems() == ["CR_PVE_MODE is not 'live'"]
     with pytest.raises(provisioning.LabError):
         provisioning.start_lab(uid)
+
+
+def test_service_needs_no_training_or_bastion_settings(farm, monkeypatch):
+    """Analysis (zero-NIC) labs: the old SSH/training switches are not required any more."""
+    provisioning.set_backend_factory(None)
+    monkeypatch.setenv("CR_DEPLOY_BACKEND", "proxmox")
+    monkeypatch.setenv("CR_PVE_MODE", "live")
+    for name in ("CR_PVE_TRAINING_ENABLED", "CR_PVE_ACCESS_BASTION_HOST", "CR_PVE_ACCESS_BASTION_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    assert provisioning.service_problems() == []
+    provisioning.set_backend_factory(lambda: farm)
 
 
 def test_no_assignment(farm):
@@ -448,6 +454,99 @@ def test_no_assignment(farm):
     with pytest.raises(provisioning.LabError) as exc:
         provisioning.start_lab(uid)
     assert exc.value.code == "no_assignment"
+
+
+# ----------------------------------------------------------------------------- terminal (exec_in_lab)
+
+def test_exec_runs_only_in_the_callers_own_ready_lab(farm):
+    a, b = student("ea"), student("eb")
+    provisioning.start_lab(a)
+    provisioning.start_lab(b)
+    settle()
+    labs = {r["student_id"]: r["vmid"] for r in provisioning.list_live()}
+    farm.exec_result = {"stdout": "hello\n", "stderr": "warn\n", "exitcode": 3}
+    out = provisioning.exec_in_lab(a, "echo hello; exit 3")
+    assert out == {"stdout": "hello\n", "stderr": "warn\n", "exitcode": 3}
+    # Exactly the caller's own lab: their vmid and host_id, a login shell, a bounded timeout.
+    assert farm.execs() == [("exec", SCN, f"lab-s{a}", labs[a], ("/bin/sh", "-lc", "echo hello; exit 3"),
+                             provisioning.EXEC_TIMEOUT)]
+    provisioning.exec_in_lab(b, "id")
+    assert farm.execs()[-1][2:4] == (f"lab-s{b}", labs[b])
+
+
+def test_exec_rejects_students_without_a_ready_lab(farm, monkeypatch):
+    nolab = student("enone")
+    with pytest.raises(provisioning.LabError) as exc:
+        provisioning.exec_in_lab(nolab, "id")
+    assert exc.value.code == "lab_not_ready" and exc.value.status == 409
+    monkeypatch.setenv("CR_MAX_CONCURRENT_LABS", "1")
+    first, queued = student("efirst"), student("equeued")
+    provisioning.start_lab(first)
+    provisioning.start_lab(queued)
+    settle()
+    assert state(queued) == "queued"
+    with pytest.raises(provisioning.LabError) as exc:
+        provisioning.exec_in_lab(queued, "id")
+    assert exc.value.code == "lab_not_ready"
+    farm.down_fail = 1                                       # stopping / teardown_failed: still refused
+    provisioning.stop_lab(first)
+    settle()
+    assert state(first) == "stopping"
+    with pytest.raises(provisioning.LabError) as exc:
+        provisioning.exec_in_lab(first, "id")
+    assert exc.value.code == "lab_not_ready"
+    assert farm.execs() == []
+
+
+def test_exec_validates_the_command_line(farm):
+    uid = student("eval")
+    provisioning.start_lab(uid)
+    settle()
+    for bad in ("", "   ", None, 42, "a" * (provisioning.EXEC_MAX_COMMAND + 1), "ls\x00-la"):
+        with pytest.raises(provisioning.LabError) as exc:
+            provisioning.exec_in_lab(uid, bad)
+        assert exc.value.code == "bad_command" and exc.value.status == 400
+    assert farm.execs() == []
+    provisioning.exec_in_lab(uid, "a" * provisioning.EXEC_MAX_COMMAND)       # the limit itself is allowed
+
+
+def test_exec_truncates_large_output_and_maps_backend_errors(farm):
+    uid = student("eout")
+    provisioning.start_lab(uid)
+    settle()
+    farm.exec_result = {"stdout": "x" * (provisioning.EXEC_MAX_OUTPUT + 10), "stderr": None, "exitcode": "0"}
+    out = provisioning.exec_in_lab(uid, "yes")
+    assert out["stdout"].startswith("x" * provisioning.EXEC_MAX_OUTPUT) and out["stdout"].endswith("[output truncated]\n")
+    assert len(out["stdout"]) < provisioning.EXEC_MAX_OUTPUT + 64 and out["stderr"] == "" and out["exitcode"] == 0
+    farm.exec_fail = ProxmoxBackendError("guest command requires verified worker isolation")
+    with pytest.raises(provisioning.LabError) as exc:
+        provisioning.exec_in_lab(uid, "id")
+    assert exc.value.code == "exec_failed" and "isolation" not in exc.value.message
+    farm.exec_fail = ProxmoxBackendError("guest process exceeded timeout")
+    with pytest.raises(provisioning.LabError) as exc:
+        provisioning.exec_in_lab(uid, "sleep 999")
+    assert exc.value.code == "exec_timeout"
+
+
+def test_exec_never_overlaps_within_one_lab(farm):
+    uid = student("eoverlap")
+    provisioning.start_lab(uid)
+    settle()
+    farm.exec_gate = threading.Event()
+    first = threading.Thread(target=provisioning.exec_in_lab, args=(uid, "sleep 1"))
+    first.start()
+    for _ in range(200):
+        if farm.execs():
+            break
+        time.sleep(0.01)
+    with pytest.raises(provisioning.LabError) as exc:
+        provisioning.exec_in_lab(uid, "id")
+    assert exc.value.code == "exec_busy"
+    farm.exec_gate.set()
+    first.join(5)
+    assert len(farm.execs()) == 1
+    farm.exec_gate = None
+    assert provisioning.exec_in_lab(uid, "id")["exitcode"] == 0              # free again afterwards
 
 
 # ----------------------------------------------------------------------------- HTTP
@@ -477,7 +576,7 @@ def test_endpoints_auth_and_roles(client):
     assert client.get("/api/student/lab", headers=alice).json()["state"] == "none"
 
 
-def test_endpoint_flow_start_ready_key_stop(client, farm):
+def test_endpoint_flow_start_ready_terminal_stop(client, farm):
     alice = login(client, "alice", "alice-pass")
     bob = login(client, "bob", "bob-pass")
     teach = login(client, "teach", "teach-pass")
@@ -485,25 +584,27 @@ def test_endpoint_flow_start_ready_key_stop(client, farm):
     assert r.status_code == 200 and r.json()["state"] in {"provisioning", "ready"}
     settle()
     view = client.get("/api/student/lab", headers=alice).json()
-    assert view["state"] == "ready" and "private_key" not in str(view)
-    conn = view["connection"]
-    assert conn["gateway_host"] == "bastion.lab.test" and conn["gateway_port"] == 2200
-    assert conn["username"] == "student" and conn["port"] == 2222 and conn["key_available"] is True
-    assert f"student@{conn['host']}" in conn["ssh_command"] and "cr@bastion.lab.test" in conn["ssh_command"]
-    assert "ProxyJump cr-bastion" in conn["ssh_config"]
+    assert view["state"] == "ready" and view["terminal_ready"] is True
+    for gone in ("connection", "ssh", "gateway", "bastion", "private_key", "access_ip", "vmid"):
+        assert gone not in str(view), gone                  # no SSH or VM details for the student
     assert view["target_hint"]["targets"] == ["web"]        # shares a network with the attacker
-    key = client.get("/api/student/lab/key", headers=alice)
-    assert key.status_code == 200 and key.text.startswith("-----PRIVATE 9001")
-    assert key.headers["cache-control"] == "no-store" and conn["key_filename"] in key.headers["content-disposition"]
-    assert client.get("/api/student/lab/key", headers=bob).status_code == 404     # not bob's lab
+    assert client.get("/api/student/lab/key", headers=alice).status_code in {404, 405}   # endpoint removed
+    r = client.post("/api/student/lab/exec", headers=alice, json={"command": "id"})
+    assert r.status_code == 200 and r.json() == {"stdout": "uid=0(root)\n", "stderr": "", "exitcode": 0}
+    assert r.headers["cache-control"] == "no-store"
+    r = client.post("/api/student/lab/exec", headers=bob, json={"command": "id"})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "lab_not_ready"      # bob has no lab
+    assert client.post("/api/student/lab/exec", headers=teach, json={"command": "id"}).status_code == 403
+    assert client.post("/api/student/lab/exec", json={"command": "id"}).status_code == 401
+    assert len(farm.execs()) == 1
     listing = client.get("/api/instructor/labs", headers=teach).json()
     assert [(lab["username"], lab["state"]) for lab in listing["labs"]] == [("alice", "ready")]
-    assert "PRIVATE" not in str(listing)
     assert client.post("/api/student/lab/stop", headers=alice).json()["state"] in {"stopping", "none"}
     settle()
     assert client.get("/api/student/lab", headers=alice).json()["state"] == "none"
-    assert client.get("/api/student/lab/key", headers=alice).status_code == 404
-    assert farm.reservations() == []
+    r = client.post("/api/student/lab/exec", headers=alice, json={"command": "id"})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "lab_not_ready"
+    assert farm.reservations() == [] and len(farm.execs()) == 1
 
 
 def test_endpoint_errors_are_coded(client, monkeypatch):

@@ -1,11 +1,11 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useAuth } from "../lib/auth";
 import { api, type ApiError, type FlagResult, type LabView } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
 import { ApiNotice, Busy, Empty, Notice, PageHead } from "../components/ui";
 import { getLocale, joinList, useT, type MsgKey } from "../i18n";
 
-// The student's own lab: start it, see how to connect with SSH, stop it.
+// The student's own lab: start it, run commands in it from the in-browser terminal, stop it.
 // Phase 5: the flag box below the lab panel submits the flag for the student's assigned exercise.
 
 const POLL_MS = 4000;
@@ -21,7 +21,12 @@ const ERROR_KEYS: Record<string, MsgKey> = {
   farm_busy: "lab.err.farm_busy",
   isolation_failed: "lab.err.isolation_failed",
   provision_failed: "lab.err.provision_failed",
-  key_unavailable: "lab.err.key_unavailable",
+  lab_not_ready: "lab.err.lab_not_ready",
+  bad_command: "lab.err.bad_command",
+  exec_busy: "lab.err.exec_busy",
+  lab_busy: "lab.err.lab_busy",
+  exec_timeout: "lab.err.exec_timeout",
+  exec_failed: "lab.err.exec_failed",
 };
 const codeOf = (e: ApiError | null): string | undefined => {
   const d = e?.data as { code?: unknown } | undefined;
@@ -33,15 +38,6 @@ function fmtTime(epoch?: number | null): string {
   return new Date(epoch * 1000).toLocaleTimeString(getLocale() === "en" ? "en-US" : "zh-TW", { hour: "2-digit", minute: "2-digit" });
 }
 
-function CopyButton({ text, label }: { text: string; label: string }) {
-  const t = useT();
-  const [done, setDone] = useState(false);
-  const copy = async () => {
-    try { await navigator.clipboard.writeText(text); setDone(true); setTimeout(() => setDone(false), 1500); } catch { /* clipboard blocked */ }
-  };
-  return <button className="small" onClick={copy} aria-label={label}>{done ? t("lab.copied") : t("lab.copy")}</button>;
-}
-
 function ActionError({ error, what }: { error: ApiError | null; what: string }) {
   const t = useT();
   if (!error) return null;
@@ -50,53 +46,101 @@ function ActionError({ error, what }: { error: ApiError | null; what: string }) 
   return <ApiNotice error={error} what={what} />;
 }
 
+const TERM_MAX_ENTRIES = 200;     // scrollback entries kept in the page
+const TERM_MAX_COMMAND = 4096;    // same limit as the server
+
+interface TermEntry { id: number; command: string; stdout: string; stderr: string; exitcode: number | null; error?: string }
+
+/** In-browser terminal: each command runs in the student's own lab through the server. */
+function Terminal({ enabled }: { enabled: boolean }) {
+  const t = useT();
+  const [entries, setEntries] = useState<TermEntry[]>([]);
+  const [value, setValue] = useState("");
+  const [history, setHistory] = useState<string[]>([]);
+  const [histPos, setHistPos] = useState<number | null>(null);
+  const run = useAction((command: string) => api.student.exec(command));
+  const nextId = useRef(1);
+  const scroller = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const el = scroller.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [entries]);
+
+  const onSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const command = value.trim();
+    if (!command || run.busy || !enabled) return;
+    setValue("");
+    setHistPos(null);
+    setHistory((h) => (h[h.length - 1] === command ? h : [...h, command].slice(-100)));
+    const r = await run.run(command);
+    const id = nextId.current++;
+    const entry: TermEntry = r
+      ? { id, command, stdout: r.stdout, stderr: r.stderr, exitcode: r.exitcode }
+      : { id, command, stdout: "", stderr: "", exitcode: null, error: "failed" };
+    setEntries((list) => [...list, entry].slice(-TERM_MAX_ENTRIES));
+    input.current?.focus();
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    if (!history.length) return;
+    e.preventDefault();
+    let pos = histPos ?? history.length;
+    pos = e.key === "ArrowUp" ? Math.max(0, pos - 1) : Math.min(history.length, pos + 1);
+    setHistPos(pos === history.length ? null : pos);
+    setValue(pos === history.length ? "" : history[pos]);
+  };
+
+  return (
+    <div className="lab-term" data-testid="lab-terminal">
+      <div className="lab-term-head">
+        <h3 className="lab-step">{t("lab.term.title")}</h3>
+        {entries.length > 0 && (
+          <button type="button" className="small" onClick={() => setEntries([])}>{t("lab.term.clear")}</button>
+        )}
+      </div>
+      <p className="muted">{t("lab.term.help")}</p>
+      <div className="lab-term-screen" ref={scroller} role="log" aria-live="polite" aria-label={t("lab.term.output")}>
+        {entries.length === 0 && <pre className="mono lab-term-empty">{t("lab.term.empty")}</pre>}
+        {entries.map((en) => (
+          <pre key={en.id} className="mono lab-term-entry">
+            <span className="lab-term-cmd">$ {en.command}</span>{"\n"}
+            {en.stdout}
+            {en.stderr && <span className="lab-term-err">{en.stderr}</span>}
+            {en.exitcode !== null && en.exitcode !== 0 && (
+              <span className="lab-term-exit">{t("lab.term.exit", { code: en.exitcode })}</span>
+            )}
+            {en.error && <span className="lab-term-exit">{t("lab.term.failed")}</span>}
+          </pre>
+        ))}
+        {run.busy && <div className="lab-term-busy"><Busy label={t("lab.term.running")} /></div>}
+      </div>
+      <form className="lab-term-form" onSubmit={(e) => void onSubmit(e)}>
+        <span className="mono lab-term-prompt" aria-hidden="true">$</span>
+        <input id="lab-term-input" ref={input} className="mono" aria-label={t("lab.term.label")} value={value} autoComplete="off" autoCapitalize="off"
+          autoCorrect="off" spellCheck={false} maxLength={TERM_MAX_COMMAND} disabled={!enabled}
+          placeholder={enabled ? t("lab.term.placeholder") : t("lab.term.notReady")}
+          onChange={(e) => setValue(e.target.value)} onKeyDown={onKeyDown} />
+        <button className="primary" type="submit" disabled={!enabled || run.busy || !value.trim()}>{t("lab.term.run")}</button>
+      </form>
+      {!enabled && <Notice kind="info">{t("lab.term.notReady")}</Notice>}
+      <ActionError error={run.error} what={t("lab.term.run")} />
+    </div>
+  );
+}
+
 function ReadyPanel({ lab, onStop, stopping }: { lab: LabView; onStop: () => void; stopping: boolean }) {
   const t = useT();
-  const c = lab.connection!;
-  const download = useAction(async () => {
-    const { filename, text } = await api.student.key();
-    const url = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  });
   const targets = lab.target_hint?.targets ?? [];
   return (
     <div className="card lab-card">
       <h2>{t("lab.ready.title")}</h2>
       <p className="muted">{t("lab.ready.expires", { time: fmtTime(lab.expires_at) })}</p>
 
-      <h3 className="lab-step">{t("lab.step.key")}</h3>
-      <div className="row">
-        <button className="primary" onClick={() => void download.run()} disabled={!c.key_available || download.busy}>
-          {t("lab.key.download")}
-        </button>
-        <span className="muted mono">{c.key_filename}</span>
-      </div>
-      {!c.key_available && <Notice kind="warn">{t("lab.key.lost")}</Notice>}
-      <ActionError error={download.error} what={t("lab.key.download")} />
-      <p className="muted">{t("lab.key.chmod", { file: c.key_filename })}</p>
-
-      <h3 className="lab-step">{t("lab.step.connect")}</h3>
-      <div className="lab-cmd">
-        <pre className="mono">{c.ssh_command}</pre>
-        <CopyButton text={c.ssh_command} label={t("lab.copyCommand")} />
-      </div>
-      <dl className="kv">
-        <dt>{t("lab.gateway")}</dt><dd className="mono">{c.gateway_user}@{c.gateway_host}:{c.gateway_port}</dd>
-        <dt>{t("lab.labHost")}</dt><dd className="mono">{c.username}@{c.host}:{c.port}</dd>
-        {c.key_fingerprint && (<><dt>{t("lab.fingerprint")}</dt><dd className="mono">{c.key_fingerprint}</dd></>)}
-      </dl>
-      <details className="lab-config">
-        <summary>{t("lab.sshConfig")}</summary>
-        <p className="muted">{t("lab.sshConfigHelp", { file: c.key_filename })}</p>
-        <div className="lab-cmd">
-          <pre className="mono">{c.ssh_config}</pre>
-          <CopyButton text={c.ssh_config} label={t("lab.copyConfig")} />
-        </div>
-      </details>
+      <Terminal enabled={lab.terminal_ready === true && !stopping} />
 
       <h3 className="lab-step">{t("lab.step.targets")}</h3>
       <p>{targets.length ? t("lab.targets", { list: joinList(targets) }) : t("lab.targetsNone")}</p>
@@ -227,7 +271,7 @@ export function StudentPage() {
         {t(ERROR_KEYS[view.error_code ?? ""] ?? "lab.err.provision_failed")}
       </Notice>
     );
-  } else if (state === "ready" && view.connection) {
+  } else if (state === "ready") {
     body = <ReadyPanel lab={view} onStop={() => void onStop()} stopping={stop.busy} />;
   }
 

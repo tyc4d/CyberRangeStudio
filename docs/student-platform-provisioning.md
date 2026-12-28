@@ -2,6 +2,18 @@
 
 Branch `agent/sp-provision` (off `agent/student-platform`). Plan: `~/.claude/plans/modular-toasting-gizmo.md` §3.
 
+> **Superseded access model (branch `agent/sp-webterm`).** Real SSH was dropped. Labs now use the backend's
+> **default analysis mode** (zero-NIC worker, `up()` without `deploy_mode`), and students work in an
+> **in-browser terminal**: `POST /api/student/lab/exec {command}` → `provisioning.exec_in_lab` →
+> `ProxmoxBackend.guest_exec(scenario, vmid, host_id=lab-s<id>, ["/bin/sh","-lc",cmd], timeout=30)` over QGA.
+> guest_exec rechecks the active reservation, ownership and verified isolation on every call. Limits: command
+> ≤ 4096 chars, stdout/stderr ≤ 64 KiB each, one command at a time per lab (`exec_busy`), bounded wait for the backend
+> lock (`lab_busy`), timeout → `exec_timeout`. `GET /api/student/lab/key`, the `connection{...}` view, key handling,
+> the bastion settings and `CR_PVE_TRAINING_ENABLED` are no longer used; service needs only
+> `CR_DEPLOY_BACKEND=proxmox` + `CR_PVE_MODE=live`. `lab_view` adds `terminal_ready`. The access-layer code
+> (`pve_access.py`, `infra/templates/access/**`, `cr-access-nft.service`) stays in the repo, dormant. No PVE host
+> change is needed. The SSH/bastion/key sections below describe the earlier design only.
+
 ## What it does
 
 Each logged-in student starts their **own** training-mode lab for their assigned scenario. Many students run labs

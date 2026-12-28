@@ -1,19 +1,23 @@
 """Per-student lab provisioning (student-platform Phase 4).
 
-Each logged-in student gets their OWN training-mode worker for their assigned scenario. This module
-adds the per-student layer ON TOP of the reviewed Proxmox backend; it never reimplements placement,
-isolation, the access layer or teardown:
+Each logged-in student gets their OWN zero-NIC (analysis-mode) worker for their assigned scenario. This
+module adds the per-student layer ON TOP of the reviewed Proxmox backend; it never reimplements
+placement, isolation or teardown:
 
-  * VMID (900100-900999) and access IP come from ``ProxmoxBackend.up(deploy_mode="training")``: the
-    reservation DB (``pve_worker_reservations``, PK vmid, UNIQUE(scenario_id, host_id)) and the
-    farm-global access-IP registry (``CR_PVE_ACCESS_REGISTRY``) under the backend's placement lock.
+  * The VMID (900100-900999) comes from ``ProxmoxBackend.up()`` in its default analysis mode: the
+    reservation DB (``pve_worker_reservations``, PK vmid, UNIQUE(scenario_id, host_id)) under the
+    backend's placement lock. The worker has no network interface at all.
   * Each student's lab uses its own backend ``host_id`` (``lab-s<student_id>``), so N students on the
     same scenario hold N distinct reservations, and the same student can never hold two.
-  * Teardown is ``ProxmoxBackend.down`` (verified, revokes the bastion key first), with
-    ``recover_down`` as the fallback; the periodic sweep also runs the owner-token ``reap_orphans``.
+  * Students reach their lab only through the in-browser terminal (``exec_in_lab``), which runs each
+    command through ``ProxmoxBackend.guest_exec`` (QEMU guest agent). guest_exec rechecks ownership and
+    verified isolation on every call. There is no SSH, bastion or access network.
+  * Teardown is ``ProxmoxBackend.down`` (verified), with ``recover_down`` as the fallback; the periodic
+    sweep also runs the owner-token ``reap_orphans``.
 
 This module's own state (``labs.db``, table ``student_labs``) records per-student ownership
-(student, scenario, vmid, access IP, bastion port, reservation generation, lab nonce) and lifecycle:
+(student, scenario, vmid, reservation generation, lab nonce) and lifecycle. The access_ip, ssh_port,
+bastion_* and key_* columns are left from the earlier SSH design and are no longer written:
 
     queued -> provisioning -> ready -> stopping -> stopped
                      \\-> error            \\-> teardown_failed (cleanup retried by the sweep)
@@ -25,24 +29,19 @@ hold a worker count against ``CR_MAX_CONCURRENT_LABS``; beyond it a start is que
 Backend calls are serialized in this process (``_BACKEND_LOCK``): the backend holds an EXCLUSIVE
 SQLite transaction for a whole deployment (minutes) and a second caller would otherwise fail on the
 60 s busy timeout. Students are still admitted in parallel; workers are built one after another.
-
-The student's private key is kept only in this process's memory (never written to disk or the
-audit DB), handed out only to the owning student, and dropped at teardown. After an API restart a
-running lab has no downloadable key; the student stops it and starts a new one.
+Terminal commands take the same lock (bounded wait) and a per-lab lock, so one student's commands never
+overlap and never race their own teardown.
 """
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import logging
 import os
-import re
 import secrets
 import sqlite3
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime
 from typing import Any, Callable
 
 import yaml
@@ -56,7 +55,8 @@ _LOCK = threading.RLock()            # this module's SQLite writes
 _BACKEND_LOCK = threading.Lock()     # one backend operation at a time (see module docstring)
 _SWEEP_LOCK = threading.Lock()
 _BOOT = secrets.token_hex(8)         # rows touched by an earlier API process are recovered by the sweep
-_KEYS: dict[str, str] = {}           # lab_id -> private key (memory only)
+_EXEC_LOCKS: dict[str, threading.Lock] = {}   # lab_id -> lock: one terminal command at a time per lab
+_EXEC_LOCKS_GUARD = threading.Lock()
 _FUTURES: set[Future] = set()
 _FUTURES_LOCK = threading.Lock()
 _EXECUTOR: ThreadPoolExecutor | None = None
@@ -64,9 +64,11 @@ _EXECUTOR: ThreadPoolExecutor | None = None
 LIVE_STATES = ("queued", "provisioning", "ready", "stopping", "teardown_failed")
 HOLDING_STATES = ("provisioning", "ready", "stopping", "teardown_failed")   # count against capacity
 ALL_STATES = LIVE_STATES + ("stopped", "error")
-BASTION_USER = "cr"
 _MAX_CLEANUP_ATTEMPTS = 5
-_HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,62})(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}))*$")
+EXEC_MAX_COMMAND = 4096              # characters in one terminal command line
+EXEC_MAX_OUTPUT = 64 * 1024          # characters kept of stdout and of stderr
+EXEC_TIMEOUT = 30                    # seconds the guest agent may run one command
+EXEC_LOCK_WAIT = 20                  # seconds a command waits for the backend before "lab_busy"
 
 
 class _StoppedEarly(Exception):
@@ -112,17 +114,6 @@ def reaper_apply() -> bool:
     return os.getenv("CR_LAB_REAPER_APPLY", "true").strip().lower() != "false"
 
 
-def bastion_endpoint() -> tuple[str | None, int]:
-    host = os.getenv("CR_PVE_ACCESS_BASTION_HOST", "").strip()
-    port = _int_env("CR_PVE_ACCESS_BASTION_PORT", 22, 1, 65535)
-    if host:
-        try:
-            host = str(ipaddress.ip_address(host))
-        except ValueError:
-            host = host if _HOST_RE.fullmatch(host) else ""
-    return (host or None), port
-
-
 # Injectable for tests: a callable returning an object with the ProxmoxBackend lifecycle methods.
 _backend_factory: Callable[[], Any] | None = None
 
@@ -147,10 +138,6 @@ def service_problems() -> list[str]:
             problems.append("CR_DEPLOY_BACKEND is not 'proxmox'")
         if os.getenv("CR_PVE_MODE", "probe").strip().lower() != "live":
             problems.append("CR_PVE_MODE is not 'live'")
-        if os.getenv("CR_PVE_TRAINING_ENABLED", "").strip().lower() != "true":
-            problems.append("CR_PVE_TRAINING_ENABLED is not 'true'")
-    if bastion_endpoint()[0] is None:
-        problems.append("CR_PVE_ACCESS_BASTION_HOST is not set to a valid host name or address")
     return problems
 
 
@@ -173,7 +160,7 @@ def _conn() -> sqlite3.Connection:
             created_at REAL, started_at REAL, ready_at REAL, expires_at REAL, ended_at REAL, updated_at REAL
         )""")
     # Hard guarantees even if application logic were wrong: one live lab per student, and no two
-    # live labs on the same VMID or access IP.
+    # live labs on the same VMID. (The access_ip index is from the SSH design; the column stays NULL.)
     c.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS student_labs_one_live ON student_labs(student_id) "
               f"WHERE state IN ({live})")
     c.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS student_labs_live_vmid ON student_labs(vmid) "
@@ -308,8 +295,11 @@ def _compose_for(scenario_id: str) -> str:
         raise LabError("not_ready", f"the lab environment is not prepared yet ({type(exc).__name__})", 409) from None
 
 
+_ATTACKER_SERVICE = "attacker"
+
+
 def _target_hint(scenario_id: str) -> dict[str, Any]:
-    """Services the jump box can reach (they share a network with the attacker service)."""
+    """Services that share a network with the scenario's attacker service."""
     hint: dict[str, Any] = {"scenario_name": None, "targets": []}
     try:
         ir = store.get(scenario_id)
@@ -317,10 +307,9 @@ def _target_hint(scenario_id: str) -> dict[str, Any]:
     except Exception:
         pass
     try:
-        from app.deploy.backends.pve_access import AccessSettings
         from app.iac.generator import get_generated
         services = (yaml.safe_load(get_generated(scenario_id)["compose"]) or {}).get("services") or {}
-        attacker_name = AccessSettings.from_env().attacker_service
+        attacker_name = _ATTACKER_SERVICE
 
         def nets(svc: Any) -> set[str]:
             value = svc.get("networks") if isinstance(svc, dict) else None
@@ -350,7 +339,6 @@ def start_lab(student_id: int, scenario_id: str | None = None) -> dict[str, Any]
     _compose_for(scenario_id)                       # fail fast when the environment is not prepared
     now = time.time()
     lab_id = secrets.token_hex(8)
-    bastion_host, bastion_port = bastion_endpoint()
     try:
         with _Txn() as c:
             if _live_row(c, student_id):
@@ -362,10 +350,9 @@ def start_lab(student_id: int, scenario_id: str | None = None) -> dict[str, Any]
                     state = "queued"
                 else:
                     raise LabError("capacity_full", "all lab slots are in use; try again later", 429)
-                c.execute("INSERT INTO student_labs(lab_id, student_id, scenario_id, host_id, state, bastion_host, "
-                          "bastion_port, boot, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                          (lab_id, student_id, scenario_id, host_id_for(student_id), state, bastion_host,
-                           bastion_port, _BOOT, now, now))
+                c.execute("INSERT INTO student_labs(lab_id, student_id, scenario_id, host_id, state, boot, "
+                          "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                          (lab_id, student_id, scenario_id, host_id_for(student_id), state, _BOOT, now, now))
     except sqlite3.IntegrityError:
         state = None                                # the partial unique index caught a concurrent start
     if state == "provisioning":
@@ -398,12 +385,12 @@ def _request_stop(student_id: int, reason: str) -> None:
                       "updated_at=? WHERE lab_id=?", (reason, _BOOT, now, lab_id))
             dispatch = lab_id
     if dispatch:
-        _KEYS.pop(dispatch, None)      # access ends for the student now, before the worker is gone
-        _dispatch(_teardown, dispatch)
+        _dispatch(_teardown, dispatch)   # the terminal already refuses: the lab is no longer 'ready'
+
 
 
 def lab_view(student_id: int) -> dict[str, Any]:
-    """What the student sees. Never contains the private key (see private_key())."""
+    """What the student sees: lab state and timing. No VM, network or backend details."""
     with _Txn() as c:
         row = _live_row(c, student_id)
         if row is None:
@@ -424,41 +411,14 @@ def lab_view(student_id: int) -> dict[str, Any]:
                 cleanup_pending=row["state"] == "teardown_failed")
     if state == "error":
         view["error_code"] = row["error_code"] or "provision_failed"
+    view["terminal_ready"] = state == "ready"
     if state == "ready":
-        view["connection"] = connection_info(row)
         view["target_hint"] = _target_hint(row["scenario_id"])
     return view
 
 
-def connection_info(row: dict[str, Any]) -> dict[str, Any]:
-    vmid, ip, port = int(row["vmid"]), str(ipaddress.IPv4Address(row["access_ip"])), int(row["ssh_port"])
-    bastion_host, bastion_port = row["bastion_host"], int(row["bastion_port"] or 22)
-    from app.deploy.backends.pve_access import JUMP_USER
-    key_file = f"cr-lab-{vmid}"
-    jump = f"ssh -i {key_file} -o IdentitiesOnly=yes -p {bastion_port} -W %h:%p {BASTION_USER}@{bastion_host}"
-    command = f'ssh -i {key_file} -o IdentitiesOnly=yes -o ProxyCommand="{jump}" -p {port} {JUMP_USER}@{ip}'
-    ssh_config = (f"Host cr-bastion\n  HostName {bastion_host}\n  Port {bastion_port}\n  User {BASTION_USER}\n"
-                  f"  IdentityFile ~/.ssh/{key_file}\n  IdentitiesOnly yes\n"
-                  f"Host {key_file}\n  HostName {ip}\n  Port {port}\n  User {JUMP_USER}\n"
-                  f"  IdentityFile ~/.ssh/{key_file}\n  IdentitiesOnly yes\n  ProxyJump cr-bastion\n")
-    return {"gateway_host": bastion_host, "gateway_port": bastion_port, "gateway_user": BASTION_USER,
-            "host": ip, "port": port, "username": JUMP_USER, "key_filename": key_file,
-            "key_fingerprint": row["key_fingerprint"], "key_available": row["lab_id"] in _KEYS,
-            "ssh_command": command, "ssh_config": ssh_config}
-
-
-def private_key(student_id: int) -> tuple[str, str] | None:
-    """(filename, OpenSSH private key) for the student's READY lab, or None."""
-    with _Txn() as c:
-        row = _live_row(c, student_id)
-    if row is None or row["state"] != "ready":
-        return None
-    key = _KEYS.get(row["lab_id"])
-    return (f"cr-lab-{int(row['vmid'])}", key) if key else None
-
-
 def list_live() -> list[dict[str, Any]]:
-    """Every live lab for the instructor view (no keys)."""
+    """Every live lab for the instructor view."""
     live = ",".join("?" * len(LIVE_STATES))
     with _Txn() as c:
         rows = [dict(r) for r in c.execute(f"SELECT * FROM student_labs WHERE state IN ({live}) ORDER BY id",
@@ -467,8 +427,7 @@ def list_live() -> list[dict[str, Any]]:
     users = {u["id"]: u["username"] for u in store_auth.list_users("student")}
     return [{"lab_id": r["lab_id"], "student_id": r["student_id"], "username": users.get(r["student_id"]),
              "scenario_id": r["scenario_id"], "state": r["state"], "stop_requested": bool(r["stop_requested"]),
-             "stop_reason": r["stop_reason"], "vmid": r["vmid"], "access_ip": r["access_ip"],
-             "bastion_port": r["bastion_port"], "generation_id": r["generation_id"],
+             "stop_reason": r["stop_reason"], "vmid": r["vmid"], "generation_id": r["generation_id"],
              "queue_position": positions[r["lab_id"]], "created_at": r["created_at"], "ready_at": r["ready_at"],
              "expires_at": r["expires_at"], "error": r["error"], "cleanup_attempts": r["cleanup_attempts"]}
             for r in rows]
@@ -480,6 +439,70 @@ def capacity() -> dict[str, Any]:
         queued = int(c.execute("SELECT COUNT(*) FROM student_labs WHERE state='queued'").fetchone()[0])
     return {"max_concurrent_labs": max_concurrent_labs(), "in_use": holding, "queued": queued,
             "queue_enabled": queue_enabled()}
+
+
+# ----------------------------------------------------------------------------- in-browser terminal
+
+def _exec_lock(lab_id: str) -> threading.Lock:
+    with _EXEC_LOCKS_GUARD:
+        return _EXEC_LOCKS.setdefault(lab_id, threading.Lock())
+
+
+def _clip(value: Any) -> str:
+    text = value if isinstance(value, str) else ("" if value is None else str(value))
+    return text if len(text) <= EXEC_MAX_OUTPUT else text[:EXEC_MAX_OUTPUT] + "\n[output truncated]\n"
+
+
+def exec_in_lab(student_id: int, command_line: str) -> dict[str, Any]:
+    """Run one shell command line in the caller's OWN ready lab worker through the guest agent.
+
+    Only the owning student's (scenario, vmid, host_id) is ever passed to the backend; guest_exec
+    rechecks the active reservation, worker ownership and verified zero-NIC isolation on every call.
+    """
+    if not isinstance(command_line, str) or not command_line.strip():
+        raise LabError("bad_command", "the command is empty", 400)
+    if len(command_line) > EXEC_MAX_COMMAND:
+        raise LabError("bad_command", f"the command is longer than {EXEC_MAX_COMMAND} characters", 400)
+    if "\x00" in command_line:
+        raise LabError("bad_command", "the command contains a NUL character", 400)
+    with _Txn() as c:
+        row = _live_row(c, student_id)
+    if row is None or row["state"] != "ready" or row["stop_requested"] or not isinstance(row["vmid"], int):
+        raise LabError("lab_not_ready", "your lab is not ready", 409)
+    lab_id = row["lab_id"]
+    lab_lock = _exec_lock(lab_id)
+    if not lab_lock.acquire(blocking=False):
+        raise LabError("exec_busy", "another command is still running in your lab", 409)
+    try:
+        # The backend lock also orders this command against this lab's own teardown.
+        if not _BACKEND_LOCK.acquire(timeout=EXEC_LOCK_WAIT):
+            raise LabError("lab_busy", "the lab service is busy; try again", 503)
+        try:
+            current = _row(lab_id)       # re-check: a stop may have arrived while waiting
+            if (current is None or current["state"] != "ready" or current["stop_requested"]
+                    or current["student_id"] != student_id or current["vmid"] != row["vmid"]):
+                raise LabError("lab_not_ready", "your lab is not ready", 409)
+            try:
+                result = _backend().guest_exec(row["scenario_id"], vmid=int(row["vmid"]),
+                                               host_id=host_id_for(student_id),
+                                               command=["/bin/sh", "-lc", command_line], timeout=EXEC_TIMEOUT)
+            except Exception as exc:
+                log.warning("lab %s terminal command failed: %s", lab_id, type(exc).__name__)
+                if "exceeded timeout" in str(exc):
+                    raise LabError("exec_timeout", f"the command did not finish in {EXEC_TIMEOUT} seconds",
+                                   504) from None
+                raise LabError("exec_failed", "the command could not run in your lab", 502) from None
+        finally:
+            _BACKEND_LOCK.release()
+    finally:
+        lab_lock.release()
+    if not isinstance(result, dict):
+        raise LabError("exec_failed", "the command could not run in your lab", 502)
+    try:
+        exitcode = int(result.get("exitcode"))
+    except (TypeError, ValueError):
+        exitcode = -1
+    return {"stdout": _clip(result.get("stdout")), "stderr": _clip(result.get("stderr")), "exitcode": exitcode}
 
 
 # ----------------------------------------------------------------------------- provisioning / teardown
@@ -509,7 +532,6 @@ def _provision(lab_id: str) -> None:
     _update(lab_id, boot=_BOOT, started_at=time.time())
     scenario_id, host_id = row["scenario_id"], row["host_id"]
     outcome: dict[str, Any]
-    access: Any = None
     backend = None
     try:
         compose = _compose_for(scenario_id)
@@ -519,12 +541,13 @@ def _provision(lab_id: str) -> None:
             if (_row(lab_id) or {}).get("stop_requested"):
                 raise _StoppedEarly()
             backend = _backend()
+            # Default deploy mode (analysis): a zero-NIC worker. No access network, no SSH.
             outcome = backend.up(scenario_id, compose, host_id=host_id, attach_lab_network=False,
-                                 compose_sha256=digest, deploy_mode="training")
+                                 compose_sha256=digest)
             if not isinstance(outcome, dict):
                 outcome = {"ok": False, "state": "failed", "error": "backend returned invalid data"}
-            access = outcome.pop("access", None)
-            success = outcome.get("ok") is True and outcome.get("state") == "running" and isinstance(access, dict)
+            outcome.pop("access", None)      # never stored or shown, should a backend ever return one
+            success = outcome.get("ok") is True and outcome.get("state") == "running"
             if success:
                 # Same independent re-check the manager does after an analysis deploy.
                 from app.deploy import manager
@@ -549,38 +572,30 @@ def _provision(lab_id: str) -> None:
 
     vmid = outcome.get("vmid") if isinstance(outcome.get("vmid"), int) else None
     details = {"lab_id": lab_id, "student_id": row["student_id"], "host_id": host_id, "vmid": vmid,
-               "generation_id": outcome.get("generation_id"), "deploy_mode": "training",
+               "generation_id": outcome.get("generation_id"), "deploy_mode": "analysis",
                "result": {k: v for k, v in outcome.items() if k not in {"containers", "plan"}}}
+    if success and vmid is None:
+        success = False
+        outcome.update(ok=False, state="failed", error="backend returned no worker id")
     if success:
-        try:
-            key_expiry = datetime.fromisoformat(str(access["expires_at"])).timestamp()
-        except (KeyError, ValueError):
-            key_expiry = None
         now = time.time()
         expires = now + lab_ttl_seconds()
-        if key_expiry is not None:
-            expires = min(expires, key_expiry)
-        _KEYS[lab_id] = str(access["private_key"])
         try:
-            _update(lab_id, state="ready", vmid=vmid, access_ip=str(access["access_ip"]),
-                    ssh_port=int(access["ssh_port"]), generation_id=outcome.get("generation_id"),
-                    key_fingerprint=access.get("key_fingerprint"), key_expires_at=access.get("expires_at"),
+            _update(lab_id, state="ready", vmid=vmid, generation_id=outcome.get("generation_id"),
                     ready_at=now, expires_at=expires)
         except Exception as exc:
             # The worker runs but we could not record it: never hand it out; tear it down.
-            _KEYS.pop(lab_id, None)
             _update(lab_id, state="stopping", vmid=vmid, stop_requested=1, stop_reason="record_failed",
                     error=f"could not record lab ownership ({type(exc).__name__})")
             _audit(scenario_id, "lab_up", "failed", {**details, "error": "ownership record failed"})
             _teardown(lab_id)
             return
-        _audit(scenario_id, "lab_up", "running", {**details, "access_ip": access["access_ip"]})
+        _audit(scenario_id, "lab_up", "running", details)
         # A stop that arrived while the worker was being built is honoured now.
         with _Txn() as c:
             claimed = c.execute("UPDATE student_labs SET state='stopping', updated_at=? WHERE lab_id=? "
                                 "AND state='ready' AND stop_requested=1", (time.time(), lab_id)).rowcount == 1
         if claimed:
-            _KEYS.pop(lab_id, None)
             _teardown(lab_id)
         return
 
@@ -624,8 +639,7 @@ def _cleanup(scenario_id: str, host_id: str, backend: Any = None) -> dict[str, A
         try:
             result = backend.down(scenario_id, vmid=vmid, host_id=host_id)
             if isinstance(result, dict) and result.get("ok") is True:
-                return {"ok": True, "method": "down", "vmid": vmid,
-                        "access_revocation": result.get("access_revocation")}
+                return {"ok": True, "method": "down", "vmid": vmid}
             down_error = str((result or {}).get("error") or "down did not confirm removal")
         except Exception as exc:
             down_error = str(exc) or type(exc).__name__
@@ -642,7 +656,8 @@ def _cleanup(scenario_id: str, host_id: str, backend: Any = None) -> dict[str, A
 
 
 def _finish(lab_id: str, state: str) -> None:
-    _KEYS.pop(lab_id, None)
+    with _EXEC_LOCKS_GUARD:
+        _EXEC_LOCKS.pop(lab_id, None)
     _update(lab_id, state=state, ended_at=time.time())
 
 
@@ -665,7 +680,6 @@ def _teardown_once(lab_id: str) -> None:
     row = _row(lab_id)
     if row is None or row["state"] not in {"stopping", "teardown_failed"}:
         return
-    _KEYS.pop(lab_id, None)
     _update(lab_id, boot=_BOOT)
     cleanup = _cleanup(row["scenario_id"], row["host_id"])
     attempts = int(row["cleanup_attempts"] or 0) + 1
