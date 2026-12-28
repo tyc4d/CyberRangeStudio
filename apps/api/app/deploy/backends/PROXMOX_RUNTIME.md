@@ -44,7 +44,8 @@ Off by default. `up(..., deploy_mode="kali-lab", target_ports=[...])` clones a K
 - The student is root on Kali. A student who adds a default route or changes the lab address or MAC address loses the terminal until the lab is restarted.
 - Published services use one non-masquerading Docker bridge each. A container on the Target cannot open a connection to Kali (for example a reverse shell), because Kali has no route to the container address.
 - The reservation database table `pve_kali_labs` holds the /30, both VMIDs, the ports and a lab nonce. Each VM also has its normal `pve_worker_reservations` row, with host IDs `<lab>-kali` and `<lab>-target`.
-- `down_kali_lab(scenario_id, host_id=<lab>)` removes both VMs and releases the /30 only when the farm confirms that both are gone. A missing reservation row is not proof. It also works when the mode is switched off.
+- `down_kali_lab(scenario_id, host_id=<lab>)` removes both VMs and releases the /30 only when the farm confirms that both are gone. A missing reservation row is not proof. The final check reads every VM and container on the node, in the pool or not, so teardown also needs the `VM.Audit` permission above. It also works when the mode is switched off.
+- If no record names a lab VM's VMID, any unreserved guest in 900100-900999 without a readable CyberRange identity blocks the teardown result (`ok=false`, `state=uncertain`). It could be the lab VM. An operator must identify or remove that guest; the backend does not touch it.
 - One lab uses two of the `MAX_WORKER_VMS = 5` slots and 8192 MiB, so at most two labs fit. The 16384 MiB pool budget also counts both templates.
 
 ## Cancellable PoC operation lifecycle

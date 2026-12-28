@@ -573,6 +573,83 @@ def test_teardown_never_reports_success_while_an_unreserved_vm_is_alive(lab, dam
     assert [item["subnet"] for item in durable(backend)[1]] == ["10.66.0.0/30"]
 
 
+def leave_pool(farm, vmid):
+    answer = farm.answer
+    farm.answer = lambda method, path, *rest: (
+        {"members": [{"vmid": v} for v in farm.vms if v != vmid]}
+        if path == "/api2/json/pools/cr-range" else answer(method, path, *rest))
+
+
+def drop_lab_row(backend):
+    with _placement_lock(backend.settings.reservation_db) as db:
+        db.execute("DELETE FROM pve_kali_labs WHERE scenario_id=? AND host_id=?", (SCN, LAB))
+        db.commit()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("damage", ["left_pool", "identity", "tags", "left_pool_and_identity"])
+@pytest.mark.parametrize("host, key", [(KALI_HOST, "vmid"), (TARGET_HOST, "target_vmid")])
+def test_missing_lab_row_must_not_turn_a_surviving_vm_into_success(lab, host, key, damage, enabled):
+    """Security re-review, B3: neither database row is left and the pool census cannot attribute the VM."""
+    backend, farm = lab
+    result = up(backend)
+    survivor = result[key]
+    drop_reservation(backend, host, survivor)
+    drop_lab_row(backend)
+    if "left_pool" in damage:
+        leave_pool(farm, survivor)
+    if "identity" in damage:
+        farm.vms[survivor]["config"].update(description="", tags="")
+    if damage == "tags":
+        farm.vms[survivor]["config"]["tags"] = ""
+    if not enabled:
+        backend._kali, farm.kali = KaliLabSettings(enabled=False), None
+    for _ in range(2):                                              # a retry must not turn it into success
+        outcome = backend.down_kali_lab(SCN, host_id=LAB)
+        assert not outcome["ok"] and outcome["state"] == "uncertain" and not outcome["subnet_released"]
+        assert f"VM {survivor}" in outcome["error"]
+        assert workers(farm) == [survivor] and farm.vms[survivor]["status"] == "running"
+    del farm.vms[survivor]                                          # an operator removed it
+    assert backend.down_kali_lab(SCN, host_id=LAB)["ok"]
+
+
+def test_without_records_only_an_unidentified_guest_blocks_teardown(lab):
+    backend, farm = lab
+    other = up(backend, "lab-s2")
+    assert backend.down_kali_lab(SCN, host_id=LAB)["ok"]            # another lab's VMs are identified
+    farm.vms[other["vmid"]]["config"].update(description="", tags="")
+    assert backend.down_kali_lab(SCN, host_id=LAB)["ok"]            # its reservation still names it
+    farm.external["lxc"][900400] = {"net0": "name=eth0,bridge=vmbr0"}
+    assert not backend.down_kali_lab(SCN, host_id=LAB)["ok"]
+
+
+def test_a_vmid_reused_by_another_reserved_worker_does_not_block_teardown(lab):
+    backend, farm = lab
+    result = up(backend)
+    farm.permissions = {}
+    assert not backend.down_kali_lab(SCN, host_id=LAB)["ok"]        # both VMs deleted, but not provably
+    farm.permissions = {"/vms": {"VM.Audit": 1}}
+    assert workers(farm) == [] and len(durable(backend)[1]) == 1
+    reused = backend.up(SCN, compose())
+    assert reused["ok"] and reused["vmid"] == result["vmid"]
+    outcome = backend.down_kali_lab(SCN, host_id=LAB)
+    assert outcome["ok"], outcome
+    assert workers(farm) == [reused["vmid"]]
+
+
+def test_an_incomplete_guest_list_is_not_proof_of_removal(lab):
+    backend, farm = lab
+    up(backend)
+    farm.permissions = {}
+    outcome = backend.down_kali_lab(SCN, host_id=LAB)
+    assert not outcome["ok"] and "VM.Audit" in outcome["error"] and len(durable(backend)[1]) == 1
+    farm.permissions = {"/vms": {"VM.Audit": 1}}
+    assert backend.down_kali_lab(SCN, host_id=LAB)["ok"]
+    farm.kali = None                                                # the census permission does not outlive it
+    with pytest.raises(PveError):
+        farm._guard("GET", f"{Q}/501/config", {"current": 1}, {})
+
+
 def test_partial_teardown_keeps_the_subnet_reserved(lab):
     backend, farm = lab
     result = up(backend)

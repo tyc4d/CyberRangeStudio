@@ -1,6 +1,7 @@
 """Restricted Proxmox VE API transport and request guard for the runtime backend."""
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
@@ -213,7 +214,8 @@ class PveClient:
                 return
             if _training_access(self) is not None and _training_get_allowed(path, params):
                 return
-            if _kali_access(self) is not None and _kali_get_allowed(path, params):
+            if ((_kali_access(self) is not None or getattr(self, "_node_census_active", False))
+                    and _kali_get_allowed(path, params)):
                 return
             if path not in {
                 "/api2/json/version", "/api2/json/nodes", "/api2/json/pools/cr-range",
@@ -447,6 +449,15 @@ class PveClient:
                                 purpose="attach single training access NIC")
         finally:
             self._training_nic_proof = None
+
+    @contextlib.contextmanager
+    def node_census(self) -> Any:
+        """Allow the read-only node-wide guest view. Lab teardown needs it even when kali-lab mode is off."""
+        self._node_census_active = True
+        try:
+            yield
+        finally:
+            self._node_census_active = False
 
     def _verify_lab_vm(self, vmid: int, scenario_id: str, host_id: str, backend_instance: str,
                        lab_nonce: str) -> dict[str, Any]:
@@ -696,7 +707,7 @@ def _kali_access(client: Any) -> Any:
 
 
 def _kali_get_allowed(path: str, params: Mapping[str, Any]) -> bool:
-    """Read-only view of every guest on the node, to prove that none connects the lab bridge elsewhere."""
+    """Read-only view of every guest on the node, to prove lab bridge isolation and lab VM removal."""
     if re.fullmatch(r"/api2/json/nodes/pve4-bbf/(?:qemu|lxc)/[1-9]\d{2,8}/config", path):
         return dict(params) == {"current": 1}       # the running configuration, not pending edits
     return not params and path in {"/api2/json/nodes/pve4-bbf/qemu", "/api2/json/nodes/pve4-bbf/lxc",
