@@ -38,11 +38,13 @@ The Linux template is fixed at VMID 900000 with exactly `scsi0` (20 GiB) and `id
 Off by default. `up(..., deploy_mode="kali-lab", target_ports=[...])` clones a Kali VM (template 900001) and a Target VM (template 900000). It gives each VM one `virtio,bridge=vmbr991,firewall=1` NIC and a static address in a dedicated /30 (Kali `.1`, Target `.2`), without a gateway.
 
 - `CR_PVE_KALI_ENABLED=true` turns it on for new student labs. `CR_PVE_KALI_TEMPLATE_VMID` (900001) and `CR_PVE_ACCESS_BRIDGE` (vmbr991) accept only these values. `CR_PVE_KALI_SUBNET_BASE` defaults to `10.66.0.0/16`. Mode start is refused while `CR_PVE_TRAINING_ENABLED=true`, because the training bastion would connect vmbr991 to the LAN.
-- The guarantee is egress isolation: vmbr991 has no uplink or host address, no cr-range VM connects it to another bridge, each lab VM has exactly one NIC, and no guest has a default route. The backend checks this after deployment and before each student command. Cross-lab filtering on vmbr991 is out of scope; no per-VM firewall rule is added.
+- The guarantee is egress isolation: vmbr991 has no uplink or host address, no VM or container on the node (cr-range or not) connects it to another network, each lab VM has exactly one NIC, and no guest has a default route. The backend checks this after deployment and before each student command. It is a check, not a lock: a VM that an administrator attaches while a command runs is found at the next command.
+- **The API token needs propagated `VM.Audit` on `/vms`.** PVE hides guests that the token cannot audit. Without this permission the check cannot be complete, so labs do not start and the terminal refuses commands. A `NoAccess` ACL on one VM can still hide that VM from the check; do not use one.
+- IPv6 is off on the lab interface (netplan `link-local: []` and `disable_ipv6=1`). This is defense in depth, because the student is root on Kali. Cross-lab filtering on vmbr991 is out of scope; no per-VM firewall rule is added.
 - The student is root on Kali. A student who adds a default route or changes the lab address or MAC address loses the terminal until the lab is restarted.
 - Published services use one non-masquerading Docker bridge each. A container on the Target cannot open a connection to Kali (for example a reverse shell), because Kali has no route to the container address.
 - The reservation database table `pve_kali_labs` holds the /30, both VMIDs, the ports and a lab nonce. Each VM also has its normal `pve_worker_reservations` row, with host IDs `<lab>-kali` and `<lab>-target`.
-- `down_kali_lab(scenario_id, host_id=<lab>)` removes both VMs and releases the /30 only when both are proven gone. It also works when the mode is switched off.
+- `down_kali_lab(scenario_id, host_id=<lab>)` removes both VMs and releases the /30 only when the farm confirms that both are gone. A missing reservation row is not proof. It also works when the mode is switched off.
 - One lab uses two of the `MAX_WORKER_VMS = 5` slots and 8192 MiB, so at most two labs fit. The 16384 MiB pool budget also counts both templates.
 
 ## Cancellable PoC operation lifecycle

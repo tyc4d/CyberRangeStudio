@@ -1589,21 +1589,47 @@ class ProxmoxBackend:
         self.client.kali = kali
         return kali
 
-    def _kali_farm_scan(self, kali: KaliLabSettings, exclude: set[int] | frozenset[int] = frozenset()) -> set[str]:
-        """Addresses live farm VMs of any API instance already use. Refuses a multi-homed VM on the lab
-        bridge: it could forward traffic out and break the egress isolation."""
+    def _node_guests(self) -> dict[int, dict[str, Any]]:
+        """Running configuration of EVERY VM and container on the node, inside cr-range or not.
+
+        PVE silently leaves out guests the token may not audit, so the token must prove VM.Audit on /vms."""
+        permissions = self._get("/api2/json/access/permissions")
+        vms = permissions.get("/vms") if isinstance(permissions, Mapping) else None
+        if (not isinstance(vms, Mapping) or str(vms.get("VM.Audit")) not in {"1", "True"}
+                or any(not isinstance(value, Mapping) or "VM.Audit" not in value
+                       for path, value in permissions.items() if str(path).startswith("/vms/"))):
+            raise ProxmoxBackendError("the API token cannot audit every VM (needs propagated VM.Audit on /vms); "
+                                      "lab bridge isolation is not proven")
+        guests: dict[int, dict[str, Any]] = {}
+        for kind in ("qemu", "lxc"):
+            rows = self._get(f"/api2/json/nodes/pve4-bbf/{kind}")
+            if not isinstance(rows, list):
+                raise ProxmoxBackendError("node guest list could not be read")
+            for row in rows:
+                vmid = int(row["vmid"])
+                config = self._get(f"/api2/json/nodes/pve4-bbf/{kind}/{vmid}/config", params={"current": 1})
+                if not isinstance(config, Mapping):
+                    raise ProxmoxBackendError(f"configuration of guest {vmid} could not be read")
+                guests[vmid] = dict(config)
         pool = self._get("/api2/json/pools/cr-range")
-        if not isinstance(pool, Mapping) or not isinstance(pool.get("members"), list):
-            raise ProxmoxBackendError("cr-range pool membership could not be read")
+        if (not isinstance(pool, Mapping) or not isinstance(pool.get("members"), list)
+                or not _pool_vmids(pool["members"]) <= set(guests)):
+            raise ProxmoxBackendError("node guest list does not include every cr-range member")
+        return guests
+
+    def _kali_farm_scan(self, kali: KaliLabSettings, exclude: set[int] | frozenset[int] = frozenset()) -> set[str]:
+        """Addresses other guests already use. Refuses any guest that connects the lab bridge to a second
+        interface: it could forward lab traffic out, whatever the lab VMs' own routes are."""
         used: set[str] = set()
-        for vmid in sorted(_pool_vmids(pool["members"]) - set(exclude)):
-            config = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config")
+        for vmid, config in sorted(self._node_guests().items()):
             nics = [pve_access.parse_net(str(value)) for key, value in config.items()
                     if re.fullmatch(r"net\d+", str(key)) and value]
             if len(nics) > 1 and any(net.get("bridge") == kali.bridge for net in nics):
-                raise ProxmoxBackendError(f"VM {vmid} connects {kali.bridge} to another network; no lab can start")
+                raise ProxmoxBackendError(f"VM {vmid} connects {kali.bridge} to another network; "
+                                          "labs are refused until that is removed")
             address = _description(config.get("description", "")).get("access_ip")
-            if isinstance(address, str) and re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", address):
+            if vmid not in exclude and isinstance(address, str) \
+                    and re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", address):
                 used.add(address)
         return used
 
@@ -1729,7 +1755,7 @@ class ProxmoxBackend:
                                   scenario_id, vm_hosts[role], "start owned lab VM")
             for role, (vmid, ip, _) in vms.items():
                 self._wait_qga(vmid, scenario_id, vm_hosts[role])
-                self._configure_lab_address(vmid, scenario_id, vm_hosts[role], ip)
+                self._configure_lab_address(vmid, scenario_id, vm_hosts[role], ip, lab["lab_nonce"])
             self._start_target_compose(target_vmid, scenario_id, vm_hosts[pve_access.ROLE_TARGET],
                                        compose, demo_files, set(document["services"]))
             result["isolation"] = {}
@@ -1794,7 +1820,8 @@ class ProxmoxBackend:
                   "tags": f"cyberrange;cr-scn-{scenario_name};cr-role-worker;cr-inst-{_BACKEND_INSTANCE}"})
         self._lab_vm_owned(reservation_db, lab, vmid, host_id)
         self._await_operation(self.client.configure_lab_nic(vmid, scenario_id=scenario_id, host_id=host_id,
-                                                            backend_instance=_BACKEND_INSTANCE))
+                                                            backend_instance=_BACKEND_INSTANCE,
+                                                            lab_nonce=lab["lab_nonce"]))
         errors = pve_access.kali_nic_errors(self._lab_vm_owned(reservation_db, lab, vmid, host_id), kali)
         if errors:
             raise ProxmoxBackendError("lab network read-back failed: " + "; ".join(errors))
@@ -1833,16 +1860,15 @@ class ProxmoxBackend:
         return pve_access.guest_network_errors(self._lab_guest_addresses(vmid, scenario_id, host_id),
                                                route4, route6, mac, ip)
 
-    def _configure_lab_address(self, vmid: int, scenario_id: str, host_id: str, ip: str) -> None:
-        """Static /30 through netplan. The interface name is detected by net0's MAC, never assumed."""
+    def _configure_lab_address(self, vmid: int, scenario_id: str, host_id: str, ip: str,
+                               lab_nonce: str) -> None:
+        """Static /30 through netplan, IPv6 off. The interface name is detected by net0's MAC, never assumed."""
         config = self._assert_owned(vmid, scenario_id, host_id)
         iface = self._guest_access_iface(vmid, config, scenario_id, host_id)
-        self.client.request_owned("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/agent/file-write",
-                                  scenario_id=scenario_id, host_id=host_id, backend_instance=_BACKEND_INSTANCE,
-                                  data={"file": pve_access.NETPLAN_GUEST,
-                                        "content": pve_access.render_netplan(iface, ip)},
-                                  purpose="write static lab address inside owned guest")
-        for command in (["/usr/bin/chmod", "0600", pve_access.NETPLAN_GUEST], ["/usr/sbin/netplan", "apply"]):
+        self.client.write_lab_netplan(vmid, scenario_id=scenario_id, host_id=host_id,
+                                      backend_instance=_BACKEND_INSTANCE, lab_nonce=lab_nonce, iface=iface)
+        for command in (["/usr/bin/chmod", "0600", pve_access.NETPLAN_GUEST], ["/usr/sbin/netplan", "apply"],
+                        pve_access.disable_ipv6_command(iface)):
             if int(self._guest_exec(vmid, command, scenario_id=scenario_id, host_id=host_id,
                                     timeout=60).get("exitcode", 1)) != 0:
                 raise ProxmoxBackendError("guest lab address could not be applied")
@@ -1907,6 +1933,11 @@ class ProxmoxBackend:
             errors = list(bridge["errors"])
             for item, item_config in configs.items():
                 errors += [f"VM {item}: {error}" for error in pve_access.kali_nic_errors(item_config, kali)]
+            # Every call, so also before every terminal command: no guest on the node may be an exit node.
+            try:
+                self._kali_farm_scan(kali)
+            except ProxmoxBackendError as exc:
+                errors.append(str(exc))
             if errors or not bridge["ok"]:
                 report["checked"] = True
                 details.extend(errors or ["access bridge is not verified"])
@@ -1954,6 +1985,34 @@ class ProxmoxBackend:
                 errors.append(f"Docker network {name} is not isolated as required")
         return errors
 
+    def _prove_lab_vm_gone(self, reservation_db: sqlite3.Connection, lab: Mapping[str, Any] | None,
+                           scenario_id: str, host_id: str, role: str) -> dict[str, Any] | None:
+        """None when the farm confirms this lab VM is absent. An unreserved VM that carries this database's
+        owner token is destroyed first; anything else still present is reported, never assumed gone."""
+        vm_host = pve_access.kali_vm_host_ids(host_id)[role]
+        reaped: list[int] = []
+        try:
+            scan = self._scan_owned_workers(reservation_db, scenario_id=scenario_id)
+            left = [worker for worker in scan["owned"] + scan["reserved"] if worker["host_id"] == vm_host]
+            for worker in left:
+                if worker["reserved"] or not worker["ours"]:
+                    return {"ok": False, "state": "uncertain", "vmid": worker["vmid"],
+                            "error": f"VM {worker['vmid']} of this lab still exists and was not touched"}
+            outcome = self._reap_locked(left)
+            if outcome["errors"]:
+                return {"ok": False, "state": "uncertain", **outcome["errors"][0]}
+            reaped = outcome["reaped"]
+            if lab is not None:
+                vmid = lab["kali_vmid" if role == pve_access.ROLE_ATTACKER else "target_vmid"]
+                # Also covers a VM that left the pool or lost its identity. A row for this VMID now
+                # belongs to another worker, so ours was already proven gone.
+                if _reservation(reservation_db, vmid) is None:
+                    self._verify_worker_absent(vmid)
+        except (PveError, ProxmoxBackendError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            return {"ok": False, "state": "uncertain",
+                    "error": f"lab VM removal is not proven: {redact(str(exc))}"}
+        return {"ok": True, "state": "removed", "vmid": reaped[0], "recovered_orphan": True} if reaped else None
+
     def down_kali_lab(self, scenario_id: str, *, host_id: str) -> dict[str, Any]:
         """Verified, idempotent teardown of BOTH lab VMs; frees the /30 only when both are proven gone.
 
@@ -1989,6 +2048,12 @@ class ProxmoxBackend:
                 vms[role] = {"ok": False, "state": "uncertain", "vmid": held["vmid"], "error": str(redact(str(exc)))}
             if error and not vms[role].get("ok"):
                 vms[role]["down_error"] = error
+        # A missing reservation row proves nothing: check the farm itself before calling the lab removed.
+        for role in vms:
+            if vms[role].get("ok") is True:
+                gone = self._prove_lab_vm_gone(reservation_db, lab, scenario_id, host_id, role)
+                if gone is not None:
+                    vms[role] = gone
         ok = all(item.get("ok") is True for item in vms.values())
         if ok:
             pve_access.free_kali_lab(reservation_db, scenario_id, host_id)

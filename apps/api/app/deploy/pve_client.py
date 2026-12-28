@@ -213,6 +213,8 @@ class PveClient:
                 return
             if _training_access(self) is not None and _training_get_allowed(path, params):
                 return
+            if _kali_access(self) is not None and _kali_get_allowed(path, params):
+                return
             if path not in {
                 "/api2/json/version", "/api2/json/nodes", "/api2/json/pools/cr-range",
                 "/api2/json/nodes/pve4-bbf/status", "/api2/json/nodes/pve4-bbf/storage/local-lvm/status",
@@ -446,16 +448,39 @@ class PveClient:
         finally:
             self._training_nic_proof = None
 
-    def configure_lab_nic(self, vmid: int, *, scenario_id: str, host_id: str, backend_instance: str) -> Any:
-        """Attach the single vmbr991 NIC to an owned kali-lab VM that has none yet (never an analysis worker)."""
-        from app.deploy.backends import pve_access
-        kali = _kali_access(self)
-        if kali is None:
-            raise PveError("lab NIC requires enabled kali-lab settings")
+    def _verify_lab_vm(self, vmid: int, scenario_id: str, host_id: str, backend_instance: str,
+                       lab_nonce: str) -> dict[str, Any]:
+        """Fresh proof that an owned VM belongs to this exact kali-lab. Analysis and training workers fail."""
+        if _kali_access(self) is None:
+            raise PveError("lab network writes require enabled kali-lab settings")
         self._verify_owned_vmid(vmid, scenario_id, host_id, backend_instance)
         config = _response_data(self.request("GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config"))
-        if _parse_description(config.get("description", "")).get("deploy_mode") != "kali-lab":
-            raise PveError("only a kali-lab VM may receive a lab NIC")
+        description = _parse_description(config.get("description", ""))
+        if (description.get("deploy_mode") != "kali-lab" or not isinstance(lab_nonce, str)
+                or not re.fullmatch(r"[a-f0-9]{32}", lab_nonce) or description.get("lab_nonce") != lab_nonce):
+            raise PveError("lab network writes are only for a kali-lab VM with the matching lab nonce")
+        return config
+
+    def write_lab_netplan(self, vmid: int, *, scenario_id: str, host_id: str, backend_instance: str,
+                          lab_nonce: str, iface: str) -> Any:
+        """The only way to write the guest network file: the VM's own recorded address, on a kali-lab VM."""
+        from app.deploy.backends import pve_access
+        config = self._verify_lab_vm(vmid, scenario_id, host_id, backend_instance, lab_nonce)
+        content = pve_access.render_netplan(iface, str(_parse_description(config["description"]).get("access_ip")))
+        self._lab_netplan_proof = (vmid, content)
+        try:
+            return self.request("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/agent/file-write",
+                                data={"file": pve_access.NETPLAN_GUEST, "content": content},
+                                purpose="write static lab address inside owned kali-lab guest")
+        finally:
+            self._lab_netplan_proof = None
+
+    def configure_lab_nic(self, vmid: int, *, scenario_id: str, host_id: str, backend_instance: str,
+                          lab_nonce: str) -> Any:
+        """Attach the single vmbr991 NIC to an owned kali-lab VM that has none yet (never an analysis worker)."""
+        from app.deploy.backends import pve_access
+        config = self._verify_lab_vm(vmid, scenario_id, host_id, backend_instance, lab_nonce)
+        kali = _kali_access(self)
         if any(re.fullmatch(r"net\d+", str(key)) and value for key, value in config.items()):
             raise PveError("lab VM already has a NIC")
         self._lab_nic_proof = vmid
@@ -670,6 +695,14 @@ def _kali_access(client: Any) -> Any:
     return settings
 
 
+def _kali_get_allowed(path: str, params: Mapping[str, Any]) -> bool:
+    """Read-only view of every guest on the node, to prove that none connects the lab bridge elsewhere."""
+    if re.fullmatch(r"/api2/json/nodes/pve4-bbf/(?:qemu|lxc)/[1-9]\d{2,8}/config", path):
+        return dict(params) == {"current": 1}       # the running configuration, not pending edits
+    return not params and path in {"/api2/json/nodes/pve4-bbf/qemu", "/api2/json/nodes/pve4-bbf/lxc",
+                                   "/api2/json/access/permissions"}
+
+
 def _guard_kali_write(client: Any, kali: Any, method: str, path: str, data: Mapping[str, Any]) -> bool:
     """Validate the two kali-lab-only writes fully (True), or fall through to the unchanged guard (False)."""
     from app.deploy.backends import pve_access
@@ -684,8 +717,9 @@ def _guard_kali_write(client: Any, kali: Any, method: str, path: str, data: Mapp
             raise PveError("lab NIC must be exactly one firewalled virtio NIC on the isolated bridge")
         return True
     if suffix == "agent/file-write" and data.get("file") == pve_access.NETPLAN_GUEST:
-        if method != "POST" or getattr(client, "_owner_proof", None) != vmid:
-            raise PveError("worker write requires fresh pool/tag/description ownership proof")
+        # General ownership is not enough: request_owned also serves analysis workers.
+        if method != "POST" or getattr(client, "_lab_netplan_proof", None) != (vmid, data.get("content")):
+            raise PveError("guest network file requires fresh kali-lab identity proof")
         if set(data) != {"file", "content"} or not pve_access.netplan_allowed(data.get("content"), kali):
             raise PveError("guest network file must be exactly one static lab address without a gateway")
         return True
@@ -824,6 +858,11 @@ def _response_summary(method: str, path: str, result: Any) -> Any:
             encoded = value.encode("utf-8")
             summary[name] = {"byte_length": len(encoded), "sha256": __import__("hashlib").sha256(encoded).hexdigest()}
         return summary
+    guest = re.fullmatch(r"/api2/json/nodes/pve4-bbf/(?:qemu|lxc)/(\d+)/config", path)
+    if method == "GET" and guest and not VMID_MIN <= int(guest.group(1)) <= VMID_MAX:
+        config = _response_data(result)     # not our VM: journal its network interfaces only
+        return {key: value for key, value in config.items() if re.fullmatch(r"net\d+", str(key))} \
+            if isinstance(config, Mapping) else {}
     return redact(result)
 
 
