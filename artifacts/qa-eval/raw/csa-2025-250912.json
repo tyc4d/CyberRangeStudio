@@ -1,0 +1,1798 @@
+{
+ "source": {
+  "id": "csa-2025-250912",
+  "title": "Cyber Criminal Groups UNC6040 and UNC6395 Compromising Salesforce Instances for Data Theft and Extortion",
+  "url": "https://www.ic3.gov/CSA/2025/250912.pdf",
+  "sha256": "790ba6ef45c20875dbed38ac0f939c3ff5cd1088ca2bb5dc12bc1c5d61b5562a",
+  "path": "../eval-100/fixtures/cti-corpus/csa-2025-250912/source.pdf"
+ },
+ "analysis_mode": "cached-replay",
+ "started_at": "2026-12-28T21:33:29Z",
+ "calls": {
+  "extract": {
+   "status": 200,
+   "ms": 161,
+   "body": {
+    "input_kind": "text",
+    "source_name": "source",
+    "filename": "source.pdf",
+    "chars": 11033,
+    "sha256": "790ba6ef45c20875dbed38ac0f939c3ff5cd1088ca2bb5dc12bc1c5d61b5562a"
+   }
+  },
+  "dependencies": {
+   "status": 200,
+   "ms": 79,
+   "body": "omitted: same IR as calls.scenario"
+  },
+  "topology": {
+   "status": 200,
+   "ms": 49,
+   "body": "omitted: same IR as calls.scenario"
+  },
+  "inventory": {
+   "status": 200,
+   "ms": 18,
+   "body": {
+    "items": [
+     {
+      "ref_kind": "service",
+      "ref_id": "s1",
+      "name": "Salesforce",
+      "version": null,
+      "cves": [],
+      "attack_technique": null,
+      "resolution": {
+       "tier": "unavailable",
+       "component_id": null,
+       "is_substitute": false,
+       "version_basis": "assumed",
+       "reproduces_cve": [],
+       "substitute_of": null,
+       "reason": "Salesforce is not in the inventory and no substitute matches; not reproducible.",
+       "needs_question": false
+      },
+      "auto_resolution": null,
+      "pending_confirmation": false,
+      "override": null
+     },
+     {
+      "ref_kind": "service",
+      "ref_id": "s2",
+      "name": "Salesforce Data Loader application",
+      "version": null,
+      "cves": [],
+      "attack_technique": null,
+      "resolution": {
+       "tier": "unavailable",
+       "component_id": null,
+       "is_substitute": false,
+       "version_basis": "assumed",
+       "reproduces_cve": [],
+       "substitute_of": null,
+       "reason": "Salesforce Data Loader application is not in the inventory and no substitute matches; not reproducible.",
+       "needs_question": false
+      },
+      "auto_resolution": null,
+      "pending_confirmation": false,
+      "override": null
+     },
+     {
+      "ref_kind": "service",
+      "ref_id": "s3",
+      "name": "Salesloft Drift application",
+      "version": null,
+      "cves": [],
+      "attack_technique": null,
+      "resolution": {
+       "tier": "unavailable",
+       "component_id": null,
+       "is_substitute": false,
+       "version_basis": "assumed",
+       "reproduces_cve": [],
+       "substitute_of": null,
+       "reason": "Salesloft Drift application is not in the inventory and no substitute matches; not reproducible.",
+       "needs_question": false
+      },
+      "auto_resolution": null,
+      "pending_confirmation": false,
+      "override": null
+     }
+    ]
+   }
+  },
+  "iac": {
+   "status": 422,
+   "ms": 7,
+   "body": {
+    "detail": {
+     "errors": [
+      "no deployable target host remains"
+     ],
+     "report": {
+      "scenario_id": "scn_2cac054890d4",
+      "deployable": false,
+      "blockers": [
+       {
+        "code": "no_deployable_target",
+        "message": "這個計畫沒有任何會被部署的目標主機（全部被標為不部署）。",
+        "fix": "至少要有一台目標主機對應到 catalogue 內可部署的元件；請回依賴頁為主要服務選擇元件或教學替代。",
+        "error": "no deployable target host remains"
+       }
+      ],
+      "plan_notes": [
+       "An attacker host was added as a lab scaffold because the IR did not define one.",
+       "Host h1 was placed on the external network as the inferred entry point (basis: earliest action with a named target (a1)); the source does not state its network placement. Confirm or correct it.",
+       "No port is known for service Salesforce (s1); it remains unreachable by default.",
+       "No port is known for service Salesforce Data Loader application (s2); it remains unreachable by default.",
+       "No port is known for service Salesloft Drift application (s3); it remains unreachable by default.",
+       "Host h1 is not deployed: no deployable service is known for it. Steps that act on it are not reproduced."
+      ],
+      "platform_components": [],
+      "not_deployed_hosts": [
+       {
+        "host_id": "h1",
+        "role": "targeted organizations’ Salesforce platforms",
+        "reason": "服務 Salesforce、Salesforce Data Loader application、Salesloft Drift application 在元件目錄中沒有可部署的對應；選定替代元件後這台主機才會納入部署。",
+        "image_hint": null,
+        "runtime": "container",
+        "services": []
+       }
+      ],
+      "skipped_connections": [],
+      "deployed_host_ids": [
+       "attacker"
+      ],
+      "components": [
+       {
+        "host_id": "h1",
+        "image_hint": null,
+        "component": "not_deployed",
+        "component_mode": "not_deployed",
+        "runtime": "container",
+        "deployable": false,
+        "skipped": true,
+        "image": null,
+        "version": null,
+        "digest": null,
+        "substitute": false,
+        "published": false,
+        "reason": "服務 Salesforce、Salesforce Data Loader application、Salesloft Drift application 在元件目錄中沒有可部署的對應；選定替代元件後這台主機才會納入部署。"
+       },
+       {
+        "host_id": "attacker",
+        "image_hint": "oss-attacker",
+        "component": "oss-attacker",
+        "component_mode": "real",
+        "runtime": "container",
+        "deployable": true,
+        "image": "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
+        "version": "3.22",
+        "digest": "sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
+        "substitute": false,
+        "catalogue_component": "oss-attacker",
+        "published": false,
+        "exposure": "publishable",
+        "healthcheck": false,
+        "limits": {
+         "mem_limit": "256m",
+         "cpus": 1.0,
+         "pids_limit": 256
+        },
+        "reason": "resolved to a catalogue image pinned by version and sha256 digest",
+        "service_ports": []
+       }
+      ],
+      "vms": [],
+      "host_port_mappings": [],
+      "host_port_assignment": "host_port is a default; the deploy runtime assigns a free port in 42000-42999",
+      "publishing": "nothing is published on the host",
+      "host_isolation": "plan networks use Docker gateway mode 'isolated' (no host-side bridge address); needs Docker >= 28",
+      "networks": [
+       {
+        "id": "scenario-internal",
+        "name": "cr-demo-scn_2cac054890d4-scenario-internal",
+        "internal": true,
+        "plan_internal": true,
+        "role": "internal_segment",
+        "published_to_host": false,
+        "description": "計畫中的內部網段：只有同網段的實驗主機互相可達，不對本機開埠。"
+       },
+       {
+        "id": "external",
+        "name": "cr-demo-scn_2cac054890d4-external",
+        "internal": true,
+        "plan_internal": false,
+        "role": "exposed_segment",
+        "published_to_host": false,
+        "description": "計畫中的對外網段：其上的服務（漏洞映像除外）可經轉發埠從本機連入；容器本身仍不能連到外部或宿主機。"
+       }
+      ],
+      "errors": [
+       "no deployable target host remains"
+      ]
+     }
+    }
+   }
+  },
+  "validation_report": {
+   "status": 404,
+   "ms": 1,
+   "body": {
+    "detail": "no validation report exists for this scenario"
+   }
+  },
+  "poc_report": {
+   "status": 200,
+   "ms": 206,
+   "body": {
+    "scenario_id": "scn_2cac054890d4",
+    "run_at": "2026-12-28T21:33:29.586021+00:00",
+    "levels": {
+     "env_build": "NOT_TESTED",
+     "behavior_repro": "NOT_TESTED",
+     "full_chain": "NOT_TESTED"
+    },
+    "level_criteria": {
+     "env_build": "Preserved from the module 8 deployment report.",
+     "behavior_repro": "Preserved from module 8; PoC execution cannot upgrade this level.",
+     "full_chain": "PASS only when env_build, behavior_repro, and the evidence-verified attack chain all PASS."
+    },
+    "checks": [
+     {
+      "id": "poc-a1",
+      "name": "Obtained initial access by leveraging social engineering attacks, in particular voice phishing (vishing)",
+      "category": "behavior",
+      "status": "NOT_TESTED",
+      "action_ref": "a1",
+      "expected": "None executable in this environment — The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host.",
+      "observed": "NOT_TESTED"
+     },
+     {
+      "id": "poc-a2",
+      "name": "Called victims’ call centers posing as IT support employees addressing enterprise-wide connectivity issues",
+      "category": "behavior",
+      "status": "NOT_TESTED",
+      "action_ref": "a2",
+      "expected": "None executable in this environment — The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host.",
+      "observed": "NOT_TESTED"
+     },
+     {
+      "id": "poc-a3",
+      "name": "Tricked customer support employees into taking actions that grant access or lead to sharing of employee credentials",
+      "category": "behavior",
+      "status": "NOT_TESTED",
+      "action_ref": "a3",
+      "expected": "None executable in this environment — The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host.",
+      "observed": "NOT_TESTED"
+     },
+     {
+      "id": "poc-a4",
+      "name": "Directed victims to visit phishing panels during social engineering calls",
+      "category": "behavior",
+      "status": "NOT_TESTED",
+      "action_ref": "a4",
+      "expected": "None executable in this environment — The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host.",
+      "observed": "NOT_TESTED"
+     },
+     {
+      "id": "poc-a5",
+      "name": "Used API queries to exfiltrate large volumes of data in bulk",
+      "category": "behavior",
+      "status": "NOT_TESTED",
+      "action_ref": "a5",
+      "expected": "None executable in this environment — The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host.",
+      "observed": "NOT_TESTED"
+     },
+     {
+      "id": "poc-a6",
+      "name": "Requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application",
+      "category": "behavior",
+      "status": "NOT_TESTED",
+      "action_ref": "a6",
+      "expected": "None executable in this environment — The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host.",
+      "observed": "NOT_TESTED"
+     },
+     {
+      "id": "poc-a7",
+      "name": "Deceived victims into authorizing malicious connected apps to their organization's Salesforce portal",
+      "category": "behavior",
+      "status": "NOT_TESTED",
+      "action_ref": "a7",
+      "expected": "None executable in this environment — The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host.",
+      "observed": "NOT_TESTED"
+     },
+     {
+      "id": "poc-a8",
+      "name": "Guided victims to visit Salesforce's connected app setup page to approve the UNC6040 malicious app",
+      "category": "behavior",
+      "status": "NOT_TESTED",
+      "action_ref": "a8",
+      "expected": "None executable in this environment — The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host.",
+      "observed": "NOT_TESTED"
+     },
+     {
+      "id": "poc-a9",
+      "name": "Created malicious applications within Salesforce trial accounts",
+      "category": "behavior",
+      "status": "NOT_TESTED",
+      "action_ref": "a9",
+      "expected": "None executable in this environment — The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host.",
+      "observed": "NOT_TESTED"
+     },
+     {
+      "id": "poc-a10",
+      "name": "Sent extortion emails allegedly from the ShinyHunters group demanding cryptocurrency payment",
+      "category": "behavior",
+      "status": "NOT_TESTED",
+      "action_ref": "a10",
+      "expected": "None executable in this environment — The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host.",
+      "observed": "NOT_TESTED"
+     },
+     {
+      "id": "poc-a11",
+      "name": "Exploited compromised OAuth tokens for the Salesloft Drift application to compromise Salesforce instances and exfiltrate data",
+      "category": "behavior",
+      "status": "NOT_TESTED",
+      "action_ref": "a11",
+      "expected": "None executable in this environment — The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host.",
+      "observed": "NOT_TESTED"
+     },
+     {
+      "id": "poc-full-chain",
+      "name": "End-to-end attack chain",
+      "category": "chain",
+      "status": "NOT_TESTED",
+      "expected": "All required actions, cited dependencies, actual order and consumed-state transfers verified.",
+      "observed": "passes=false; objective_reached=false; order_ok=false; verified_transfers=0/0"
+     }
+    ],
+    "fidelity": {
+     "reproduced": [],
+     "partial": [],
+     "not_reproduced": [],
+     "not_tested": [
+      "a1",
+      "a2",
+      "a3",
+      "a4",
+      "a5",
+      "a6",
+      "a7",
+      "a8",
+      "a9",
+      "a10",
+      "a11"
+     ],
+     "substitutes_used": [],
+     "summary": "Fidelity buckets are reported separately; no combined success rate is calculated."
+    }
+   }
+  },
+  "scenario": {
+   "status": 200,
+   "ms": 4,
+   "body": {
+    "schema_version": "1.0",
+    "name": "qa-eval REPLAY csa-2025-250912",
+    "provenance": {
+     "input_kind": "markdown",
+     "input_sha256": "8a048ee5009ba7d4294432d9b050ccc5072c2c94e5af1cdf24d3f77b4c9791f6",
+     "source_name": "csa-2025-250912"
+    },
+    "actions": [
+     {
+      "id": "a1",
+      "name": "Obtained initial access by leveraging social engineering attacks, in particular voice phishing (vishing)",
+      "source": "llm",
+      "description": "UNC6040 threat actors have obtained initial access by leveraging social engineering attacks, in particular voice phishing (vishing), to gain access to organizations’ Salesforce accounts.",
+      "target_host_ref": "h1",
+      "evidence_refs": [
+       "evidence-1"
+      ],
+      "epistemic_status": "supported",
+      "outcome": "succeeded",
+      "reproducibility": "not_reproducible",
+      "reproducibility_reason": "The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host."
+     },
+     {
+      "id": "a2",
+      "name": "Called victims’ call centers posing as IT support employees addressing enterprise-wide connectivity issues",
+      "source": "llm",
+      "description": "UNC6040 threat actors commonly call victims’ call centers posing as IT support employees addressing enterprise-wide connectivity issues.",
+      "target_host_ref": "h1",
+      "evidence_refs": [
+       "evidence-2"
+      ],
+      "epistemic_status": "supported",
+      "outcome": "succeeded",
+      "reproducibility": "not_reproducible",
+      "reproducibility_reason": "The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host."
+     },
+     {
+      "id": "a3",
+      "name": "Tricked customer support employees into taking actions that grant access or lead to sharing of employee credentials",
+      "source": "llm",
+      "description": "Under the guise of closing an auto-generated ticket, UNC6040 actors trick customer support employees into taking actions that grant the attackers access or lead to the sharing of employee credentials, allowing them access to targeted companies’ Salesforce instances to exfiltrate customer data.",
+      "target_host_ref": "h1",
+      "evidence_refs": [
+       "evidence-3"
+      ],
+      "epistemic_status": "supported",
+      "outcome": "succeeded",
+      "reproducibility": "not_reproducible",
+      "reproducibility_reason": "The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host."
+     },
+     {
+      "id": "a4",
+      "name": "Directed victims to visit phishing panels during social engineering calls",
+      "source": "llm",
+      "description": "UNC6040 threat actors have utilized phishing panels, directing victims to visit from their mobile phones or work computers during the social engineering calls.",
+      "target_host_ref": "h1",
+      "evidence_refs": [
+       "evidence-4"
+      ],
+      "epistemic_status": "supported",
+      "outcome": "succeeded",
+      "reproducibility": "not_reproducible",
+      "reproducibility_reason": "The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host."
+     },
+     {
+      "id": "a5",
+      "name": "Used API queries to exfiltrate large volumes of data in bulk",
+      "source": "llm",
+      "description": "After obtaining access, UNC6040 threat actors have then used API queries to exfiltrate large volumes of data in bulk.",
+      "target_host_ref": "h1",
+      "evidence_refs": [
+       "evidence-5"
+      ],
+      "epistemic_status": "supported",
+      "outcome": "succeeded",
+      "reproducibility": "not_reproducible",
+      "reproducibility_reason": "The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host."
+     },
+     {
+      "id": "a6",
+      "name": "Requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application",
+      "source": "llm",
+      "description": "UNC6040 threat actors have also directly requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application, facilitating data exfiltration.",
+      "target_host_ref": "h1",
+      "evidence_refs": [
+       "evidence-6"
+      ],
+      "epistemic_status": "supported",
+      "outcome": "succeeded",
+      "reproducibility": "not_reproducible",
+      "reproducibility_reason": "The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host."
+     },
+     {
+      "id": "a7",
+      "name": "Deceived victims into authorizing malicious connected apps to their organization's Salesforce portal",
+      "source": "llm",
+      "description": "UNC6040 threat actors have deceived victims into authorizing malicious connected apps to their organization's Salesforce portal.",
+      "target_host_ref": "h1",
+      "evidence_refs": [
+       "evidence-7"
+      ],
+      "epistemic_status": "supported",
+      "outcome": "succeeded",
+      "reproducibility": "not_reproducible",
+      "reproducibility_reason": "The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host."
+     },
+     {
+      "id": "a8",
+      "name": "Guided victims to visit Salesforce's connected app setup page to approve the UNC6040 malicious app",
+      "source": "llm",
+      "description": "During a vishing call, the actor guides the victim to visit Salesforce's connected app setup page, i.e., https://login.salesforce[.]com/setup/connect, to approve the UNC6040 malicious app.",
+      "target_host_ref": "h1",
+      "evidence_refs": [
+       "evidence-8"
+      ],
+      "epistemic_status": "supported",
+      "outcome": "succeeded",
+      "reproducibility": "not_reproducible",
+      "reproducibility_reason": "The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host."
+     },
+     {
+      "id": "a9",
+      "name": "Created malicious applications within Salesforce trial accounts",
+      "source": "llm",
+      "description": "UNC6040 threat actors have created malicious applications within Salesforce trial accounts, allowing the threat actors the ability to register the connected apps without using a legitimate corporate account, making detection difficult.",
+      "target_host_ref": "h1",
+      "evidence_refs": [
+       "evidence-9"
+      ],
+      "epistemic_status": "supported",
+      "outcome": "succeeded",
+      "reproducibility": "not_reproducible",
+      "reproducibility_reason": "The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host."
+     },
+     {
+      "id": "a10",
+      "name": "Sent extortion emails allegedly from the ShinyHunters group demanding cryptocurrency payment",
+      "source": "llm",
+      "description": "Some UNC6040 victims have subsequently received extortion emails allegedly from the ShinyHunters group, demanding payment in cryptocurrency to avoid publication of exfiltrated data.",
+      "target_host_ref": "h1",
+      "evidence_refs": [
+       "evidence-10"
+      ],
+      "epistemic_status": "supported",
+      "outcome": "succeeded",
+      "source_certainty": "hedged",
+      "epistemic_reason": "原文以不確定語氣陳述（如 may have／appears to／we believe），不是已確認的事實。",
+      "reproducibility": "not_reproducible",
+      "reproducibility_reason": "The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host."
+     },
+     {
+      "id": "a11",
+      "name": "Exploited compromised OAuth tokens for the Salesloft Drift application to compromise Salesforce instances and exfiltrate data",
+      "source": "llm",
+      "description": "In August of 2025, UNC6395 threat actors exploited compromised OAuth tokens for the Salesloft Drift application, an AI chatbot that can be integrated with Salesforce. Using the compromised OAuth tokens and third-party app integration, UNC6395 threat actors were able to compromise victims’ Salesforce instances and exfiltrate data.",
+      "target_host_ref": "h1",
+      "evidence_refs": [
+       "evidence-11"
+      ],
+      "epistemic_status": "insufficient",
+      "outcome": "succeeded",
+      "reproducibility": "not_reproducible",
+      "reproducibility_reason": "The target host has no deployable service, so it is left out of deployment; this step is not reproduced until a service or substitute is supplied for that host."
+     }
+    ],
+    "relations": [
+     {
+      "id": "r1",
+      "from_action": "a1",
+      "to_action": "a2",
+      "kind": "temporal",
+      "source": "llm",
+      "rationale": "a2 is part of the social engineering calls described as the method for initial access in a1",
+      "evidence_refs": [
+       "evidence-2"
+      ],
+      "epistemic_status": "inferred",
+      "epistemic_reason": "引句存在於原文，但沒有陳述先後或相依的字眼；此關係是依敘事順序推論，需人工確認。",
+      "confirmed": false
+     },
+     {
+      "id": "r2",
+      "from_action": "a2",
+      "to_action": "a3",
+      "kind": "dependency",
+      "source": "llm",
+      "rationale": "a3 depends on the social engineering calls in a2 to trick employees",
+      "evidence_refs": [
+       "evidence-12"
+      ],
+      "epistemic_status": "inferred",
+      "epistemic_reason": "引句存在於原文，但沒有陳述先後或相依的字眼；此關係是依敘事順序推論，需人工確認。",
+      "confirmed": false
+     },
+     {
+      "id": "r3",
+      "from_action": "a2",
+      "to_action": "a4",
+      "kind": "dependency",
+      "source": "llm",
+      "rationale": "a4 depends on the social engineering calls in a2 to direct victims to phishing panels",
+      "evidence_refs": [
+       "evidence-4"
+      ],
+      "epistemic_status": "inferred",
+      "epistemic_reason": "引句存在於原文，但沒有陳述先後或相依的字眼；此關係是依敘事順序推論，需人工確認。",
+      "confirmed": false
+     },
+     {
+      "id": "r4",
+      "from_action": "a3",
+      "to_action": "a5",
+      "kind": "dependency",
+      "source": "llm",
+      "rationale": "a5 occurs after obtaining access via a3 and uses that access to exfiltrate data",
+      "evidence_refs": [
+       "evidence-5"
+      ],
+      "epistemic_status": "supported",
+      "confirmed": false
+     },
+     {
+      "id": "r5",
+      "from_action": "a3",
+      "to_action": "a6",
+      "kind": "dependency",
+      "source": "llm",
+      "rationale": "a6 involves requesting credentials after access is gained as in a3",
+      "evidence_refs": [
+       "evidence-6"
+      ],
+      "epistemic_status": "inferred",
+      "epistemic_reason": "引句存在於原文，但沒有陳述先後或相依的字眼；此關係是依敘事順序推論，需人工確認。",
+      "confirmed": false
+     },
+     {
+      "id": "r6",
+      "from_action": "a3",
+      "to_action": "a7",
+      "kind": "dependency",
+      "source": "llm",
+      "rationale": "a7 depends on deceiving victims after initial access as in a3",
+      "evidence_refs": [
+       "evidence-7"
+      ],
+      "epistemic_status": "inferred",
+      "epistemic_reason": "引句存在於原文，但沒有陳述先後或相依的字眼；此關係是依敘事順序推論，需人工確認。",
+      "confirmed": false
+     },
+     {
+      "id": "r7",
+      "from_action": "a7",
+      "to_action": "a8",
+      "kind": "dependency",
+      "source": "llm",
+      "rationale": "a8 is the specific guidance during calls to approve the malicious app authorized in a7",
+      "evidence_refs": [
+       "evidence-8"
+      ],
+      "epistemic_status": "inferred",
+      "epistemic_reason": "引句存在於原文，但沒有陳述先後或相依的字眼；此關係是依敘事順序推論，需人工確認。",
+      "confirmed": false
+     },
+     {
+      "id": "r8",
+      "from_action": "a9",
+      "to_action": "a7",
+      "kind": "dependency",
+      "source": "llm",
+      "rationale": "a7 depends on the malicious apps created in trial accounts as in a9 to register connected apps without legitimate accounts",
+      "evidence_refs": [
+       "evidence-9"
+      ],
+      "epistemic_status": "supported",
+      "confirmed": false
+     },
+     {
+      "id": "r9",
+      "from_action": "a5",
+      "to_action": "a10",
+      "kind": "temporal",
+      "source": "llm",
+      "rationale": "a10 occurs subsequently after data exfiltration in a5",
+      "evidence_refs": [
+       "evidence-10"
+      ],
+      "epistemic_status": "supported",
+      "confirmed": false
+     }
+    ],
+    "hosts": [
+     {
+      "id": "h1",
+      "role": "targeted organizations’ Salesforce platforms",
+      "source": "llm",
+      "name": "organizations’ Salesforce accounts",
+      "evidence_refs": [
+       "evidence-13",
+       "evidence-14",
+       "evidence-7",
+       "evidence-15"
+      ],
+      "epistemic_status": "supported",
+      "service_refs": [
+       "s1",
+       "s2",
+       "s3"
+      ]
+     }
+    ],
+    "services": [
+     {
+      "id": "s1",
+      "name": "Salesforce",
+      "source": "llm",
+      "host_ref": "h1",
+      "evidence_refs": [
+       "evidence-13",
+       "evidence-16",
+       "evidence-7",
+       "evidence-15"
+      ],
+      "epistemic_status": "supported",
+      "no_component": true,
+      "is_substitute": false,
+      "tier": "unavailable",
+      "version_basis": "assumed",
+      "reproduces_cve": [],
+      "not_reproducible": true,
+      "not_reproducible_reason": "Salesforce is not in the inventory and no substitute matches; not reproducible."
+     },
+     {
+      "id": "s2",
+      "name": "Salesforce Data Loader application",
+      "source": "llm",
+      "host_ref": "h1",
+      "evidence_refs": [
+       "evidence-6",
+       "evidence-17"
+      ],
+      "epistemic_status": "supported",
+      "no_component": true,
+      "is_substitute": false,
+      "tier": "unavailable",
+      "version_basis": "assumed",
+      "reproduces_cve": [],
+      "not_reproducible": true,
+      "not_reproducible_reason": "Salesforce Data Loader application is not in the inventory and no substitute matches; not reproducible."
+     },
+     {
+      "id": "s3",
+      "name": "Salesloft Drift application",
+      "source": "llm",
+      "host_ref": "h1",
+      "evidence_refs": [
+       "evidence-18",
+       "evidence-19"
+      ],
+      "epistemic_status": "insufficient",
+      "no_component": true,
+      "is_substitute": false,
+      "tier": "unavailable",
+      "version_basis": "assumed",
+      "reproduces_cve": [],
+      "not_reproducible": true,
+      "not_reproducible_reason": "Salesloft Drift application is not in the inventory and no substitute matches; not reproducible."
+     }
+    ],
+    "target_context": {
+     "host_refs": [
+      "h1"
+     ],
+     "service_refs": [
+      "s1",
+      "s2",
+      "s3"
+     ]
+    },
+    "artifacts": [
+     {
+      "name": "UNC6040 malicious app",
+      "type": "tool",
+      "id": "art1",
+      "source": "llm",
+      "evidence_refs": [
+       "evidence-7",
+       "evidence-8"
+      ],
+      "epistemic_status": "supported"
+     },
+     {
+      "name": "malicious applications within Salesforce trial accounts",
+      "type": "tool",
+      "id": "art2",
+      "source": "llm",
+      "evidence_refs": [
+       "evidence-9"
+      ],
+      "epistemic_status": "supported"
+     }
+    ],
+    "indicators": [
+     {
+      "id": "indicator-1",
+      "type": "url",
+      "value": "https://login.salesforce[.]com/setup/connect",
+      "source": "program",
+      "epistemic_status": "supported",
+      "evidence_refs": [
+       "evidence-20"
+      ]
+     },
+     {
+      "id": "indicator-2",
+      "type": "domain",
+      "value": "login.salesforce[.]com",
+      "source": "program",
+      "epistemic_status": "supported",
+      "evidence_refs": [
+       "evidence-21"
+      ]
+     },
+     {
+      "id": "indicator-3",
+      "type": "url",
+      "value": "https://help[victim][.]com",
+      "source": "program",
+      "epistemic_status": "supported",
+      "evidence_refs": [
+       "evidence-22"
+      ]
+     },
+     {
+      "id": "indicator-4",
+      "type": "url",
+      "value": "https://login[.]salesforce[.]com/setup/connect",
+      "source": "program",
+      "epistemic_status": "supported",
+      "evidence_refs": [
+       "evidence-23"
+      ]
+     },
+     {
+      "id": "indicator-5",
+      "type": "url",
+      "value": "http://64.95.11[.]112/hello.php",
+      "source": "program",
+      "epistemic_status": "supported",
+      "evidence_refs": [
+       "evidence-24"
+      ]
+     },
+     {
+      "id": "indicator-6",
+      "type": "ip",
+      "value": "64.95.11[.]112",
+      "source": "program",
+      "epistemic_status": "supported",
+      "evidence_refs": [
+       "evidence-25"
+      ]
+     },
+     {
+      "id": "indicator-7",
+      "type": "domain",
+      "value": "Login[.]salesforce[.]com",
+      "source": "program",
+      "epistemic_status": "supported",
+      "evidence_refs": [
+       "evidence-26",
+       "evidence-27"
+      ]
+     },
+     {
+      "id": "indicator-8",
+      "type": "domain",
+      "value": "hello.php",
+      "source": "program",
+      "epistemic_status": "supported",
+      "evidence_refs": [
+       "evidence-28"
+      ]
+     },
+     {
+      "id": "indicator-9",
+      "type": "domain",
+      "value": "www.ic3.gov",
+      "source": "program",
+      "epistemic_status": "supported",
+      "evidence_refs": [
+       "evidence-29"
+      ]
+     }
+    ],
+    "commands": [],
+    "evidence": [
+     {
+      "id": "evidence-1",
+      "quote": "Since October 2024, UNC6040 threat actors have obtained initial access by leveraging social engineering attacks, in particular voice phishing (vishing), to gain access to organizations’ Salesforce accounts.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "Since October 2024, UNC6040 threat actors have obtained initial access by leveraging social engineering attacks, in particular voice phishing (vishing), to gain"
+     },
+     {
+      "id": "evidence-2",
+      "quote": "UNC6040 threat actors commonly call victims’ call centers posing as IT support employees addressing enterprise-wide connectivity issues.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "UNC6040 threat actors commonly call victims’ call centers posing as IT support employees addressing enterprise wide connectivity issues."
+     },
+     {
+      "id": "evidence-3",
+      "quote": "Under the guise of closing an auto-generated ticket, UNC6040 actors trick customer support employees into taking actions that grant the attackers access or lead to the sharing of employee credentials, allowing them access to targeted companies’ Salesforce instances to exfiltrate customer data.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "Under the guise of closing an auto generated ticket, UNC6040 actors trick customer support employees into taking actions that grant the attackers access or lead"
+     },
+     {
+      "id": "evidence-4",
+      "quote": "UNC6040 threat actors have utilized phishing panels, directing victims to visit from their mobile phones or work computers during the social engineering calls.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "UNC6040 threat actors have utilized phishing panels, directing victims to visit from their mobile phones or work computers during the social engineering calls."
+     },
+     {
+      "id": "evidence-5",
+      "quote": "After obtaining access, UNC6040 threat actors have then used API queries to exfiltrate large volumes of data in bulk.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "After obtaining access, UNC6040 threat actors have then used API queries to exfiltrate large volumes of data in bulk."
+     },
+     {
+      "id": "evidence-6",
+      "quote": "UNC6040 threat actors have also directly requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application, facilitating data exfiltration.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "UNC6040 threat actors have also directly requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader appl"
+     },
+     {
+      "id": "evidence-7",
+      "quote": "UNC6040 threat actors have deceived victims into authorizing malicious connected apps to their organization's Salesforce portal.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "UNC6040 threat actors have deceived victims into authorizing malicious connected apps to their organization's Salesforce portal."
+     },
+     {
+      "id": "evidence-8",
+      "quote": "During a vishing call, the actor guides the victim to visit Salesforce's connected app setup page, i.e., https://login.salesforce[.]com/setup/connect, to approve the UNC6040 malicious app.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "During a vishing call, the actor guides the victim to visit Salesforce's connected app setup page, i.e., https://login.salesforce[.]com/setup/connect, to approv"
+     },
+     {
+      "id": "evidence-9",
+      "quote": "UNC6040 threat actors have created malicious applications within Salesforce trial accounts, allowing the threat actors the ability to register the connected apps without using a legitimate corporate account, making detection difficult.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "UNC6040 threat actors have created malicious applications within Salesforce trial accounts, allowing the threat actors the ability to register the connected app"
+     },
+     {
+      "id": "evidence-10",
+      "quote": "Some UNC6040 victims have subsequently received extortion emails allegedly from the ShinyHunters group, demanding payment in cryptocurrency to avoid publication of exfiltrated data.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "Some UNC6040 victims have subsequently received extortion emails allegedly from the ShinyHunters group, demanding payment in cryptocurrency to avoid publication"
+     },
+     {
+      "id": "evidence-11",
+      "quote": "In August of 2025, UNC6395 threat actors exploited compromised OAuth tokens for the Salesloft Drift application, an AI chatbot that can be integrated with Salesforce. Using the compromised OAuth tokens and third-party app integration, UNC6395 threat actors were able to compromise victims’ Salesforce instances and exfiltrate data.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "9"
+      },
+      "quote_verified": false,
+      "quote_match": "partial",
+      "match_score": 0.8529,
+      "matched_text": "compromised OAuth tokens and third party app integration, UNC6395 threat actors were able to compromise victims’ Salesforce instances and exfiltrate data."
+     },
+     {
+      "id": "evidence-12",
+      "quote": "Under the guise of closing an auto-generated ticket, UNC6040 actors trick customer support employees into taking actions that grant the attackers access or lead to the sharing of employee credentials",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "Under the guise of closing an auto generated ticket, UNC6040 actors trick customer support employees into taking actions that grant the attackers access or lead"
+     },
+     {
+      "id": "evidence-13",
+      "quote": "UNC6040 threat actors have obtained initial access by leveraging social engineering attacks, in particular voice phishing (vishing), to gain access to organizations’ Salesforce accounts.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "UNC6040 threat actors have obtained initial access by leveraging social engineering attacks, in particular voice phishing (vishing), to gain access to organizat"
+     },
+     {
+      "id": "evidence-14",
+      "quote": "UNC6040 actors trick customer support employees into taking actions that grant the attackers access or lead to the sharing of employee credentials, allowing them access to targeted companies’ Salesforce instances to exfiltrate customer data.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "UNC6040 actors trick customer support employees into taking actions that grant the attackers access or lead to the sharing of employee credentials, allowing the"
+     },
+     {
+      "id": "evidence-15",
+      "quote": "UNC6395 threat actors were able to compromise victims’ Salesforce instances and exfiltrate data.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "9"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "UNC6395 threat actors were able to compromise victims’ Salesforce instances and exfiltrate data."
+     },
+     {
+      "id": "evidence-16",
+      "quote": "allowing them access to targeted companies’ Salesforce instances to exfiltrate customer data.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "allowing them access to targeted companies’ Salesforce instances to exfiltrate customer data."
+     },
+     {
+      "id": "evidence-17",
+      "quote": "This application is often a modified version of Salesforce’s Data Loader.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "This application is often a modified version of Salesforce’s Data Loader."
+     },
+     {
+      "id": "evidence-18",
+      "quote": "In August of 2025, UNC6395 threat actors exploited compromised OAuth tokens for the Salesloft Drift application, an AI chatbot that can be integrated with Salesforce.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "In August of 2025, UNC6395 threat actors exploited compromised OAuth tokens for the Salesloft Drift application, an AI chatbot that can be integrated with Sales"
+     },
+     {
+      "id": "evidence-19",
+      "quote": "Using the compromised OAuth tokens and third-party app integration, UNC6395 threat actors were able to compromise victims’ Salesforce instances and exfiltrate data.",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "9"
+      },
+      "quote_verified": false,
+      "quote_match": "partial",
+      "match_score": 0.9444,
+      "matched_text": "compromised OAuth tokens and third party app integration, UNC6395 threat actors were able to compromise victims’ Salesforce instances and exfiltrate data."
+     },
+     {
+      "id": "evidence-20",
+      "quote": "https://login.salesforce[.]com/setup/connect",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "https://login.salesforce[.]com/setup/connect"
+     },
+     {
+      "id": "evidence-21",
+      "quote": "login.salesforce[.]com",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "8"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "login.salesforce[.]com"
+     },
+     {
+      "id": "evidence-22",
+      "quote": "https://help[victim][.]com",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "12"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "https://help[victim][.]com"
+     },
+     {
+      "id": "evidence-23",
+      "quote": "https://login[.]salesforce[.]com/setup/connect",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "12"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "https://login[.]salesforce[.]com/setup/connect"
+     },
+     {
+      "id": "evidence-24",
+      "quote": "http://64.95.11[.]112/hello.php",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "12"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "http://64.95.11[.]112/hello.php"
+     },
+     {
+      "id": "evidence-25",
+      "quote": "64.95.11[.]112",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "12"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "64.95.11[.]112"
+     },
+     {
+      "id": "evidence-26",
+      "quote": "Login[.]salesforce[.]com",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "12"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "Login[.]salesforce[.]com"
+     },
+     {
+      "id": "evidence-27",
+      "quote": "login[.]salesforce[.]com",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "12"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "login[.]salesforce[.]com"
+     },
+     {
+      "id": "evidence-28",
+      "quote": "hello.php",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "12"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "hello.php"
+     },
+     {
+      "id": "evidence-29",
+      "quote": "www.ic3.gov",
+      "locator": {
+       "kind": "paragraph",
+       "ref": "24"
+      },
+      "quote_verified": true,
+      "quote_match": "exact",
+      "match_score": 1.0,
+      "matched_text": "www.ic3.gov"
+     }
+    ],
+    "missing_items": [
+     {
+      "id": "missing-hosts-h1-os",
+      "field": "organizations’ Salesforce accounts — 作業系統",
+      "category": "host",
+      "reason": "來源未提供這台主機/資產的作業系統；不能由產品或角色直接推定。",
+      "severity": "major",
+      "status": "open",
+      "question": "organizations’ Salesforce accounts 實際使用哪個作業系統？原文只提供主機/資產線索，請填實際系統或標記未知。",
+      "affects": [
+       "hosts:h1 — organizations’ Salesforce accounts",
+       "action:a1 — Obtained initial access by leveraging social engineering attacks, in particular voice phishing (vishing)",
+       "action:a2 — Called victims’ call centers posing as IT support employees addressing enterprise-wide connectivity issues",
+       "action:a3 — Tricked customer support employees into taking actions that grant access or lead to sharing of employee credentials",
+       "action:a4 — Directed victims to visit phishing panels during social engineering calls",
+       "action:a5 — Used API queries to exfiltrate large volumes of data in bulk",
+       "action:a6 — Requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application",
+       "action:a7 — Deceived victims into authorizing malicious connected apps to their organization's Salesforce portal",
+       "action:a8 — Guided victims to visit Salesforce's connected app setup page to approve the UNC6040 malicious app",
+       "action:a9 — Created malicious applications within Salesforce trial accounts",
+       "action:a10 — Sent extortion emails allegedly from the ShinyHunters group demanding cryptocurrency payment",
+       "action:a11 — Exploited compromised OAuth tokens for the Salesloft Drift application to compromise Salesforce instances and exfiltrate data"
+      ],
+      "suggestions": [
+       "Windows Server（候選；需確認）",
+       "Linux Server（候選；需確認）",
+       "其他作業系統（請填確切名稱）"
+      ],
+      "known": [
+       {
+        "field": "host role or asset",
+        "value": "organizations’ Salesforce accounts",
+        "source_ref": "hosts:h1.role",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-13",
+         "evidence-14",
+         "evidence-7",
+         "evidence-15",
+         "evidence-1",
+         "evidence-2",
+         "evidence-3",
+         "evidence-4",
+         "evidence-5",
+         "evidence-6",
+         "evidence-8",
+         "evidence-9",
+         "evidence-10",
+         "evidence-11"
+        ]
+       }
+      ],
+      "needs_user_decision": true,
+      "examples": [
+       "Windows Server（候選；需確認）",
+       "Linux Server（候選；需確認）",
+       "其他作業系統（請填確切名稱）"
+      ],
+      "target": {
+       "collection": "hosts",
+       "id": "h1",
+       "field": "os"
+      }
+     },
+     {
+      "id": "missing-hosts-h1-os-version",
+      "field": "organizations’ Salesforce accounts — 作業系統版本",
+      "category": "version",
+      "reason": "來源未提供這台主機/資產的確切 OS 版本或 build。",
+      "severity": "major",
+      "status": "open",
+      "question": "organizations’ Salesforce accounts 的作業系統確切版本/build 是什麼？若無法確認，請明確保留未知。",
+      "affects": [
+       "hosts:h1 — organizations’ Salesforce accounts",
+       "action:a1 — Obtained initial access by leveraging social engineering attacks, in particular voice phishing (vishing)",
+       "action:a2 — Called victims’ call centers posing as IT support employees addressing enterprise-wide connectivity issues",
+       "action:a3 — Tricked customer support employees into taking actions that grant access or lead to sharing of employee credentials",
+       "action:a4 — Directed victims to visit phishing panels during social engineering calls",
+       "action:a5 — Used API queries to exfiltrate large volumes of data in bulk",
+       "action:a6 — Requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application",
+       "action:a7 — Deceived victims into authorizing malicious connected apps to their organization's Salesforce portal",
+       "action:a8 — Guided victims to visit Salesforce's connected app setup page to approve the UNC6040 malicious app",
+       "action:a9 — Created malicious applications within Salesforce trial accounts",
+       "action:a10 — Sent extortion emails allegedly from the ShinyHunters group demanding cryptocurrency payment",
+       "action:a11 — Exploited compromised OAuth tokens for the Salesloft Drift application to compromise Salesforce instances and exfiltrate data"
+      ],
+      "suggestions": [
+       "請填原文或資產清單中的確切作業系統版本",
+       "Windows Server（build 待確認）",
+       "Linux 發行版（版本待確認）"
+      ],
+      "known": [
+       {
+        "field": "host role or asset",
+        "value": "organizations’ Salesforce accounts",
+        "source_ref": "hosts:h1.role",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-13",
+         "evidence-14",
+         "evidence-7",
+         "evidence-15",
+         "evidence-1",
+         "evidence-2",
+         "evidence-3",
+         "evidence-4",
+         "evidence-5",
+         "evidence-6",
+         "evidence-8",
+         "evidence-9",
+         "evidence-10",
+         "evidence-11"
+        ]
+       }
+      ],
+      "needs_user_decision": true,
+      "target": {
+       "collection": "hosts",
+       "id": "h1",
+       "field": "os_version"
+      }
+     },
+     {
+      "id": "missing-hosts-h1-network",
+      "field": "organizations’ Salesforce accounts — 網段/網路位置",
+      "category": "network",
+      "reason": "IR 有主機或資產線索，但沒有可部署的網段與可達性設定。",
+      "severity": "major",
+      "status": "open",
+      "question": "organizations’ Salesforce accounts 要放在哪個網段？請指出隔離/內網/DMZ 等位置，以及哪些來源可以連到它。",
+      "affects": [
+       "hosts:h1 — organizations’ Salesforce accounts",
+       "action:a1 — Obtained initial access by leveraging social engineering attacks, in particular voice phishing (vishing)",
+       "action:a2 — Called victims’ call centers posing as IT support employees addressing enterprise-wide connectivity issues",
+       "action:a3 — Tricked customer support employees into taking actions that grant access or lead to sharing of employee credentials",
+       "action:a4 — Directed victims to visit phishing panels during social engineering calls",
+       "action:a5 — Used API queries to exfiltrate large volumes of data in bulk",
+       "action:a6 — Requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application",
+       "action:a7 — Deceived victims into authorizing malicious connected apps to their organization's Salesforce portal",
+       "action:a8 — Guided victims to visit Salesforce's connected app setup page to approve the UNC6040 malicious app",
+       "action:a9 — Created malicious applications within Salesforce trial accounts",
+       "action:a10 — Sent extortion emails allegedly from the ShinyHunters group demanding cryptocurrency payment",
+       "action:a11 — Exploited compromised OAuth tokens for the Salesloft Drift application to compromise Salesforce instances and exfiltrate data"
+      ],
+      "suggestions": [
+       "隔離測試網段（只連必要主機）",
+       "內部網段（請描述允許來源）",
+       "對外 DMZ（只有原文/拓樸確認時才選）"
+      ],
+      "known": [
+       {
+        "field": "host role or asset",
+        "value": "organizations’ Salesforce accounts",
+        "source_ref": "hosts:h1.role",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-13",
+         "evidence-14",
+         "evidence-7",
+         "evidence-15",
+         "evidence-1",
+         "evidence-2",
+         "evidence-3",
+         "evidence-4",
+         "evidence-5",
+         "evidence-6",
+         "evidence-8",
+         "evidence-9",
+         "evidence-10",
+         "evidence-11"
+        ]
+       }
+      ],
+      "needs_user_decision": true,
+      "target": {
+       "collection": "hosts",
+       "id": "h1",
+       "field": "network_placement"
+      }
+     },
+     {
+      "id": "missing-service-s1-configuration",
+      "field": "Salesforce — 靶場部署/連線設定",
+      "category": "dependency",
+      "reason": "a7 使用 Salesforce，但 IR 沒有提供重建所需的服務設定。",
+      "severity": "major",
+      "status": "open",
+      "question": "a7 依賴 Salesforce。靶場中部署端點、連接埠、啟用狀態與允許來源要如何設定？請只提供隔離靶場資訊。",
+      "affects": [
+       "service:s1 — Salesforce",
+       "action:a7 — Deceived victims into authorizing malicious connected apps to their organization's Salesforce portal"
+      ],
+      "suggestions": [
+       "只在隔離網段開放必要連接埠",
+       "以來源明確記載的設定為準",
+       "保留未知並不部署此服務"
+      ],
+      "known": [
+       {
+        "field": "IR 服務線索",
+        "value": "Salesforce",
+        "source_ref": "services:s1.name",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-13",
+         "evidence-16",
+         "evidence-7",
+         "evidence-15"
+        ]
+       },
+       {
+        "field": "依賴此服務的步驟",
+        "value": "Deceived victims into authorizing malicious connected apps to their organization's Salesforce portal",
+        "source_ref": "actions:a7.name",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-7"
+        ]
+       }
+      ],
+      "needs_user_decision": true,
+      "target": {
+       "collection": "services",
+       "id": "s1",
+       "field": "configuration"
+      }
+     },
+     {
+      "id": "missing-service-s2-configuration",
+      "field": "Salesforce Data Loader application — 靶場部署/連線設定",
+      "category": "dependency",
+      "reason": "a6 使用 Salesforce Data Loader application，但 IR 沒有提供重建所需的服務設定。",
+      "severity": "major",
+      "status": "open",
+      "question": "a6 依賴 Salesforce Data Loader application。靶場中部署端點、連接埠、啟用狀態與允許來源要如何設定？請只提供隔離靶場資訊。",
+      "affects": [
+       "service:s2 — Salesforce Data Loader application",
+       "action:a6 — Requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application"
+      ],
+      "suggestions": [
+       "只在隔離網段開放必要連接埠",
+       "以來源明確記載的設定為準",
+       "保留未知並不部署此服務"
+      ],
+      "known": [
+       {
+        "field": "IR 服務線索",
+        "value": "Salesforce Data Loader application",
+        "source_ref": "services:s2.name",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-6",
+         "evidence-17"
+        ]
+       },
+       {
+        "field": "依賴此服務的步驟",
+        "value": "Requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application",
+        "source_ref": "actions:a6.name",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-6"
+        ]
+       }
+      ],
+      "needs_user_decision": true,
+      "target": {
+       "collection": "services",
+       "id": "s2",
+       "field": "configuration"
+      }
+     },
+     {
+      "id": "missing-gap-exploited-weakness",
+      "field": "被利用的弱點（CVE／弱點類型）",
+      "category": "software",
+      "reason": "步驟描述了弱點利用，但 IR 沒有弱點編號或弱點類型；沒有它就無法選定可重現的版本與驗證方式。",
+      "severity": "major",
+      "status": "open",
+      "question": "這些步驟利用的是哪個產品的哪個弱點？目前已知目標軟體：Salesforce, Salesforce Data Loader application, Salesloft Drift application。請提供 CVE 編號或弱點類型；若來源沒有寫，請明確選擇教學用的替代弱點並標記為假設。",
+      "affects": [
+       "action:a11 — Exploited compromised OAuth tokens for the Salesloft Drift application to compromise Salesforce instances and exfiltrate data",
+       "host:h1 — organizations’ Salesforce accounts"
+      ],
+      "suggestions": [
+       "填入來源或其他公開資料記載的 CVE（請註明出處）",
+       "選用靶場已有的漏洞練習標的並標記為假設",
+       "無法確認；保留為未知"
+      ],
+      "known": [
+       {
+        "field": "相關步驟",
+        "value": "Exploited compromised OAuth tokens for the Salesloft Drift application to compromise Salesforce instances and exfiltrate data",
+        "source_ref": "actions:a11.name",
+        "epistemic_status": "insufficient",
+        "evidence_refs": [
+         "evidence-11"
+        ]
+       }
+      ],
+      "needs_user_decision": true
+     },
+     {
+      "id": "missing-gap-credential-material",
+      "field": "憑證的存放位置與靶場測試帳號",
+      "category": "account",
+      "reason": "步驟取得或使用了憑證，但 IR 沒有憑證存放的位置／格式，也沒有可安全使用的靶場帳號。",
+      "severity": "major",
+      "status": "open",
+      "question": "這些憑證原本存放在哪裡（檔案、資料庫、記憶體）、是什麼格式？靶場要用哪組專用測試帳號代表？請勿提供任何真實密碼。",
+      "affects": [
+       "action:a3 — Tricked customer support employees into taking actions that grant access or lead to sharing of employee credentials",
+       "action:a6 — Requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application",
+       "host:h1 — organizations’ Salesforce accounts"
+      ],
+      "suggestions": [
+       "使用專用測試帳號（不提供真實密碼）",
+       "填入來源記載的存放位置並指定安全替身",
+       "無法確認；保留為未知"
+      ],
+      "known": [
+       {
+        "field": "相關步驟",
+        "value": "Tricked customer support employees into taking actions that grant access or lead to sharing of employee credentials",
+        "source_ref": "actions:a3.name",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-3"
+        ]
+       },
+       {
+        "field": "相關步驟",
+        "value": "Requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application",
+        "source_ref": "actions:a6.name",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-6"
+        ]
+       }
+      ],
+      "needs_user_decision": true
+     },
+     {
+      "id": "missing-gap-database-product",
+      "field": "資料庫產品、版本與所在主機",
+      "category": "software",
+      "reason": "步驟查詢或存取了資料庫，但 IR 沒有資料庫產品、版本，也沒有它位於哪台主機。",
+      "severity": "major",
+      "status": "open",
+      "question": "被查詢的資料庫是哪個產品、哪個版本、放在哪台主機上？來源沒寫的話請選擇教學用的替代資料庫並標記為替代。",
+      "affects": [
+       "action:a5 — Used API queries to exfiltrate large volumes of data in bulk",
+       "host:h1 — organizations’ Salesforce accounts"
+      ],
+      "suggestions": [
+       "填入來源或資產清單記載的資料庫產品與版本",
+       "選用靶場可取得的替代資料庫並標記為替代",
+       "無法確認；保留為未知"
+      ],
+      "known": [
+       {
+        "field": "相關步驟",
+        "value": "Used API queries to exfiltrate large volumes of data in bulk",
+        "source_ref": "actions:a5.name",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-5"
+        ]
+       }
+      ],
+      "needs_user_decision": true
+     },
+     {
+      "id": "missing-gap-exfiltration-path",
+      "field": "資料外傳的通道與靶場接收端",
+      "category": "network",
+      "reason": "步驟把資料帶出環境，但 IR 沒有外傳的協定、目的地與資料種類，靶場也沒有受控的接收端。",
+      "severity": "major",
+      "status": "open",
+      "question": "資料是用什麼協定、傳到哪裡、傳了哪一類資料？靶場要用哪個受控的接收端（不得連到外部網路）？",
+      "affects": [
+       "action:a3 — Tricked customer support employees into taking actions that grant access or lead to sharing of employee credentials",
+       "action:a5 — Used API queries to exfiltrate large volumes of data in bulk",
+       "action:a6 — Requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application",
+       "action:a10 — Sent extortion emails allegedly from the ShinyHunters group demanding cryptocurrency payment",
+       "action:a11 — Exploited compromised OAuth tokens for the Salesloft Drift application to compromise Salesforce instances and exfiltrate data",
+       "host:h1 — organizations’ Salesforce accounts"
+      ],
+      "suggestions": [
+       "只傳到隔離靶場內的模擬接收端",
+       "封鎖外連並將此步驟標記未重現",
+       "無法確認；保留為未知"
+      ],
+      "known": [
+       {
+        "field": "相關步驟",
+        "value": "Tricked customer support employees into taking actions that grant access or lead to sharing of employee credentials",
+        "source_ref": "actions:a3.name",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-3"
+        ]
+       },
+       {
+        "field": "相關步驟",
+        "value": "Used API queries to exfiltrate large volumes of data in bulk",
+        "source_ref": "actions:a5.name",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-5"
+        ]
+       },
+       {
+        "field": "相關步驟",
+        "value": "Requested user credentials and multifactor authentication codes to authenticate and add the Salesforce Data Loader application",
+        "source_ref": "actions:a6.name",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-6"
+        ]
+       },
+       {
+        "field": "相關步驟",
+        "value": "Sent extortion emails allegedly from the ShinyHunters group demanding cryptocurrency payment",
+        "source_ref": "actions:a10.name",
+        "epistemic_status": "supported",
+        "evidence_refs": [
+         "evidence-10"
+        ]
+       },
+       {
+        "field": "相關步驟",
+        "value": "Exploited compromised OAuth tokens for the Salesloft Drift application to compromise Salesforce instances and exfiltrate data",
+        "source_ref": "actions:a11.name",
+        "epistemic_status": "insufficient",
+        "evidence_refs": [
+         "evidence-11"
+        ]
+       }
+      ],
+      "needs_user_decision": true
+     },
+     {
+      "id": "planner_dep_software-salesforce",
+      "field": "software dependency: Salesforce",
+      "category": "software",
+      "reason": "Salesforce is not in the inventory and no substitute matches; not reproducible.",
+      "severity": "major",
+      "status": "open",
+      "service_ref": "s1",
+      "question": "目錄沒有可部署的 Salesforce。要用哪個元件當教學替代？也可以選擇不部署並保留為未重現。",
+      "suggestions": [
+       "不部署；此軟體相關步驟標記為未重現"
+      ]
+     },
+     {
+      "id": "planner_dep_software-salesforce-data-loader-appl",
+      "field": "software dependency: Salesforce Data Loader application",
+      "category": "software",
+      "reason": "Salesforce Data Loader application is not in the inventory and no substitute matches; not reproducible.",
+      "severity": "major",
+      "status": "open",
+      "service_ref": "s2",
+      "question": "目錄沒有可部署的 Salesforce Data Loader application。要用哪個元件當教學替代？也可以選擇不部署並保留為未重現。",
+      "suggestions": [
+       "不部署；此軟體相關步驟標記為未重現"
+      ]
+     },
+     {
+      "id": "planner_dep_software-salesloft-drift-application",
+      "field": "software dependency: Salesloft Drift application",
+      "category": "software",
+      "reason": "Salesloft Drift application is not in the inventory and no substitute matches; not reproducible.",
+      "severity": "major",
+      "status": "open",
+      "service_ref": "s3",
+      "question": "目錄沒有可部署的 Salesloft Drift application。要用哪個元件當教學替代？也可以選擇不部署並保留為未重現。",
+      "suggestions": [
+       "不部署；此軟體相關步驟標記為未重現"
+      ]
+     }
+    ],
+    "quality": {
+     "quote_verified_rate": 0.931,
+     "unsupported_claim_count": 2,
+     "inferred_count": 6,
+     "absent_count": 0,
+     "method": "single_pass",
+     "provisional": true,
+     "dropped_placeholder_hosts": 0,
+     "excluded_non_attacker_actions": [
+      {
+       "id": "a12",
+       "name": "Salesloft and Salesforce revoked all active access and refresh tokens with the Drift application",
+       "actor": "defender"
+      }
+     ],
+     "hedged_action_count": 1,
+     "capability_action_count": 0,
+     "dropped_non_software_services": [],
+     "dropped_misplaced_techniques": [],
+     "grader_version": "quote-grade-v2"
+    },
+    "id": "scn_2cac054890d4",
+    "ir_version": 1,
+    "created_at": "2026-12-28T21:33:29.359781+00:00",
+    "updated_at": "2026-12-28T21:33:29.508756+00:00",
+    "fidelity": "not_reproducible",
+    "environment_plan": {
+     "hosts": [
+      {
+       "id": "h1",
+       "role": "targeted organizations’ Salesforce platforms",
+       "networks": [
+        "scenario-internal",
+        "external"
+       ],
+       "services": [],
+       "exposure_basis": "inferred_entry_point",
+       "runtime": "container",
+       "deployable": false,
+       "not_deployed_reason": "服務 Salesforce、Salesforce Data Loader application、Salesloft Drift application 在元件目錄中沒有可部署的對應；選定替代元件後這台主機才會納入部署。"
+      },
+      {
+       "id": "attacker",
+       "role": "attacker",
+       "networks": [
+        "external"
+       ],
+       "services": [],
+       "image_hint": "oss-attacker",
+       "component_mode": "real"
+      }
+     ],
+     "networks": [
+      {
+       "id": "scenario-internal",
+       "segment": "scenario",
+       "internal": true
+      },
+      {
+       "id": "external",
+       "segment": "external",
+       "internal": false
+      }
+     ],
+     "connections": [],
+     "access_rules": [
+      {
+       "from": "*",
+       "to": "*",
+       "action": "deny"
+      }
+     ],
+     "approval": {
+      "approved": false
+     },
+     "based_on_ir_version": 1,
+     "notes": [
+      "An attacker host was added as a lab scaffold because the IR did not define one.",
+      "Host h1 was placed on the external network as the inferred entry point (basis: earliest action with a named target (a1)); the source does not state its network placement. Confirm or correct it.",
+      "No port is known for service Salesforce (s1); it remains unreachable by default.",
+      "No port is known for service Salesforce Data Loader application (s2); it remains unreachable by default.",
+      "No port is known for service Salesloft Drift application (s3); it remains unreachable by default.",
+      "Host h1 is not deployed: no deployable service is known for it. Steps that act on it are not reproduced."
+     ]
+    }
+   }
+  }
+ },
+ "mentions_pii": true,
+ "analysis_origin": {
+  "file": "eval-200/reports/eval/runs-200/csa-2025-250912/01-ir.json",
+  "sha256": "25c758c02ae4b4bfe7c4111a25f2d9f62555a80a3354f33c5241a0d239d134ee",
+  "date": null
+ },
+ "scenario_id": "scn_2cac054890d4"
+}
