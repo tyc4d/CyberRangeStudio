@@ -18,6 +18,9 @@ Instructor (`require_user("instructor")`):
 - `PUT /api/instructor/exercises/{scenario_id}` `{title?, difficulty?, description?, flag? | seed_from_marker?, proof_id?}`. Create needs a title and a flag. On update, omitted fields keep their value.
 - `GET /api/instructor/exercises/{scenario_id}/marker` → `{markers:[{proof_id, validated, objective_reached}]}` (no marker value)
 - `POST /api/instructor/exercises/{scenario_id}/assign` `{student_ids?, usernames?}` (reuses `store_auth.assign`)
+- `DELETE /api/instructor/exercises/{scenario_id}`: deletes the exercise, its assignments and its flag submissions. The scenario stays. Idempotent; does nothing when the scenario is not an exercise.
+- `POST /api/instructor/exercises/{scenario_id}/unassign` `{student_id | all: true}`: revokes the assignment and keeps the submissions. Does not stop a running lab.
+- `POST /api/instructor/exercises/{scenario_id}/reset` `{student_id | all: true}`: deletes the submissions and keeps the assignment.
 - `GET /api/instructor/students`, `GET /api/instructor/progress` (per student × assigned exercise: solved, attempts, solved_at, last_attempt_at)
 
 Student (`require_user("student")`):

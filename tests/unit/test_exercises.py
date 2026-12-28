@@ -132,7 +132,10 @@ def test_instructor_routes_role_gate(client):
              ("get", "/api/instructor/students", None),
              ("get", f"/api/instructor/exercises/{sid}/marker", None),
              ("put", f"/api/instructor/exercises/{sid}", {"title": "t", "flag": "f"}),
-             ("post", f"/api/instructor/exercises/{sid}/assign", {"usernames": ["alice"]})]
+             ("post", f"/api/instructor/exercises/{sid}/assign", {"usernames": ["alice"]}),
+             ("post", f"/api/instructor/exercises/{sid}/unassign", {"all": True}),
+             ("post", f"/api/instructor/exercises/{sid}/reset", {"all": True}),
+             ("delete", f"/api/instructor/exercises/{sid}", None)]
     for method, path, body in calls:
         kw = {"json": body} if body is not None else {}
         assert getattr(client, method)(path, **kw).status_code == 401, path
@@ -213,6 +216,99 @@ def test_assign_rules(client):
     assert r.status_code == 200 and len(r.json()["assigned"]) == 2
     students = client.get("/api/instructor/students", headers=teach).json()["students"]
     assert [s["username"] for s in students] == ["alice", "bob"]
+
+
+# ---------- delete, unassign, reset ----------
+
+@pytest.fixture
+def two(client, ready):
+    """`ready` plus bob on the same exercise, a second exercise for alice, and one wrong attempt each."""
+    sid, teach, alice = ready
+    other = make_scenario("scn_other")
+    client.put(f"/api/instructor/exercises/{other}", headers=teach, json={"title": "Other", "flag": "FLAG{o}"})
+    client.post(f"/api/instructor/exercises/{sid}/assign", headers=teach, json={"usernames": ["bob"]})
+    client.post(f"/api/instructor/exercises/{other}/assign", headers=teach, json={"usernames": ["alice"]})
+    ids = {n: store_auth.get_user_by_username(n)["id"] for n in ("alice", "bob")}
+    for uid, scenario in ((ids["alice"], sid), (ids["bob"], sid), (ids["alice"], other)):
+        store_auth.submit_flag(uid, scenario, "wrong")
+    return sid, other, teach, ids
+
+
+def assigned_pairs():
+    return {(a["student_id"], a["scenario_id"]) for a in store_auth.list_assignments()}
+
+
+def submitted_pairs():
+    return {(s["student_id"], s["scenario_id"]) for s in store_auth.list_submissions()}
+
+
+def test_delete_removes_exercise_assignments_and_submissions(client, two):
+    sid, other, teach, ids = two
+    r = client.delete(f"/api/instructor/exercises/{sid}", headers=teach)
+    assert r.status_code == 200
+    assert r.json() == {"scenario_id": sid, "deleted": True, "assignments": 2, "submissions": 2}
+    assert store_auth.get_exercise(sid) is None and store.get(sid) is not None        # the scenario stays
+    assert assigned_pairs() == {(ids["alice"], other)} == submitted_pairs()           # the other exercise too
+    bob = login(client, "bob", "bob-pass")
+    assert client.get("/api/student/exercise", headers=bob).json() == {"exercise": None}
+    r = client.delete(f"/api/instructor/exercises/{sid}", headers=teach)              # idempotent
+    assert r.status_code == 200 and r.json()["deleted"] is False
+
+
+def test_delete_keeps_plain_assignments_of_a_non_exercise(client):
+    sid = make_scenario()
+    alice = store_auth.get_user_by_username("alice")["id"]
+    store_auth.assign(alice, sid)
+    r = client.delete(f"/api/instructor/exercises/{sid}", headers=login(client, "teach", "teach-pass"))
+    assert r.status_code == 200 and r.json()["deleted"] is False
+    assert assigned_pairs() == {(alice, sid)}
+
+
+def test_unassign_one_keeps_others_and_progress(client, two):
+    sid, other, teach, ids = two
+    url = f"/api/instructor/exercises/{sid}/unassign"
+    r = client.post(url, headers=teach, json={"student_id": ids["alice"]})
+    assert r.status_code == 200 and r.json() == {"scenario_id": sid, "removed": 1}
+    assert assigned_pairs() == {(ids["bob"], sid), (ids["alice"], other)}
+    alice = login(client, "alice", "alice-pass")
+    assert client.post("/api/student/flag", headers=alice,
+                       json={"value": "FLAG{x}", "scenario_id": sid}).status_code == 404
+    assert client.post(url, headers=teach, json={"student_id": ids["alice"]}).json()["removed"] == 0
+    client.post(f"/api/instructor/exercises/{sid}/assign", headers=teach, json={"usernames": ["alice"]})
+    assert store_auth.exercise_score(ids["alice"], sid)["attempts"] == 1              # restored on re-assign
+
+
+def test_unassign_all(client, two):
+    sid, other, teach, ids = two
+    r = client.post(f"/api/instructor/exercises/{sid}/unassign", headers=teach, json={"all": True})
+    assert r.status_code == 200 and r.json()["removed"] == 2
+    assert assigned_pairs() == {(ids["alice"], other)} and store_auth.get_exercise(sid) is not None
+
+
+def test_reset_progress_one_and_all(client, two):
+    sid, other, teach, ids = two
+    store_auth.submit_flag(ids["alice"], sid, "FLAG{x}")
+    before = assigned_pairs()
+    url = f"/api/instructor/exercises/{sid}/reset"
+    r = client.post(url, headers=teach, json={"student_id": ids["alice"]})
+    assert r.status_code == 200 and r.json() == {"scenario_id": sid, "removed": 2}
+    score = store_auth.exercise_score(ids["alice"], sid)
+    assert score["attempts"] == 0 and not score["solved"]
+    assert submitted_pairs() == {(ids["bob"], sid), (ids["alice"], other)}
+    assert client.post(url, headers=teach, json={"all": True}).json()["removed"] == 1
+    assert submitted_pairs() == {(ids["alice"], other)} and assigned_pairs() == before
+
+
+@pytest.mark.parametrize("action", ["unassign", "reset"])
+def test_target_must_be_explicit(client, two, action):
+    sid, _, teach, ids = two
+    before = assigned_pairs(), submitted_pairs()
+    url = f"/api/instructor/exercises/{sid}/{action}"
+    for body in ({}, {"all": False}, {"all": True, "student_id": ids["bob"]}):
+        assert client.post(url, headers=teach, json=body).status_code == 422, body
+    assert client.post(f"/api/instructor/exercises/nope/{action}", headers=teach,
+                       json={"all": True}).status_code == 404
+    assert (assigned_pairs(), submitted_pairs()) == before
 
 
 # ---------- student API + progress ----------

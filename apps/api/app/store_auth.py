@@ -395,6 +395,39 @@ def exercise_progress() -> list[dict[str, Any]]:
         return [{**dict(r), **_score(c, r["student_id"], r["scenario_id"])} for r in rows]
 
 
+def delete_exercise(scenario_id: str) -> dict[str, Any]:
+    """Delete an exercise with its assignments and flag submissions, in one transaction. The scenario stays.
+
+    Idempotent. When the scenario is not an exercise nothing is removed: assignments are shared with plain lab
+    assignments (/api/auth/assign), which this must not wipe."""
+    with _LOCK, _conn() as c:
+        if c.execute("DELETE FROM exercises WHERE scenario_id=?", (scenario_id,)).rowcount == 0:
+            return {"scenario_id": scenario_id, "deleted": False, "assignments": 0, "submissions": 0}
+        assignments = c.execute("DELETE FROM assignments WHERE scenario_id=?", (scenario_id,)).rowcount
+        submissions = c.execute("DELETE FROM flag_submissions WHERE scenario_id=?", (scenario_id,)).rowcount
+    return {"scenario_id": scenario_id, "deleted": True, "assignments": assignments, "submissions": submissions}
+
+
+def unassign(scenario_id: str, student_id: int | None = None) -> int:
+    """Revoke a scenario from one student, or from every student when student_id is None. Returns the number of
+    assignments removed. Submissions are kept, so assigning again restores the student's progress."""
+    return _delete_for("assignments", scenario_id, student_id)
+
+
+def reset_progress(scenario_id: str, student_id: int | None = None) -> int:
+    """Delete the flag submissions of one student (or of every student) for a scenario. Returns the number removed."""
+    return _delete_for("flag_submissions", scenario_id, student_id)
+
+
+def _delete_for(table: str, scenario_id: str, student_id: int | None) -> int:
+    q, args = f"DELETE FROM {table} WHERE scenario_id=?", [scenario_id]     # table is a literal from this module
+    if student_id is not None:
+        q += " AND student_id=?"
+        args.append(student_id)
+    with _LOCK, _conn() as c:
+        return c.execute(q, args).rowcount
+
+
 # ---------- first-boot seed ----------
 
 def seed_instructor() -> dict[str, Any] | None:
