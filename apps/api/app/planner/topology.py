@@ -694,22 +694,59 @@ def _usable(items: Any) -> list[dict[str, Any]]:
             and (item.get("source") == "user" or item.get("epistemic_status") not in {"absent", "insufficient"})]
 
 
-def _pii_signal(ir: dict[str, Any]) -> str | None:
-    """The source wording that says personal data is involved, or None."""
-    texts = [_item_text(item) for key in ("actions", "hosts", "services", "assets") for item in _usable(ir.get(key))]
-    texts += [str(item.get("quote") or "") for item in ir.get("evidence", []) or []
-              if isinstance(item, dict) and item.get("quote_verified") is True]
-    texts += [str(item.get("text") or "") for item in ir.get("supplements", []) or []
+def _verified_refs(ir: dict[str, Any], item: dict[str, Any]) -> list[str]:
+    verified = {str(entry.get("id")) for entry in ir.get("evidence", []) or []
+                if isinstance(entry, dict) and entry.get("quote_verified") is True}
+    return [str(ref) for ref in item.get("evidence_refs", []) or [] if str(ref) in verified]
+
+
+def _first_signal(ir: dict[str, Any], pattern: re.Pattern[str], items: list[dict[str, Any]]) -> tuple[str, list[str]] | None:
+    """The first affirmed term and its evidence; an item with neither evidence nor a user behind it is ignored."""
+    for item in items:
+        refs = _verified_refs(ir, item)
+        term = _states(pattern, _item_text(item)) if refs or item.get("source") == "user" else None
+        if term:
+            return term, refs
+    return None
+
+
+def _pii_signal(ir: dict[str, Any]) -> tuple[str, list[str]] | None:
+    """The source wording that says personal data is involved, with its evidence, or None."""
+    items = [item for key in ("actions", "hosts", "services", "assets") for item in _usable(ir.get(key))]
+    items += [{"name": item.get("quote"), "evidence_refs": [item.get("id")]} for item in ir.get("evidence", []) or []
+              if isinstance(item, dict)]
+    items += [{"name": item.get("text"), "source": "user"} for item in ir.get("supplements", []) or []
               if isinstance(item, dict) and item.get("source") == "user"]
-    return next((term for term in (_states(_PII_RE, text) for text in texts) if term), None)
+    return _first_signal(ir, _PII_RE, items)
 
 
-def _auth_signal(ir: dict[str, Any], host_id: str) -> str | None:
+def _application_evidence(ir: dict[str, Any], host: dict[str, Any]) -> tuple[str, list[str]] | None:
+    """The source service that puts this image on this host, with its evidence.
+
+    None when nothing verified and no user decision stands behind it: software that is only
+    guessed to be on a host must not pull in further infrastructure. A service the analysis
+    itself recorded may rest on its host's evidence; a planner guess needs its own.
+    """
+    records = [item for item in ir.get("hosts", []) or [] if _host_id(item.get("id")) == host["id"]]
+    refs_by_host = {service_id for item in records for service_id in item.get("service_refs", []) or []}
+    for service in ir.get("services", []) or []:
+        if (service.get("catalogue_component") != host.get("image_hint")
+                or not (service.get("id") in refs_by_host or _host_id(service.get("host_ref")) == host["id"])):
+            continue
+        refs = _verified_refs(ir, service)
+        if service.get("source") != "program":
+            refs = list(dict.fromkeys([*refs, *(ref for item in records for ref in _verified_refs(ir, item))]))
+        if refs or service.get("source") == "user" or "user" in (service.get("field_sources") or {}).values():
+            return str(service.get("id")), refs
+    return None
+
+
+def _auth_signal(ir: dict[str, Any], host_id: str) -> tuple[str, list[str]] | None:
     """Wording tied to this one application that says it has its own accounts or login."""
     items = [host for host in _usable(ir.get("hosts")) if _host_id(host.get("id")) == host_id]
     for key, ref in (("services", "host_ref"), ("actions", "target_host_ref")):
         items += [item for item in _usable(ir.get(key)) if item.get(ref) and _host_id(item[ref]) == host_id]
-    return next((term for term in (_states(_AUTH_RE, _item_text(item)) for item in items) if term), None)
+    return _first_signal(ir, _AUTH_RE, items)
 
 
 def _deployed_software(host: dict[str, Any]) -> str | None:
@@ -753,16 +790,19 @@ def compose_environment_plan(ir: dict[str, Any], base_plan: dict[str, Any], *, m
     composed_ids: list[str] = []
     pii = _pii_signal(ir)
 
-    apps = [host for host in hosts if _deployed_software(host) in _APP_SOFTWARE and host.get("services")]
+    apps = [host for host in hosts if _deployed_software(host) in _APP_SOFTWARE and host.get("services")
+            and _application_evidence(ir, host)]
     primary = next((host for host in apps if "external" in host.get("networks", [])), apps[0] if apps else None)
     if primary is None:
         if pii:
             plan.setdefault("notes", []).append(
-                "Personal data is involved, but no application target can be deployed, so no supporting "
-                "infrastructure was composed. Supply a deployable service for the application first.")
+                "Personal data is involved, but no application target can be deployed from verified evidence, so no "
+                "supporting infrastructure was composed. Supply a deployable service for the application first.")
         return plan
+    app_service, app_refs = _application_evidence(ir, primary) or ("", [])
 
-    def add_host(name: str, role: str, component_id: str, rationale: str, **extra: Any) -> dict[str, Any]:
+    def add_host(name: str, role: str, component_id: str, rationale: str, signal_refs: list[str] = (),
+                 **extra: Any) -> dict[str, Any]:
         taken = {host["id"] for host in hosts} | {_host_id(host.get("id")) for host in ir.get("hosts", []) or []}
         host_id, serial = name, 2
         while host_id in taken:
@@ -771,6 +811,9 @@ def compose_environment_plan(ir: dict[str, Any], base_plan: dict[str, Any], *, m
         port = component["default_ports"][0]
         host = {"id": host_id, "role": role, "networks": ["scenario-internal"], "image_hint": component_id,
                 "runtime": "container", "component_mode": "real", "epistemic_status": COMPOSED, "rationale": rationale,
+                # What the composition rests on. Not evidence that this host existed.
+                "implied_by": {"host": primary["id"], "service": app_service,
+                               "evidence_refs": list(dict.fromkeys([*app_refs, *signal_refs]))},
                 "services": [{"name": component["name"], "port": int(port["port"]),
                               "protocol": str(port.get("protocol", "tcp")), "epistemic_status": COMPOSED,
                               "rationale": rationale}], **extra}
@@ -811,7 +854,8 @@ def compose_environment_plan(ir: dict[str, Any], base_plan: dict[str, Any], *, m
 
     # 2. Personal data has to live somewhere: an internal database the application uses.
     if pii:
-        rationale = f"the source says personal data is involved ({pii!r}), so {primary['id']} needs a store that holds it."
+        pii_term, pii_refs = pii
+        rationale = f"the source says personal data is involved ({pii_term!r}), so {primary['id']} needs a store that holds it."
         existing = internal_databases(_DATABASE_SOFTWARE)
         store = next((host for host in wired if host in existing), existing[0] if existing else None)
         if store is None:
@@ -819,7 +863,7 @@ def compose_environment_plan(ir: dict[str, Any], base_plan: dict[str, Any], *, m
                          and any(_DATA_STORE_RE.search(text) or _PII_RE.search(text)
                                  for text in [str(host.get("role", "")), *(str(s.get("name")) for s in host.get("services", []))])]
             extra = {"stands_in_for": described} if described else {}
-            store = add_host("composed_pii_db", "internal database containing synthetic PII", "oss-postgres", rationale, **extra)
+            store = add_host("composed_pii_db", "internal database containing synthetic PII", "oss-postgres", rationale, pii_refs, **extra)
         connect(primary, store, rationale)
         store["seed_data"] = {"dataset": PII_DATASET, "synthetic": True, "epistemic_status": COMPOSED,
                               "rationale": "Invented records so that the objective has data to reach; no real person is described."}
@@ -844,8 +888,8 @@ def compose_environment_plan(ir: dict[str, Any], base_plan: dict[str, Any], *, m
     auth = _auth_signal(ir, primary["id"])
     known = [f"{host.get('name', '')} {host.get('role', '')}" for host in ir.get("hosts", []) or [] if isinstance(host, dict)]
     if auth and not wired and not any(_IDENTITY_ROLE_RE.search(text) for text in known):
-        rationale = f"the source describes accounts or a login on {primary['id']} ({auth!r}), so it needs an account store."
-        accounts = add_host("composed_identity_db", "internal account store", "oss-postgres", rationale,
+        rationale = f"the source describes accounts or a login on {primary['id']} ({auth[0]!r}), so it needs an account store."
+        accounts = add_host("composed_identity_db", "internal account store", "oss-postgres", rationale, auth[1],
                             seed_data={"dataset": IDENTITY_DATASET, "synthetic": True, "epistemic_status": COMPOSED,
                                        "rationale": "Invented accounts without credentials."})
         connect(primary, accounts, rationale)

@@ -22,6 +22,11 @@ def scenario(*, actions=None, service="Apache Struts", version=None, hosts=(), s
           "actions": [{"id": i, "name": n, "target_host_ref": h, "attack_technique": t, **fact} for i, n, h, t in actions],
           "hosts": [{"id": "h1", "role": role, **fact}, *({**h, **fact} for h in hosts)],
           "services": [{"id": "s1", "name": service, "host_ref": "h1", **fact}, *({**s, **fact} for s in services)]}
+    for item in [*ir["actions"], *ir["hosts"], *ir["services"]]:
+        ref = f"evidence-{item['id']}"
+        quote = item.get("name") or item["role"]
+        ir["evidence"].append({"id": ref, "quote": quote, "locator": {}, "quote_verified": True})
+        item["evidence_refs"] = [ref]
     return plan_dependencies(ir)
 
 
@@ -45,6 +50,8 @@ def test_pii_scenario_gains_a_labelled_internal_database_and_a_reachable_objecti
     database = host(plan, "composed_pii_db")
     assert database["image_hint"] == "oss-postgres" and database["networks"] == ["scenario-internal"]
     assert database["rationale"] and database["seed_data"]["synthetic"] is True
+    assert database["implied_by"]["host"] == "h1" and "evidence-s1" in database["implied_by"]["evidence_refs"]
+    assert "evidence-a2" in database["implied_by"]["evidence_refs"]
     assert composed(database["services"]) == database["services"]
     (connection,) = composed(plan["connections"])
     assert (connection["from_host"], connection["to_host"], connection["port"]) == ("h1", "composed_pii_db", 5432)
@@ -120,9 +127,9 @@ def test_no_database_without_an_affirmed_personal_data_signal(name):
 
 def test_only_verified_evidence_counts_as_a_signal():
     ir = scenario(service="nginx", actions=NGINX)
-    ir["evidence"] = [{"id": "e1", "quote": "Customer records were stolen.", "locator": {}, "quote_verified": False}]
+    ir["evidence"].append({"id": "e1", "quote": "Customer records were stolen.", "locator": {}, "quote_verified": False})
     assert not composed(attach_environment_plan(ir)["environment_plan"]["hosts"])
-    ir["evidence"][0]["quote_verified"] = True
+    ir["evidence"][-1]["quote_verified"] = True
     assert composed(attach_environment_plan(ir)["environment_plan"]["hosts"])
 
 
@@ -216,3 +223,89 @@ def test_seed_data_is_visibly_fake():
         assert set(re.findall(r"\d{3}-\d{2}-\d{4}", sql)) == set(re.findall(r"000-00-\d{4}", sql))
         assert all(address.endswith("@example.invalid") for address in re.findall(r"[\w.]+@[\w.]+", sql))
         assert "Test User" in sql
+
+
+# csa-2023-231213 (AA23-347A): the attackers' C2 domain carried a dummy WordPress site. The planner
+# used to put WordPress on the TeamCity victim, because that is the host the step targets.
+def teamcity_report():
+    quotes = {
+        "e-host": "SVR cyber actors exploited Internet-connected JetBrains TeamCity servers",
+        "e-sql": "the SVR was observed exfiltrating files from a host running Microsoft SQL Server",
+        "e-c2": "To legitimize the C2 channel, SVR used a re-registered expired domain set up with dummy WordPress website.",
+    }
+    fact = {"epistemic_status": "supported", "source": "llm"}
+    return {
+        "schema_version": "1.0", "id": "scn_tc", "name": "tc", "ir_version": 1,
+        "provenance": {"input_kind": "text", "input_sha256": "0"}, "relations": [], "missing_items": [],
+        "evidence": [{"id": k, "quote": q, "locator": {}, "quote_verified": True} for k, q in quotes.items()],
+        "hosts": [{"id": "h1", "name": "JetBrains TeamCity server", "evidence_refs": ["e-host"], **fact,
+                   "role": "Internet-connected JetBrains TeamCity servers exploited for initial access"},
+                  {"id": "h2", "name": "Compromised hosts with Microsoft SQL Server", "evidence_refs": ["e-sql"], **fact,
+                   "role": "Hosts running Microsoft SQL Server targeted for file exfiltration"}],
+        "services": [{"id": "s1", "name": "JetBrains TeamCity", "host_ref": "h1", "cve": ["CVE-2023-42793"],
+                      "evidence_refs": ["e-host"], **fact},
+                     {"id": "s2", "name": "Microsoft SQL Server", "host_ref": "h2", "evidence_refs": ["e-sql"], **fact}],
+        "actions": [{"id": "a1", "name": "Exploit JetBrains TeamCity", "target_host_ref": "h1", "attack_technique": "T1190",
+                     "evidence_refs": ["e-host"], **fact},
+                    {"id": "a18", "name": "Use GraphicalProton HTTPS variant for C2 communication", "target_host_ref": "h1",
+                     "description": "The SVR introduced a variant of GraphicalProton backdoor that uses HTTPS requests to a "
+                                    "re-registered expired domain with a dummy WordPress website as C2 channel, split into "
+                                    "stager and encrypted binary files.",
+                     "attack_tactic": "command-and-control", "evidence_refs": ["e-c2"], **fact}]}
+
+
+def test_attacker_wordpress_site_is_not_attached_to_the_teamcity_victim(monkeypatch, tmp_path):
+    planned = plan_dependencies(teamcity_report())
+    assert not any(s.get("catalogue_component") == "oss-wordpress" for s in planned["services"])
+    assert [(m["name"], m["host_ref"]) for m in planned["unattached_mentions"]] == [("WordPress", "h1")]
+    assert "attacker's own infrastructure" in planned["unattached_mentions"][0]["reason"]
+    assert plan_dependencies(planned)["services"] == planned["services"]
+    for service in planned["services"]:
+        assert service.get("evidence_refs"), service
+
+    result = attach_environment_plan(planned)
+    plan = result["environment_plan"]
+    assert not composed(plan["hosts"]) and not composed(plan["connections"])
+    assert host(plan, "h1")["deployable"] is False and "image_hint" not in host(plan, "h1")
+
+    monkeypatch.setattr(generator.store, "get", lambda _: result)
+    monkeypatch.setattr(generator.config, "REPO_ROOT", tmp_path)
+    generated = generator.generate("scn_tc")
+    assert generated["report"]["deployable"] is True
+    services = yaml.safe_load(generated["compose"])["services"]
+    assert "wordpress" not in generated["compose"] and "h1" not in services and "composed_app_db" not in services
+
+
+@pytest.mark.parametrize("sentence,attached", [
+    ("The actors exploited WordPress to gain access.", True),
+    ("The actors used a dummy WordPress website as a C2 channel.", False),
+    ("The C2 server was running WordPress.", False),
+    ("The actors used WordPress as their command and control channel.", False),
+    ("The actors read wordpress.php from disk.", False),
+])
+def test_prose_attaches_software_only_when_it_describes_the_victim(sentence, attached):
+    ir = teamcity_report()
+    ir["services"], ir["hosts"] = [], [{**ir["hosts"][0], "name": "portal", "role": "victim system"}]
+    ir["evidence"][2]["quote"] = ir["actions"][1]["description"] = sentence
+    found = [s for s in plan_dependencies(ir)["services"] if s.get("catalogue_component") == "oss-wordpress"]
+    assert bool(found) is attached
+    assert all(s["evidence_refs"] == ["e-c2"] for s in found)
+
+
+def test_software_named_only_in_the_summary_needs_a_quote_and_a_free_host():
+    ir = teamcity_report()
+    ir["actions"][1]["description"] = "The actors exploited WordPress."
+    ir["evidence"][2]["quote"] = "The actors exploited a web application."
+    reason = plan_dependencies(ir)["unattached_mentions"][0]["reason"]
+    assert reason == "no verified source quote names it"
+    ir["evidence"][2]["quote"] = "The actors exploited WordPress."
+    reason = plan_dependencies(ir)["unattached_mentions"][0]["reason"]
+    assert "records JetBrains TeamCity on this host" in reason
+
+
+def test_composer_refuses_an_application_that_is_only_a_guess():
+    ir = scenario(service="WordPress", role="public web site", actions=[("a1", "exploited WordPress", "h1", "T1190")])
+    assert composed(attach_environment_plan(ir)["environment_plan"]["hosts"])
+    ir["services"][0].update({"source": "program", "epistemic_status": "inferred"})
+    ir["services"][0].pop("evidence_refs")
+    assert not composed(attach_environment_plan(ir)["environment_plan"]["hosts"])
