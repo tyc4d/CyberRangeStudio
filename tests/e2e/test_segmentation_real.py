@@ -54,6 +54,13 @@ def test_same_network_closed_port_is_not_scored_as_segmentation():
         "provenance": {"input_kind": "text", "input_sha256": "0" * 64},
         "actions": [{"id": "a1", "name": "reach web", "target_host_ref": "web",
                      "source": "user", "epistemic_status": "supported"}], "relations": [],
+        # Each deployed host is backed by the source service that selects its component.
+        "hosts": [{"id": "web", "role": "web", "source": "user", "epistemic_status": "supported"},
+                  {"id": "web2", "role": "web", "source": "user", "epistemic_status": "supported"}],
+        "services": [{"id": "svc-web", "name": "http", "host_ref": "web", "catalogue_component": "demo-api",
+                      "port": 8080, "protocol": "tcp", "source": "user", "epistemic_status": "supported"},
+                     {"id": "svc-web2", "name": "http", "host_ref": "web2", "catalogue_component": "demo-api",
+                      "port": 8080, "protocol": "tcp", "source": "user", "epistemic_status": "supported"}],
         "environment_plan": {
             "hosts": [
                 {"id": "attacker", "role": "attacker", "image_hint": "demo-client", "networks": ["outer"]},
@@ -115,6 +122,10 @@ def test_multihomed_target_is_not_falsely_segmented():
         "provenance": {"input_kind": "text", "input_sha256": "0" * 64},
         "actions": [{"id": "a1", "name": "reach pivot", "target_host_ref": "pivot",
                      "source": "user", "epistemic_status": "supported"}], "relations": [],
+        # Each deployed host is backed by the source service that selects its component.
+        "hosts": [{"id": "pivot", "role": "web", "source": "user", "epistemic_status": "supported"}],
+        "services": [{"id": "svc-pivot", "name": "http", "host_ref": "pivot", "catalogue_component": "demo-api",
+                      "port": 8080, "protocol": "tcp", "source": "user", "epistemic_status": "supported"}],
         "environment_plan": {
             "hosts": [
                 {"id": "attacker", "role": "attacker", "image_hint": "demo-client", "networks": ["outer"]},

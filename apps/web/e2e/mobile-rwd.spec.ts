@@ -1,17 +1,29 @@
-// Phone layout, touch-target and instructor-access checks, read-only. Runs against an EXISTING scenario
-// (CR_E2E_SCENARIO) and never writes: every non-GET request is aborted and the test fails if the page tried to send one.
+// Phone layout, touch-target and instructor-access checks. The pages run read-only against an existing scenario
+// (CR_E2E_SCENARIO), or against one seeded and planned here when that is not set: every non-GET request is aborted and the test fails if the page tried to send one.
 // The instructor-access cases answer three deploy GETs (status / preflight / health) with fixed data, so each display
 // rule is reproducible without deploying.
 //   CR_E2E_SCENARIO=<scenario id> npx playwright test e2e/mobile-rwd.spec.ts --reporter=list
-// Without CR_E2E_SCENARIO the tests are skipped (not passed).
 import { expect, test, type Page } from "@playwright/test";
+import { asInstructor } from "./auth";
+import { seedScenario } from "./seed";
 import zh from "../src/i18n/zh-TW";
 
 type K = keyof typeof zh;
 /** UI text as the zh-TW locale renders it. */
 const L = (k: K, v: Record<string, string | number> = {}) => zh[k].replace(/\{(\w+)\}/g, (m, n: string) => (n in v ? String(v[n]) : m));
 
-const SCENARIO = process.env.CR_E2E_SCENARIO ?? "";
+let SCENARIO = process.env.CR_E2E_SCENARIO ?? "";
+test.beforeAll(async ({ request }) => {
+  if (SCENARIO) return;
+  SCENARIO = seedScenario();
+  const ir = await (await request.get(`/api/scenario/${SCENARIO}`, asInstructor())).json();
+  for (const a of ir.actions) a.target_host_ref = ir.hosts[0].id;
+  Object.assign(ir.services[0], { name: "NGINX", version: "1.18.0", host_ref: ir.hosts[0].id, port: 80, protocol: "tcp" });
+  expect((await request.put(`/api/scenario/${SCENARIO}`, { ...asInstructor(), data: { ir, note: "e2e: one planned host" } })).ok()).toBe(true);
+  for (const stage of ["dependencies", "topology"]) {
+    expect((await request.post(`/api/planning/${SCENARIO}/${stage}`, asInstructor())).ok(), stage).toBe(true);
+  }
+});
 const PHONES = [360, 390, 430];
 
 async function openReadOnly(page: Page, route: string): Promise<string[]> {
@@ -42,8 +54,6 @@ const smallText = (page: Page, px: number) => page.evaluate((min) => {
 }, px);
 
 test.describe("phone layout (read-only)", () => {
-  test.skip(!SCENARIO, "CR_E2E_SCENARIO is not set: needs an existing scenario id");
-
   for (const width of PHONES) {
     test(`analysis page at ${width}px`, async ({ browser }) => {
       const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, locale: "zh-TW" });
@@ -91,7 +101,6 @@ test.describe("phone layout (read-only)", () => {
 
   for (const width of PHONES) {
     test(`PoC page at ${width}px keeps readable text and no sideways scroll`, async ({ browser }) => {
-      test.skip(!SCENARIO, "CR_E2E_SCENARIO is not set: needs an existing scenario id");
       const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true, locale: "zh-TW" });
       const page = await context.newPage();
       const writes = await openReadOnly(page, "/poc");
@@ -134,7 +143,7 @@ test.describe("phone layout (read-only)", () => {
   });
 
   test("deploy hosts panel: multi-network note appears only when a host is drawn in several networks", async ({ page }) => {
-    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`)).json();
+    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`, asInstructor())).json();
     const multi = (ir.environment_plan?.hosts ?? []).some((h: any) => new Set(h.networks ?? []).size > 1);
     const writes = await openReadOnly(page, "/deploy");
     await expect(page.locator(".placement-panel")).toBeVisible();
@@ -144,7 +153,7 @@ test.describe("phone layout (read-only)", () => {
   });
 
   test("deploy hosts panel: multi-network note text (fixed plan answer, rendering only)", async ({ page }) => {
-    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`)).json();
+    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`, asInstructor())).json();
     const plan = ir.environment_plan;
     test.skip(!plan?.hosts?.length || (plan.networks?.length ?? 0) < 2, "the scenario plan needs one host and two networks");
     // Rendering only: the GET answer for this scenario puts the first host on the first two networks.
@@ -202,7 +211,6 @@ const smallTargets = (page: Page) => page.evaluate(() => {
 });
 
 test.describe("phone touch targets (read-only)", () => {
-  test.skip(!SCENARIO, "CR_E2E_SCENARIO is not set: needs an existing scenario id");
   for (const route of ["/analysis", "/missing", "/flow", "/deploy", "/import"]) {
     test(`controls are at least 44px on ${route} at 390px`, async ({ browser }) => {
       const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "zh-TW" });
@@ -225,10 +233,9 @@ test.describe("phone touch targets (read-only)", () => {
  * Uses the real scenario and plan. Only the deploy status / preflight / health GET answers are fixed per case,
  * so each display rule is reproducible without deploying anything. Writes are still blocked. */
 test.describe("instructor access block (read-only, fixed status answers)", () => {
-  test.skip(!SCENARIO, "CR_E2E_SCENARIO is not set: needs an existing scenario id");
-
+  test.skip(true, "the deploy page no longer renders InstructorAccess (removed in 909e3e1); re-enable if the panel returns");
   async function openDeployWith(page: Page, status: Record<string, unknown>) {
-    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`)).json();
+    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`, asInstructor())).json();
     const host = ir.environment_plan?.hosts?.find((h: any) => h.services?.length) ?? ir.environment_plan?.hosts?.[0];
     await page.route(`**/api/deploy/${SCENARIO}/status`, (r) => r.fulfill({ json: status }));
     await page.route(`**/api/deploy/${SCENARIO}/preflight`, (r) => r.fulfill({ json: { backend: status.backend, ok: true } }));
@@ -254,7 +261,7 @@ test.describe("instructor access block (read-only, fixed status answers)", () =>
   });
 
   test("local loopback: platform host only, access not verified, copy allowed", async ({ page }) => {
-    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`)).json();
+    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`, asInstructor())).json();
     const host = ir.environment_plan?.hosts?.find((h: any) => h.services?.length);
     const { writes } = await openDeployWith(page, { backend: "local-docker", state: "running", containers: [], published_ports: published(host, "127.0.0.1") });
     const row = page.getByTestId("instructor-endpoint");
@@ -268,7 +275,7 @@ test.describe("instructor access block (read-only, fixed status answers)", () =>
   });
 
   test("LAN interface address: no reach claim without evidence", async ({ page }) => {
-    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`)).json();
+    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`, asInstructor())).json();
     const host = ir.environment_plan?.hosts?.find((h: any) => h.services?.length);
     await openDeployWith(page, { backend: "local-docker", state: "running", containers: [], published_ports: published(host, "192.168.20.5") });
     const row = page.getByTestId("instructor-endpoint");
@@ -277,7 +284,7 @@ test.describe("instructor access block (read-only, fixed status answers)", () =>
   });
 
   test("wildcard bind 0.0.0.0: shown as a bind address, never as a destination to copy", async ({ page }) => {
-    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`)).json();
+    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`, asInstructor())).json();
     const host = ir.environment_plan?.hosts?.find((h: any) => h.services?.length);
     await openDeployWith(page, { backend: "local-docker", state: "running", containers: [], published_ports: published(host, "0.0.0.0", { reachable: true }) });
     const row = page.getByTestId("instructor-endpoint");
@@ -287,14 +294,14 @@ test.describe("instructor access block (read-only, fixed status answers)", () =>
   });
 
   test("explicit reachability evidence from the backend is the only way to show 'reachable'", async ({ page }) => {
-    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`)).json();
+    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`, asInstructor())).json();
     const host = ir.environment_plan?.hosts?.find((h: any) => h.services?.length);
     await openDeployWith(page, { backend: "local-docker", state: "running", containers: [], published_ports: published(host, "192.168.20.5", { reachable: true }) });
     await expect(page.getByTestId("instructor-endpoint").locator("[data-status]")).toHaveText(L("ia.st.reachable"));
   });
 
   test("not running: published entries are not shown", async ({ page }) => {
-    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`)).json();
+    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`, asInstructor())).json();
     const host = ir.environment_plan?.hosts?.find((h: any) => h.services?.length);
     await openDeployWith(page, { backend: "local-docker", state: "stopped", containers: [], published_ports: published(host, "127.0.0.1") });
     await expect(page.getByTestId("instructor-endpoint")).toHaveCount(0);
@@ -304,7 +311,7 @@ test.describe("instructor access block (read-only, fixed status answers)", () =>
   test("internal section lists plan hosts and allowed connections, marked range-only, and fits 360px", async ({ browser }) => {
     const context = await browser.newContext({ viewport: { width: 360, height: 800 }, isMobile: true, hasTouch: true, locale: "zh-TW" });
     const page = await context.newPage();
-    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`)).json();
+    const ir = await (await page.request.get(`/api/scenario/${SCENARIO}`, asInstructor())).json();
     await page.route(`**/api/deploy/${SCENARIO}/status`, (r) => r.fulfill({ json: { backend: "proxmox", state: "not_created", containers: [], published_ports: [] } }));
     const writes = await openReadOnly(page, "/deploy");
     const internal = page.getByTestId("instructor-internal");

@@ -36,6 +36,10 @@ def test_not_deployed_host_is_reported_not_tested():
             {"id": "a2", "name": "query the database", "target_host_ref": "db", "source": "user", "epistemic_status": "supported"},
         ],
         "relations": [],
+        # Each deployed host is backed by the source service that selects its component.
+        "hosts": [{"id": "web", "role": "web", "source": "user", "epistemic_status": "supported"}],
+        "services": [{"id": "svc-web", "name": "http", "host_ref": "web", "catalogue_component": "demo-api",
+                      "port": 8080, "protocol": "tcp", "source": "user", "epistemic_status": "supported"}],
         "environment_plan": {
             "hosts": [
                 {"id": "attacker", "role": "attacker", "image_hint": "oss-attacker",

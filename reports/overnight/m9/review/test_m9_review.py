@@ -242,23 +242,38 @@ def test_pve_helper_has_explicit_cpu_memory_pid_caps(monkeypatch):
     assert not missing, f'missing helper resource caps: {missing}'
 
 
-def test_cancel_does_not_allow_delayed_launch_after_cleanup_returns(monkeypatch):
-    cancelled, launch_permitted, delivered, finished = (threading.Event() for _ in range(4))
-    def delayed_launch(*args, **kwargs):
+@pytest.mark.parametrize('absent', [True, False])
+def test_cancel_during_launch_fences_that_operation_before_returning(monkeypatch, absent):
+    """Cancellation arriving while the helper starts must fence the same operation, and only a
+    confirmed-absent helper may be reported as cancelled."""
+    cancelled = threading.Event()
+    identity = {'vmid': 900100, 'host_id': 'worker', 'generation_id': 'a' * 32}
+    calls = []
+    def reserve(sid, service, operation_id, job_id, worker):
+        calls.append(('reserve', operation_id))
+        return {'state': 'reserved', 'resource_absent': True, **identity}
+    def start(sid, service, operation_id, *args):
+        calls.append(('start', operation_id))
         cancelled.set()  # Cancellation arrives while transport is still starting.
-        launch_permitted.wait(1)
-        delivered.set()  # Simulates a late Docker helper launch, after the cleanup scan.
-        finished.set()
-        return {'returncode': 0, 'stdout': 'late delivery', 'stderr': ''}
-    def cleanup(*args):
-        return 'cleanup did not remove a helper because identity was not uniquely proven'
-    monkeypatch.setattr(manager, 'probe_in_service', delayed_launch)
-    monkeypatch.setattr(runner, '_cleanup_probe', cleanup)
+        return {'state': 'running', 'resource_absent': False}
+    def cancel(sid, operation_id, *args):
+        calls.append(('cancel', operation_id))
+        return {'state': 'cancelled' if absent else 'uncertain', 'resource_absent': absent}
+    monkeypatch.setattr(manager, 'deploy_backend', lambda: 'proxmox')
+    monkeypatch.setattr(manager, 'probe_worker_identity', lambda *a: identity)
+    monkeypatch.setattr(manager, 'reserve_probe_operation', reserve)
+    monkeypatch.setattr(manager, 'start_probe_operation', start)
+    monkeypatch.setattr(manager, 'cancel_probe_operation', cancel)
+    monkeypatch.setattr(manager, 'join_probe_operation',
+                        lambda *a, **k: {'state': 'uncertain', 'resource_absent': False})
     result, note = runner._probe_with_cancel(request(cancel=cancelled), request().payload, timeout=2)
-    launch_permitted.set()  # Guarantee the simulated helper launches strictly after wrapper return.
-    assert finished.wait(1), 'test transport did not finish'
-    assert result['returncode'] == 125
-    assert not delivered.is_set(), f'late transport continued after cancellation; {note}'
+    assert [name for name, _ in calls] == ['reserve', 'start', 'cancel']
+    assert len({operation_id for _, operation_id in calls}) == 1, calls
+    if absent:
+        assert result['returncode'] == 125 and 'absent' in note
+    else:
+        assert 'returncode' not in result and result['state'] == 'uncertain'
+        assert 'unconfirmed' in note
 
 
 def test_chain_independent_action_passes_do_not_prove_full_chain():

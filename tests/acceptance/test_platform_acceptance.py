@@ -1,0 +1,281 @@
+"""Acceptance: a report becomes a deployable lab with a personal-data goal, and a student works in it.
+
+Everything runs through the public API with the real planner, generator, lab service and Proxmox backend.
+Two things are replaced: the LLM answer (fixed, quoting the real report) and PVE's HTTP transport (``Farm``,
+which sits behind the real request guard). Nothing here reaches an LLM, Docker or PVE.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+from app import config, provisioning, store, store_auth
+from app.cti import analysis
+from app.deploy.backends import proxmox, pve_access
+from app.deploy.backends.proxmox import ProxmoxBackend, _placement_lock, _reservations
+from app.deploy.backends.pve_access import KaliLabSettings
+from app.deploy.backends.test_kali_lab import Farm
+from app.deploy.pve_client import PveSettings
+from app.iac import generator
+from app.main import app
+
+REPORT = (Path(__file__).resolve().parents[2]
+          / "fixtures/cti-candidates/equifax-2017-struts-db/report.md").read_text(encoding="utf-8")
+Q_STRUTS = "The vulnerability involved the Apache Struts Web Framework"
+Q_PORTAL = "discovered a server housing Equifax’s online dispute portal"
+Q_PII = "a portion of which successfully returned data containing PII"
+DB = "composed_pii_db"
+FLAG = "FLAG{customer-table}"
+
+
+def cite(quote):
+    return [{"quote": quote, "source_ref": "p1"}]
+
+
+MODEL_ANSWER = {
+    "actions": [
+        {"id": "a1", "name": "Exploit Apache Struts on the dispute portal", "target_host_ref": "portal",
+         "attack_technique": "T1190", "epistemic_status": "supported", "evidence": cite(Q_STRUTS)},
+        {"id": "a2", "name": "Query databases for PII", "target_host_ref": "portal",
+         "attack_technique": "T1213", "epistemic_status": "supported", "evidence": cite(Q_PII)}],
+    "relations": [],
+    "target_context": {
+        "hosts": [{"id": "portal", "role": "internet-facing online dispute portal",
+                   "epistemic_status": "supported", "evidence": cite(Q_PORTAL)}],
+        "services": [{"id": "struts", "name": "Apache Struts", "host_ref": "portal",
+                      "epistemic_status": "supported", "evidence": cite(Q_STRUTS)}]},
+    "artifacts": [],
+}
+
+
+@pytest.fixture
+def platform(tmp_path, monkeypatch):
+    """The API on empty stores, a fixed LLM answer and a fake PVE farm in kali-lab mode."""
+    for module, name in ((store, "scenarios"), (store_auth, "auth"), (provisioning, "labs")):
+        monkeypatch.setattr(module, "_DB", tmp_path / f"{name}.db")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(generator.config, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(analysis, "complete", lambda *a, **k: {"text": json.dumps(MODEL_ANSWER)})
+    for name in ("CR_PVE_ACCESS_BRIDGE", "CR_PVE_KALI_SUBNET_BASE", "CR_PVE_KALI_TEMPLATE_VMID",
+                 "CR_PVE_TRAINING_ENABLED", "CR_LAB_QUEUE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CR_PVE_KALI_ENABLED", "true")
+    monkeypatch.setenv("CR_LAB_SWEEPER", "false")
+    monkeypatch.setenv("CR_MAX_CONCURRENT_LABS", "5")
+    monkeypatch.setattr(proxmox, "_LAB_NETWORK_CHECKS", 2)
+    settings = PveSettings(base_url="https://192.0.2.1:8006", fingerprint="0" * 64, token_id="t", token_secret="s",
+                           mode="live", reservation_db=str(tmp_path / "r.db"), task_poll_interval=0.0,
+                           pool_memory_mib=65536)
+    farm = Farm(settings)
+    backend = ProxmoxBackend(settings, client=farm, kali=KaliLabSettings(enabled=True))
+    provisioning.set_backend_factory(lambda: backend)
+    for name, role in (("teach", "instructor"), ("alice", "student"), ("bob", "student")):
+        store_auth.create_user(name, f"{name}-pass", role)
+
+    def as_user(name):
+        client = TestClient(app)
+        answer = client.post("/api/auth/login", json={"username": name, "password": f"{name}-pass"})
+        assert answer.status_code == 200, answer.text
+        client.headers["Authorization"] = f"Bearer {answer.json()['token']}"
+        return client
+
+    yield SimpleNamespace(api=TestClient(app), as_user=as_user, farm=farm, settings=settings)
+    provisioning.wait_idle(20)
+    provisioning.set_backend_factory(None)
+
+
+def ok(response):
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def composed(items):
+    return [item for item in items or [] if item.get("epistemic_status") == "composed"]
+
+
+def import_report(api):
+    return ok(api.post("/api/ingest/analyze", json={
+        "input_kind": "markdown", "content": REPORT, "method": "single_pass", "name": "Dispute portal breach"}))
+
+
+def prepare(api):
+    """import -> dependencies (enrich) -> topology -> approve -> IaC"""
+    sid = import_report(api)["id"]
+    ok(api.post(f"/api/planning/{sid}/dependencies"))
+    ok(api.post(f"/api/planning/{sid}/topology"))
+    ok(api.post(f"/api/planning/{sid}/topology/approve", json={"approved": True, "approved_by": "teach"}))
+    return sid, ok(api.post(f"/api/iac/{sid}/generate"))
+
+
+def assign(teach, sid, *names):
+    ok(teach.put(f"/api/instructor/exercises/{sid}", json={"title": "Dispute portal", "flag": FLAG}))
+    ok(teach.post(f"/api/instructor/exercises/{sid}/assign", json={"usernames": list(names)}))
+
+
+def start_lab(student):
+    ok(student.post("/api/student/lab/start"))
+    assert provisioning.wait_idle(20)
+    view = ok(student.get("/api/student/lab"))
+    assert view["state"] == "ready", (view, provisioning.list_live())
+
+
+def lab_vms(farm):
+    """role -> vmid for every live lab VM"""
+    return {json.loads(vm["config"]["description"])["lab_role"]: vmid
+            for vmid, vm in farm.vms.items() if vmid >= 900100}
+
+
+# ---------- enrichment ----------
+
+def test_import_records_only_what_the_report_says(platform):
+    ir = import_report(platform.api)
+    assert [h["id"] for h in ir["hosts"]] == ["portal"] and [s["name"] for s in ir["services"]] == ["Apache Struts"]
+    assert all(e["quote_verified"] and e["quote"] in REPORT for e in ir["evidence"])
+    assert "composed" not in json.dumps(ir)
+
+    # Planning adds infrastructure to the plan only; the extracted facts stay exactly as they were.
+    sid = ir["id"]
+    before = ok(platform.api.post(f"/api/planning/{sid}/dependencies"))
+    assert "composed" not in json.dumps({k: before.get(k) for k in ("hosts", "services", "actions", "evidence")})
+    after = ok(platform.api.post(f"/api/planning/{sid}/topology"))
+    for key in ("hosts", "services", "actions", "evidence", "relations"):
+        assert after[key] == before[key], key
+    assert composed(after["environment_plan"]["hosts"])
+
+
+def test_personal_data_report_becomes_a_deployable_plan_with_a_goal(platform):
+    sid, generated = prepare(platform.api)
+    plan = ok(platform.api.get(f"/api/planning/{sid}/topology"))
+
+    (database,) = composed(plan["hosts"])
+    assert database["id"] == DB and database["seed_data"]["synthetic"] is True and database["rationale"]
+    (goal,) = plan["objectives"]
+    assert goal["target_host"] == DB and goal["reachable"] is True
+    assert goal["path"][-2:] == ["portal", DB] and "a2" in goal["related_actions"]
+
+    assert generated["report"]["deployable"] is True
+    assert {"portal", DB} <= set(generated["report"]["deployed_host_ids"])
+    document = yaml.safe_load(generated["compose"])
+    service = document["services"][DB]
+    assert "ports" not in service and "edge" not in service["networks"]
+    assert all(document["networks"][name]["internal"] is True for name in service["networks"])
+    assert "customer_records" in service["environment"]["CR_SEED_SQL"]
+    # The attacker shares no network with the database: the portal is the only way in.
+    attacker = next(h for h in plan["hosts"] if h["role"] == "attacker")
+    assert not set(attacker["networks"]) & set(service["networks"])
+
+
+# ---------- kali-lab ----------
+
+def test_student_gets_an_isolated_kali_and_target_and_teardown_frees_both(platform):
+    sid, _ = prepare(platform.api)
+    assign(platform.as_user("teach"), sid, "alice")
+    alice, farm = platform.as_user("alice"), platform.farm
+    start_lab(alice)
+
+    vms = lab_vms(farm)
+    assert set(vms) == {"attacker", "target"} and len(set(vms.values())) == 2
+    for vmid in vms.values():
+        vm = farm.vms[vmid]
+        nics = {k: v for k, v in vm["config"].items() if re.fullmatch(r"net\d+", k)}
+        assert list(nics) == ["net0"] and "bridge=vmbr991" in nics["net0"].split(",")
+        assert not any(key.startswith("ipconfig") for key in vm["config"])
+        network = yaml.safe_load(vm["files"][pve_access.NETPLAN_GUEST])["network"]
+        assert not re.search("gateway|routes|via", json.dumps(network))
+
+    # Only the portal is reachable from Kali; the personal-data database is not published at all.
+    target = yaml.safe_load(farm.vms[vms["target"]]["files"]["/opt/cr-runtime/docker-compose.yml"])
+    assert [name for name, s in target["services"].items() if s.get("ports")] == ["portal"]
+    assert DB in target["services"]
+
+    assert ok(alice.post("/api/student/lab/exec", json={"command": "nmap target"}))["exitcode"] == 0
+    typed = [(vmid, command) for vmid, command in farm.execs if "nmap target" in command]
+    assert [vmid for vmid, _ in typed] == [vms["attacker"]]
+
+    ok(alice.post("/api/student/lab/stop"))
+    assert provisioning.wait_idle(20)
+    assert lab_vms(farm) == {}
+    with _placement_lock(platform.settings.reservation_db) as db:
+        assert _reservations(db) == [] and pve_access.kali_labs(db) == []
+
+
+def test_brief_describes_only_the_callers_own_lab(platform):
+    sid, _ = prepare(platform.api)
+    assign(platform.as_user("teach"), sid, "alice", "bob")
+    alice, bob = platform.as_user("alice"), platform.as_user("bob")
+    start_lab(alice)
+    mine = ok(alice.get("/api/student/lab/brief"))
+    assert mine["briefing"]["title"] == "Dispute portal" and [t["id"] for t in mine["targets"]] == ["portal"]
+    assert mine["targets"][0]["ip"] and FLAG not in json.dumps(mine)
+
+    nothing = ok(bob.get("/api/student/lab/brief"))               # same exercise, no lab yet
+    assert nothing["briefing"] is None and nothing["targets"] == []
+    start_lab(bob)
+    theirs = ok(bob.get("/api/student/lab/brief"))
+    assert theirs["targets"][0]["ip"] != mine["targets"][0]["ip"]
+    assert ok(alice.get("/api/student/lab/brief")) == mine
+    assert platform.as_user("teach").get("/api/student/lab/brief").status_code == 403
+
+
+# ---------- instructor controls ----------
+
+def rows():
+    return (sorted(a["student_id"] for a in store_auth.list_assignments()),
+            sorted(s["student_id"] for s in store_auth.list_submissions()))
+
+
+@pytest.fixture
+def course(platform):
+    """One exercise assigned to alice and bob, with one wrong answer each."""
+    sid, _ = prepare(platform.api)
+    teach, alice, bob = (platform.as_user(n) for n in ("teach", "alice", "bob"))
+    assign(teach, sid, "alice", "bob")
+    for student in (alice, bob):
+        assert ok(student.post("/api/student/flag", json={"value": "wrong"}))["correct"] is False
+    ids = {n: store_auth.get_user_by_username(n)["id"] for n in ("alice", "bob")}
+    return SimpleNamespace(url=f"/api/instructor/exercises/{sid}", sid=sid, teach=teach, alice=alice, bob=bob, ids=ids)
+
+
+def test_delete_removes_the_exercise_its_assignments_and_submissions(course):
+    assert ok(course.teach.delete(course.url)) == {
+        "scenario_id": course.sid, "deleted": True, "assignments": 2, "submissions": 2}
+    assert rows() == ([], []) and store_auth.get_exercise(course.sid) is None
+    assert ok(course.alice.get("/api/student/exercise")) == {"exercise": None}
+    assert store.get(course.sid) is not None                      # the scenario itself is kept
+
+
+def test_unassign_one_student_then_everyone(course):
+    everyone = sorted(course.ids.values())
+    assert ok(course.teach.post(f"{course.url}/unassign", json={"student_id": course.ids["alice"]}))["removed"] == 1
+    assert rows() == ([course.ids["bob"]], everyone)
+    assert ok(course.alice.get("/api/student/exercise")) == {"exercise": None}
+    assert course.alice.post("/api/student/lab/start").status_code >= 400
+    assert ok(course.teach.post(f"{course.url}/unassign", json={"all": True}))["removed"] == 1
+    assert rows() == ([], everyone)
+
+
+def test_reset_clears_attempts_and_the_student_can_solve_again(course):
+    assert ok(course.alice.post("/api/student/flag", json={"value": FLAG}))["solved"] is True
+    assert ok(course.teach.post(f"{course.url}/reset", json={"student_id": course.ids["alice"]}))["removed"] == 2
+    exercise = ok(course.alice.get("/api/student/exercise"))["exercise"]
+    assert exercise["attempts"] == 0 and not exercise["solved"]
+    again = ok(course.alice.post("/api/student/flag", json={"value": FLAG}))
+    assert (again["solved"], again["attempts"]) == (True, 1)
+    assert rows()[1] == sorted(course.ids.values())               # bob's attempt was not touched
+
+
+def test_students_cannot_use_instructor_controls(course):
+    before = copy.deepcopy(rows())
+    for call in (lambda c: c.delete(course.url),
+                 lambda c: c.post(f"{course.url}/unassign", json={"all": True}),
+                 lambda c: c.post(f"{course.url}/reset", json={"all": True})):
+        assert call(course.alice).status_code == 403
+        assert call(TestClient(app)).status_code == 401
+    assert rows() == before and store_auth.get_exercise(course.sid) is not None

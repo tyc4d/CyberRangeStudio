@@ -4,6 +4,7 @@
 //  - with prefers-reduced-motion the draw and the entrances are gone, while loading indicators still exist.
 // Seeds its own small scenario (no LLM), so it does not depend on what other specs or runs left behind; it never saves.
 import { expect, test, type Page } from "@playwright/test";
+import { asInstructor } from "./auth";
 import { relayGets } from "./net-relay";
 import { seedScenario } from "./seed";
 import zh from "../src/i18n/zh-TW";
@@ -26,7 +27,7 @@ test.beforeEach(async ({ context, baseURL }) => { await relayGets(context, baseU
  *  Counting or dragging before that point raced the render (the old helper picked whichever scenario was newest). */
 async function openFlow(page: Page): Promise<void> {
   const id = seedScenario();
-  const ir = await (await page.request.get(`/api/scenario/${id}`)).json();
+  const ir = await (await page.request.get(`/api/scenario/${id}`, asInstructor())).json();
   await page.addInitScript((sid) => localStorage.setItem("cr.scenario", sid), id);
   await page.goto("/flow");
   await expect(page.locator(".react-flow__node")).toHaveCount(ir.actions.length);

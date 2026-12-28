@@ -38,6 +38,10 @@ def test_log4shell_action_is_reproduced_through_product_flow():
         "actions": [{"id": "a1", "name": "Exploit Log4Shell JNDI callback", "target_host_ref": "solr",
                      "source": "user", "epistemic_status": "supported"}],
         "relations": [],
+        # Each deployed host is backed by the source service that selects its component.
+        "hosts": [{"id": "solr", "role": "exposed web application", "source": "user", "epistemic_status": "supported"}],
+        "services": [{"id": "svc-solr", "name": "solr", "host_ref": "solr", "catalogue_component": "vuln-log4shell-solr",
+                      "port": 8983, "protocol": "tcp", "source": "user", "epistemic_status": "supported"}],
         "environment_plan": {
             "hosts": [
                 {"id": "attacker", "role": "attacker", "image_hint": "oss-attacker",
@@ -67,9 +71,11 @@ def test_log4shell_action_is_reproduced_through_product_flow():
                 up = None
                 for _ in range(3):
                     up = client.post(f"/api/deploy/{sid}/up", json={"test_approved": True})
-                    if up.status_code == 200:
+                    if up.status_code == 200 or "local Docker is restricted to non-attack QA" in up.text:
                         break
                     time.sleep(15)
+                if up.status_code != 200 and "local Docker is restricted to non-attack QA" in up.text:
+                    pytest.skip("requires an isolated Proxmox worker: local Docker refuses vulnerable images by policy (D6)")
                 if up.status_code != 200:
                     pytest.skip(f"lab could not stand up after retries (transient infra): {up.text[:200]}")
                 try:

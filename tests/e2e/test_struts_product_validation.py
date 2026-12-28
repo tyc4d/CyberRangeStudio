@@ -39,6 +39,10 @@ def test_struts_s2045_action_is_reproduced_through_product_flow():
         "actions": [{"id": "a1", "name": "Exploit Struts S2-045 (OGNL RCE)", "target_host_ref": "web",
                      "source": "user", "epistemic_status": "supported"}],
         "relations": [],
+        # Each deployed host is backed by the source service that selects its component.
+        "hosts": [{"id": "web", "role": "exposed web application", "source": "user", "epistemic_status": "supported"}],
+        "services": [{"id": "svc-web", "name": "struts", "host_ref": "web", "catalogue_component": "vuln-struts2-s2-045",
+                      "port": 8080, "protocol": "tcp", "source": "user", "epistemic_status": "supported"}],
         "environment_plan": {
             "hosts": [
                 {"id": "attacker", "role": "attacker", "image_hint": "oss-attacker",
@@ -63,6 +67,8 @@ def test_struts_s2045_action_is_reproduced_through_product_flow():
                 assert client.post(f"/api/planning/{sid}/topology/approve",
                                    json={"approved": True, "approved_by": "poc-eng"}).status_code == 200
                 up = client.post(f"/api/deploy/{sid}/up", json={"test_approved": True})
+                if up.status_code != 200 and "local Docker is restricted to non-attack QA" in up.text:
+                    pytest.skip("requires an isolated Proxmox worker: local Docker refuses vulnerable images by policy (D6)")
                 if up.status_code != 200:
                     pytest.skip(f"lab could not stand up (transient infra): {up.text[:200]}")
                 try:

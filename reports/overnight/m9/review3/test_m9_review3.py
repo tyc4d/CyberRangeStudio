@@ -149,6 +149,7 @@ def test_public_batch_with_real_wrapper_never_launches_even_when_guard_accepts(l
     monkeypatch.setattr(manager, "deploy_backend", lambda: backend)
     launch = Mock(side_effect=AssertionError("no real helper is permitted"))
     monkeypatch.setattr(manager, "probe_in_service", launch)
+    monkeypatch.setattr(manager, "start_probe_operation", launch)
     runs = service.execute(SID)
     assert [r["status"] for r in runs] == ["BLOCKED"] * 3
     assert_one_job(runs)
@@ -166,7 +167,7 @@ def test_cancel_covers_all_remaining_independent_actions_in_one_job(lab, count):
     for n in range(2, count + 1):
         ir["actions"].append({**ir["actions"][0], "id": f"a{n}"})
     def cancelled(req, *args):
-        assert runner.cancel_execution(SID) == {"cancelled": True}
+        assert runner.cancel_execution(SID) == r2.CANCELLED
         return {"returncode": 125, "stdout": "", "stderr": ""}, None
     transport.side_effect = cancelled
     runs = service.execute(SID)
@@ -220,7 +221,7 @@ def test_completed_newer_job_cannot_hide_an_older_still_running_job_from_cancel(
     transport.side_effect = interleaved
     service.execute(SID, ["a1"])
     assert active == ["running"]
-    assert cancels == [{"cancelled": True}], cancels
+    assert cancels == [r2.CANCELLED], cancels
 
 
 SECRET = "round3-synthetic-credential-N627"
