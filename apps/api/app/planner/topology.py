@@ -11,6 +11,7 @@ from cr_contracts import iter_errors
 
 from app.cti.missing import is_attacker_role, is_communication_description, literal_external_destinations
 from app.planner.catalogue import component_by_id
+from app.planner.synthetic_data import IDENTITY_DATASET, PII_DATASET, SEED_TABLES
 
 
 def connections_digest(plan: dict[str, Any]) -> str:
@@ -302,7 +303,42 @@ def _required_services(services: list[dict[str, Any]], actions: list[dict[str, A
     return services if len(services) == 1 else []
 
 
+def _segmentation_expectations(hosts: list[dict[str, Any]], connections: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Paths that must stay closed: an attacker-origin host must NOT reach an internal-only
+    host's service port unless a connection was explicitly opened. Module 8 probes each of
+    these and fails the report if any connects.
+    """
+    verify_blocked: list[dict[str, Any]] = []
+    allowed = {(c["from_host"], c["to_host"], c.get("port")) for c in connections}
+    for source in hosts:
+        if "external" not in source.get("networks", []) and not _is_attacker({"role": source.get("role", "")}):
+            continue
+        for dest in hosts:
+            if dest["id"] == source["id"]:
+                continue
+            if "external" in dest.get("networks", []):
+                continue  # dest is itself exposed; segmentation is about internal-only hosts
+            # Only assert a block where network isolation actually enforces it: hosts that
+            # share a network are mutually reachable on every port (Docker does not filter
+            # per-port between containers on the same network), so claiming such a pair is
+            # "blocked" would be false. The connection/access rules are declarative intent;
+            # real same-network micro-segmentation is a documented limitation, not verified here.
+            if set(source.get("networks", [])) & set(dest.get("networks", [])):
+                continue
+            for svc in dest.get("services", []):
+                port = svc.get("port")
+                if (source["id"], dest["id"], port) in allowed:
+                    continue
+                verify_blocked.append({
+                    "from_host": source["id"], "to_host": dest["id"], "port": port,
+                    "protocol": svc.get("protocol", "tcp"),
+                    "reason": f"{source['id']} shares no network with internal service {dest['id']}:{port} and must not reach it.",
+                })
+    return verify_blocked
+
+
 def build_environment_plan(ir: dict[str, Any]) -> dict[str, Any]:
+    """The faithful plan: only what the IR states, plus the attacker scaffold. Never composes."""
     hosts = [copy.deepcopy(host) for host in ir.get("hosts", []) if host.get("id")]
     seen = {_host_id(host["id"]) for host in hosts}
     hosts_by_id = {_host_id(host["id"]): host for host in hosts}
@@ -588,36 +624,7 @@ def build_environment_plan(ir: dict[str, Any]) -> dict[str, Any]:
     if any("external" in host["networks"] for host in environment_hosts):
         network_plan.append({"id": "external", "segment": "external", "internal": False})
 
-    # Segmentation expectations: an attacker-origin host must NOT reach an internal-only
-    # host's service port unless a connection was explicitly opened above. Module 8 probes
-    # each of these and fails the report if any connects.
-    verify_blocked: list[dict[str, Any]] = []
-    allowed = {(c["from_host"], c["to_host"], c.get("port")) for c in connections}
-    hosts_by_eid = {h["id"]: h for h in environment_hosts}
-    for source in environment_hosts:
-        if "external" not in source.get("networks", []) and not _is_attacker({"role": source.get("role", "")}):
-            continue
-        for dest in environment_hosts:
-            if dest["id"] == source["id"]:
-                continue
-            if "external" in dest.get("networks", []):
-                continue  # dest is itself exposed; segmentation is about internal-only hosts
-            # Only assert a block where network isolation actually enforces it: hosts that
-            # share a network are mutually reachable on every port (Docker does not filter
-            # per-port between containers on the same network), so claiming such a pair is
-            # "blocked" would be false. The connection/access rules are declarative intent;
-            # real same-network micro-segmentation is a documented limitation, not verified here.
-            if set(source.get("networks", [])) & set(dest.get("networks", [])):
-                continue
-            for svc in dest.get("services", []):
-                port = svc.get("port")
-                if (source["id"], dest["id"], port) in allowed:
-                    continue
-                verify_blocked.append({
-                    "from_host": source["id"], "to_host": dest["id"], "port": port,
-                    "protocol": svc.get("protocol", "tcp"),
-                    "reason": f"{source['id']} shares no network with internal service {dest['id']}:{port} and must not reach it.",
-                })
+    verify_blocked = _segmentation_expectations(environment_hosts, connections)
 
     plan: dict[str, Any] = {
         "hosts": environment_hosts,
@@ -640,9 +647,235 @@ def build_environment_plan(ir: dict[str, Any]) -> dict[str, Any]:
     return plan
 
 
-def attach_environment_plan(ir: dict[str, Any]) -> dict[str, Any]:
+# --------------------------------------------------------------------------- composition
+# The extractor and build_environment_plan stay faithful to the source. The pass below adds
+# the supporting infrastructure a deployable application target implies. Everything it adds
+# is tagged COMPOSED: a third tier beside supported/inferred, never an extracted fact.
+COMPOSED = "composed"
+COMPOSING_MODES = frozenset({"training", "kali-lab"})
+PLAN_MODES = COMPOSING_MODES | {"analysis"}
+
+_APP_SOFTWARE = frozenset({"nginx", "httpd", "tomcat", "wordpress", "struts2", "solr"})
+_DATABASE_SOFTWARE = frozenset({"postgres", "mysql", "mariadb"})
+_PII_RE = re.compile(
+    r"\bPII\b|\bpersonally[- ]identifiable\b|\bpersonal (?:data|information|details|records?)\b|"
+    r"\bsocial security numbers?\b|\bSSNs?\b|"
+    r"\b(?:customer|consumer|patient|medical|health|citizen|employee|member) (?:data|records?|information)\b|"
+    r"\b(?:credit|payment) card (?:data|numbers?|information)\b|個資|個人資料|身[分份]證(?:字號|號碼)|客戶資料|病歷", re.IGNORECASE)
+_AUTH_RE = re.compile(
+    r"\b(?:login|log-in|sign-in) (?:page|portal|form|service)\b|\bsingle sign-on\b|\bSSO\b|"
+    r"\bauthentication (?:service|portal|system|bypass|form)\b|\b(?:user|customer|member) accounts?\b|"
+    r"登入(?:頁|入口|系統|服務)|會員系統|身[分份]驗證", re.IGNORECASE)
+_NEGATED_BEFORE_RE = re.compile(r"\b(?:no|not|never|without|neither|nor)\b|n't\b|沒有|並未|未曾|無", re.IGNORECASE)
+_NEGATED_AFTER_RE = re.compile(r"^[^,;，；]{0,40}?\b(?:not|never)\b|^[^,;，；]{0,20}(?:並未|未被|沒有)", re.IGNORECASE)
+_IDENTITY_ROLE_RE = re.compile(r"active directory|domain controller|\bldap\b|\bidentity\b|網域控制", re.IGNORECASE)
+_DATA_STORE_RE = re.compile(r"\bdatabases?\b|\bdb\b|\bdata store\b|資料庫", re.IGNORECASE)
+_EXFIL_TECHNIQUES = ("T1041", "T1048", "T1567", "T1020", "T1213", "T1005")
+_EXFIL_TACTICS = frozenset({"exfiltration", "ta0010", "collection", "ta0009"})
+
+
+def _states(pattern: re.Pattern[str], text: str) -> str | None:
+    """The first term the text affirms; a term its own clause negates does not count."""
+    for clause in _source_clauses(text):
+        for match in pattern.finditer(clause):
+            if (_NEGATED_BEFORE_RE.search(clause[max(0, match.start() - 40):match.start()])
+                    or _NEGATED_AFTER_RE.search(clause[match.end():])):
+                continue
+            return match.group(0)
+    return None
+
+
+def _item_text(item: dict[str, Any]) -> str:
+    return "\n".join(str(item[key]) for key in ("name", "role", "description") if item.get(key))
+
+
+def _usable(items: Any) -> list[dict[str, Any]]:
+    return [item for item in items or [] if isinstance(item, dict)
+            and (item.get("source") == "user" or item.get("epistemic_status") not in {"absent", "insufficient"})]
+
+
+def _pii_signal(ir: dict[str, Any]) -> str | None:
+    """The source wording that says personal data is involved, or None."""
+    texts = [_item_text(item) for key in ("actions", "hosts", "services", "assets") for item in _usable(ir.get(key))]
+    texts += [str(item.get("quote") or "") for item in ir.get("evidence", []) or []
+              if isinstance(item, dict) and item.get("quote_verified") is True]
+    texts += [str(item.get("text") or "") for item in ir.get("supplements", []) or []
+              if isinstance(item, dict) and item.get("source") == "user"]
+    return next((term for term in (_states(_PII_RE, text) for text in texts) if term), None)
+
+
+def _auth_signal(ir: dict[str, Any], host_id: str) -> str | None:
+    """Wording tied to this one application that says it has its own accounts or login."""
+    items = [host for host in _usable(ir.get("hosts")) if _host_id(host.get("id")) == host_id]
+    for key, ref in (("services", "host_ref"), ("actions", "target_host_ref")):
+        items += [item for item in _usable(ir.get(key)) if item.get(ref) and _host_id(item[ref]) == host_id]
+    return next((term for term in (_states(_AUTH_RE, _item_text(item)) for item in items) if term), None)
+
+
+def _deployed_software(host: dict[str, Any]) -> str | None:
+    if host.get("deployable") is False or host.get("component_mode") != "real" or host.get("runtime") == "vm":
+        return None
+    return (component_by_id(host.get("image_hint")) or {}).get("software")
+
+
+def _path_between(connections: list[dict[str, Any]], sources: list[str], goal: str) -> list[str]:
+    """Shortest host path over the plan's allowed connections; empty when there is none."""
+    queue, seen = [[source] for source in sources], set(sources)
+    while queue:
+        path = queue.pop(0)
+        if path[-1] == goal:
+            return path
+        for connection in connections:
+            following = connection["to_host"]
+            if connection["from_host"] == path[-1] and following not in seen:
+                seen.add(following)
+                queue.append([*path, following])
+    return []
+
+
+def compose_environment_plan(ir: dict[str, Any], base_plan: dict[str, Any], *, mode: str = "training") -> dict[str, Any]:
+    """Add the internal infrastructure implied by the plan's deployable application target.
+
+    Strictly additive: hosts, services and connections from ``base_plan`` are not altered
+    (an internal database it already deploys may gain a labelled synthetic ``seed_data``).
+    Composed hosts sit only on the internal network, so they get no host port and no egress.
+    ``mode="analysis"`` returns the faithful plan unchanged.
+    """
+    if mode not in PLAN_MODES:
+        raise ValueError(f"unknown plan mode {mode!r}; expected one of {sorted(PLAN_MODES)}")
+    plan = copy.deepcopy(base_plan)
+    if mode not in COMPOSING_MODES:
+        return plan
+
+    hosts, connections = plan["hosts"], plan.setdefault("connections", [])
+    rules = plan.setdefault("access_rules", [{"from": "*", "to": "*", "action": "deny"}])
+    notes: list[str] = []
+    composed_ids: list[str] = []
+    pii = _pii_signal(ir)
+
+    apps = [host for host in hosts if _deployed_software(host) in _APP_SOFTWARE and host.get("services")]
+    primary = next((host for host in apps if "external" in host.get("networks", [])), apps[0] if apps else None)
+    if primary is None:
+        if pii:
+            plan.setdefault("notes", []).append(
+                "Personal data is involved, but no application target can be deployed, so no supporting "
+                "infrastructure was composed. Supply a deployable service for the application first.")
+        return plan
+
+    def add_host(name: str, role: str, component_id: str, rationale: str, **extra: Any) -> dict[str, Any]:
+        taken = {host["id"] for host in hosts} | {_host_id(host.get("id")) for host in ir.get("hosts", []) or []}
+        host_id, serial = name, 2
+        while host_id in taken:
+            host_id, serial = f"{name}_{serial}", serial + 1
+        component = component_by_id(component_id) or {}
+        port = component["default_ports"][0]
+        host = {"id": host_id, "role": role, "networks": ["scenario-internal"], "image_hint": component_id,
+                "runtime": "container", "component_mode": "real", "epistemic_status": COMPOSED, "rationale": rationale,
+                "services": [{"name": component["name"], "port": int(port["port"]),
+                              "protocol": str(port.get("protocol", "tcp")), "epistemic_status": COMPOSED,
+                              "rationale": rationale}], **extra}
+        hosts.append(host)
+        composed_ids.append(host_id)
+        notes.append(f"Composed host {host_id} ({component['name']}) is lab scaffolding, not a fact from the source: {rationale}")
+        return host
+
+    def connect(source: dict[str, Any], dest: dict[str, Any], rationale: str) -> None:
+        port = dest["services"][0]["port"]
+        if any(c["from_host"] == source["id"] and c["to_host"] == dest["id"] and c.get("port") == port for c in connections):
+            return
+        if dest["id"] not in composed_ids and _dependency_awaits_user(ir, source["id"], dest["id"]):
+            notes.append(f"No path from {source['id']} to {dest['id']} was composed: the source's dependency between "
+                         "them still needs confirmation.")
+            return
+        connections.append({"from_host": source["id"], "to_host": dest["id"], "port": port, "protocol": "tcp",
+                            "reason": f"Composed: {rationale}", "epistemic_status": COMPOSED, "rationale": rationale})
+        rules.append({"from": source["id"], "to": dest["id"], "port": port, "action": "allow",
+                      "epistemic_status": COMPOSED})
+
+    def internal_databases(software: Any) -> list[dict[str, Any]]:
+        return [host for host in hosts if host is not primary and _deployed_software(host) in software
+                and "external" not in host.get("networks", []) and host.get("services")
+                and set(host.get("networks", [])) & set(primary["networks"])]
+
+    # 1. A backing service without which the application image cannot work at all.
+    wired: list[dict[str, Any]] = []
+    for rule in (component_by_id(primary.get("image_hint")) or {}).get("wiring", []):
+        if not rule.get("required"):
+            continue
+        backing = next(iter(internal_databases(set(rule["software"]))), None)
+        rationale = f"{primary['id']} runs software that cannot work without a {' or '.join(rule['software'])} database."
+        if backing is None:
+            backing = add_host("composed_app_db", "internal application database", f"oss-{rule['software'][0]}", rationale)
+        connect(primary, backing, rationale)
+        wired.append(backing)
+
+    # 2. Personal data has to live somewhere: an internal database the application uses.
+    if pii:
+        rationale = f"the source says personal data is involved ({pii!r}), so {primary['id']} needs a store that holds it."
+        existing = internal_databases(_DATABASE_SOFTWARE)
+        store = next((host for host in wired if host in existing), existing[0] if existing else None)
+        if store is None:
+            described = [host["id"] for host in hosts if host.get("deployable") is False
+                         and any(_DATA_STORE_RE.search(text) or _PII_RE.search(text)
+                                 for text in [str(host.get("role", "")), *(str(s.get("name")) for s in host.get("services", []))])]
+            extra = {"stands_in_for": described} if described else {}
+            store = add_host("composed_pii_db", "internal database containing synthetic PII", "oss-postgres", rationale, **extra)
+        connect(primary, store, rationale)
+        store["seed_data"] = {"dataset": PII_DATASET, "synthetic": True, "epistemic_status": COMPOSED,
+                              "rationale": "Invented records so that the objective has data to reach; no real person is described."}
+        notes.append(f"Host {store['id']} is seeded with synthetic personal data only ({PII_DATASET}).")
+
+        attackers = [host["id"] for host in hosts if _is_attacker(host)]
+        path = _path_between(connections, attackers, store["id"])
+        related = [str(action["id"]) for action in _usable(ir.get("actions")) if action.get("id") and (
+            str(action.get("attack_technique") or action.get("technique_id") or "").upper().startswith(_EXFIL_TECHNIQUES)
+            or str(action.get("attack_tactic") or action.get("tactic_id") or "").casefold() in _EXFIL_TACTICS
+            or _states(_PII_RE, _item_text(action)))]
+        plan["objectives"] = [{
+            "id": "composed-exfil-pii", "kind": "exfiltration", "target_host": store["id"],
+            "target_port": store["services"][0]["port"], "target_data": SEED_TABLES[PII_DATASET],
+            "description": f"Reach {store['id']} through {primary['id']} and read the synthetic personal data.",
+            "path": path, "reachable": bool(path), "related_actions": related,
+            "epistemic_status": COMPOSED, "rationale": rationale}]
+        if not path:
+            notes.append(f"The exfiltration objective is not reachable: no allowed path leads from an attacker host to {store['id']}.")
+
+    # 3. An application with its own accounts keeps them in an internal store.
+    auth = _auth_signal(ir, primary["id"])
+    known = [f"{host.get('name', '')} {host.get('role', '')}" for host in ir.get("hosts", []) or [] if isinstance(host, dict)]
+    if auth and not wired and not any(_IDENTITY_ROLE_RE.search(text) for text in known):
+        rationale = f"the source describes accounts or a login on {primary['id']} ({auth!r}), so it needs an account store."
+        accounts = add_host("composed_identity_db", "internal account store", "oss-postgres", rationale,
+                            seed_data={"dataset": IDENTITY_DATASET, "synthetic": True, "epistemic_status": COMPOSED,
+                                       "rationale": "Invented accounts without credentials."})
+        connect(primary, accounts, rationale)
+
+    blocked = [{**entry, "epistemic_status": COMPOSED} for entry in _segmentation_expectations(hosts, connections)
+               if entry["to_host"] in composed_ids]
+    if blocked:
+        plan["verify_blocked"] = [*plan.get("verify_blocked", []), *blocked]
+    if notes:
+        plan["notes"] = list(dict.fromkeys([*plan.get("notes", []), *notes]))
+    errors = iter_errors("environment-plan", plan)
+    if errors:
+        raise ValueError(f"Composed environment_plan failed validation: {errors}")
+    return plan
+
+
+def _dependency_awaits_user(ir: dict[str, Any], source_id: str, dest_id: str) -> bool:
+    """True when the IR has an unconfirmed dependency between two hosts: the user decides that path."""
+    targets = {action.get("id"): _host_id(action["target_host_ref"]) for action in ir.get("actions", []) or []
+               if action.get("target_host_ref")}
+    return any(relation.get("kind") == "dependency" and relation.get("confirmed", False) is not True
+               and targets.get(relation.get("from_action")) == source_id
+               and targets.get(relation.get("to_action")) == dest_id
+               for relation in ir.get("relations", []) or [])
+
+
+def attach_environment_plan(ir: dict[str, Any], *, mode: str = "training") -> dict[str, Any]:
+    """Attach the plan. Training and kali-lab scenarios are completed; analysis stays source-only."""
     result = copy.deepcopy(ir)
-    plan = build_environment_plan(result)
+    plan = compose_environment_plan(result, build_environment_plan(result), mode=mode)
     result["environment_plan"] = plan
     errors = iter_errors("scenario-ir", result)
     if errors:
