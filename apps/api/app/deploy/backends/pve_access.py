@@ -885,6 +885,13 @@ def kali_net0_value(settings: KaliLabSettings) -> str:
     return f"virtio,bridge={settings.bridge},firewall=1"
 
 
+def disable_ipv6_command(iface: str) -> list[str]:
+    """Drops a link-local address the kernel already created. Defense in depth: root on Kali can undo it."""
+    if not _IFACE_RE.fullmatch(iface or "") or iface == "lo":
+        raise AccessError("invalid guest interface name")
+    return ["/usr/sbin/sysctl", "-w", f"net/ipv6/conf/{iface}/disable_ipv6=1"]
+
+
 def ensure_kali_schema(connection: sqlite3.Connection) -> None:
     connection.execute(
         "CREATE TABLE IF NOT EXISTS pve_kali_labs ("
@@ -978,11 +985,12 @@ def kali_nic_errors(config: Mapping[str, Any], settings: KaliLabSettings) -> lis
 
 
 def render_netplan(iface: str, ip: str) -> str:
-    """Static /30 address only: no gateway, no routes, and nothing that could learn a default route."""
+    """Static /30 address only: no gateway, no routes, no IPv6, nothing that could learn a default route."""
     if not _IFACE_RE.fullmatch(iface or "") or iface == "lo":
         raise AccessError("invalid guest interface name")
     return ("network:\n  version: 2\n  ethernets:\n"
             f"    {iface}:\n      dhcp4: false\n      dhcp6: false\n      accept-ra: false\n"
+            "      link-local: []\n"
             f"      addresses: [\"{ipaddress.IPv4Address(ip)}/30\"]\n")
 
 
@@ -1011,13 +1019,12 @@ def guest_network_errors(addr: Mapping[str, Any], route4: Mapping[str, Any], rou
             errors.append(f"guest has an {label} default route (or it is unreadable)")
     try:
         rows = json.loads(addr.get("stdout") or "") if int(addr.get("exitcode", 1)) == 0 else []
-        assigned = [[(info.get("local"), info.get("prefixlen")) for info in row.get("addr_info", [])
-                     if info.get("family") == "inet"]
+        assigned = [[(info.get("local"), info.get("prefixlen")) for info in row.get("addr_info", [])]
                     for row in rows if mac and str(row.get("address", "")).lower() == mac.lower()]
     except (AttributeError, TypeError, ValueError):
         assigned = []
     if assigned != [[(ip, 30)]]:
-        errors.append("guest interface does not hold exactly the lab's static /30 address")
+        errors.append("guest interface must hold exactly the lab's static /30 address and no IPv6 address")
     return errors
 
 

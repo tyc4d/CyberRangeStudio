@@ -46,6 +46,9 @@ class Farm(PveClient):
         self.tasks, self.pids = {}, {}
         self.bridge = {"iface": "vmbr991", "type": "bridge", "bridge_ports": ""}
         self.default_route: set[int] = set()
+        self.ipv6: set[int] = set()
+        self.external: dict[str, dict[int, dict]] = {"qemu": {501: {"net0": "virtio=A,bridge=vmbr0"}}, "lxc": {}}
+        self.permissions = {"/vms": {"VM.Audit": 1}}
         self.fail_clone_of: dict[int, int] = {}
         self.fail_delete: set[int] = set()
         self.fail_compose = False
@@ -85,6 +88,16 @@ class Farm(PveClient):
         if path == "/api2/json/nodes/pve4-bbf/network":
             return [{"iface": "vmbr990", "type": "bridge", "method": "manual", "method6": "manual",
                      "bridge_ports": ""}, dict(self.bridge)]
+        if path == "/api2/json/access/permissions":
+            return self.permissions
+        listing = re.fullmatch(r"/api2/json/nodes/pve4-bbf/(qemu|lxc)", path)
+        if listing:
+            own = list(self.vms) if listing[1] == "qemu" else []
+            return [{"vmid": v} for v in own + list(self.external[listing[1]])]
+        outside = re.fullmatch(r"/api2/json/nodes/pve4-bbf/(qemu|lxc)/(\d+)/config", path)
+        if outside and int(outside[2]) in self.external[outside[1]]:
+            assert method == "GET"
+            return dict(self.external[outside[1]][int(outside[2])])
         if path == "/api2/json/cluster/nextid":
             if params["vmid"] in self.vms:
                 raise PveError("HTTP 400: VM already exists")
@@ -145,6 +158,8 @@ class Farm(PveClient):
             address = netplan["network"]["ethernets"]["ens18"]["addresses"][0] if netplan else None
             info = [{"family": "inet", "local": address.split("/")[0], "prefixlen": int(address.split("/")[1])}] \
                 if address else []
+            if vmid in self.ipv6:
+                info.append({"family": "inet6", "local": "fe80::1", "prefixlen": 64})
             return 0, [{"ifname": "lo", "address": "00:00:00:00:00:00"},
                        {"ifname": "ens18", "address": mac, "addr_info": info}]
         if command[:2] == ["/usr/bin/docker", "compose"]:
@@ -323,8 +338,10 @@ def test_client_guard_accepts_only_the_exact_nic_and_network_file(lab):
     good_file = {"file": pve_access.NETPLAN_GUEST, "content": pve_access.render_netplan("ens18", "10.66.0.1")}
     with pytest.raises(PveError):
         farm._guard("PUT", config, {}, good_nic)                                # no ownership proof
-    with pytest.raises(PveError):
+    farm._owner_proof = vmid                                                    # what request_owned grants
+    with pytest.raises(PveError, match="kali-lab identity"):
         farm._guard("POST", write, {}, good_file)
+    farm._lab_netplan_proof = (vmid, good_file["content"])
     farm._lab_nic_proof = farm._config_proof = farm._owner_proof = vmid
     farm._guard("PUT", config, {}, good_nic)
     farm._guard("POST", write, {}, good_file)
@@ -336,8 +353,10 @@ def test_client_guard_accepts_only_the_exact_nic_and_network_file(lab):
     gateway = good_file["content"] + "      gateway4: 10.66.0.2\n"
     for content in (gateway, good_file["content"].replace("10.66.0.1", "192.168.16.9"),
                     good_file["content"].replace("dhcp4: false", "dhcp4: true"), "x", None):
+        farm._lab_netplan_proof = (vmid, content)
         with pytest.raises(PveError):
             farm._guard("POST", write, {}, {**good_file, "content": content})
+    farm._lab_netplan_proof = (vmid, good_file["content"])
     farm.kali = KaliLabSettings(enabled=False)
     for method, path, data in (("PUT", config, good_nic), ("POST", write, good_file),
                                ("POST", f"{Q}/900001/clone", {"newid": 900110, "name": "cr-pending-x-abcdef123456",
@@ -357,12 +376,82 @@ def test_templates_are_never_written(lab):
             farm._guard(method, f"{Q}/900001{suffix}", {}, data)
 
 
-def test_an_analysis_worker_can_never_receive_a_lab_nic(lab):
+def test_an_analysis_worker_can_never_receive_a_lab_nic_or_network_file(lab):
     backend, farm = lab
     vmid = backend.up(SCN, compose())["vmid"]
     backend._kali_settings()
-    with pytest.raises(PveError, match="kali-lab VM"):
-        farm.configure_lab_nic(vmid, scenario_id=SCN, host_id="worker", backend_instance="codex-20261115")
+    owner = dict(scenario_id=SCN, host_id="worker", backend_instance="codex-20261115")
+    for write in (lambda: farm.configure_lab_nic(vmid, lab_nonce="0" * 32, **owner),
+                  lambda: farm.write_lab_netplan(vmid, lab_nonce="0" * 32, iface="ens18", **owner)):
+        with pytest.raises(PveError, match="kali-lab VM"):
+            write()
+    with pytest.raises(PveError, match="kali-lab identity"):
+        farm.request_owned("POST", f"{Q}/{vmid}/agent/file-write", **owner, data={
+            "file": pve_access.NETPLAN_GUEST, "content": pve_access.render_netplan("ens18", "10.66.0.1")})
+    assert pve_access.NETPLAN_GUEST not in farm.vms[vmid]["files"]
+
+
+def test_the_network_file_needs_this_labs_nonce(lab):
+    backend, farm = lab
+    vmid = up(backend)["vmid"]
+    with pytest.raises(PveError, match="lab nonce"):
+        farm.write_lab_netplan(vmid, scenario_id=SCN, host_id=KALI_HOST, backend_instance="codex-20261115",
+                               lab_nonce="0" * 32, iface="ens18")
+
+
+@pytest.mark.parametrize("kind, vmid", [("qemu", 2002), ("lxc", 300), ("qemu", 900002)])
+def test_an_exit_node_that_appears_after_deploy_stops_the_terminal(lab, kind, vmid):
+    backend, farm = lab
+    result = up(backend)
+    run = lambda: backend.guest_exec(SCN, vmid=result["vmid"], host_id=KALI_HOST, command=["/bin/sh", "-lc", "id"])
+    farm.external[kind][vmid] = {"net0": "virtio=A,bridge=vmbr991"}
+    assert run()["stdout"] == "ran"                                 # single-homed: no way out through it
+    farm.external[kind][vmid]["net1"] = "virtio=B,bridge=vmbr0"
+    count = len([e for e in farm.execs if e[1][0] == "/bin/sh"])
+    with pytest.raises(ProxmoxBackendError, match="isolation"):
+        run()
+    assert len([e for e in farm.execs if e[1][0] == "/bin/sh"]) == count
+    report = backend.isolation_report(SCN, vmid=result["vmid"], host_id=KALI_HOST)
+    assert any(f"VM {vmid} connects vmbr991" in detail for detail in report["details"])
+    assert backend.down_kali_lab(SCN, host_id=LAB)["ok"]            # teardown still works
+
+
+@pytest.mark.parametrize("permissions", [{}, {"/vms": {"VM.Audit": 0}}, {"/vms": {"VM.Clone": 1}},
+                                         {"/vms": {"VM.Audit": 1}, "/vms/501": {"VM.Console": 1}}])
+def test_a_token_that_cannot_see_every_vm_is_not_proof(lab, permissions):
+    backend, farm = lab
+    result = up(backend)
+    farm.permissions = permissions
+    with pytest.raises(ProxmoxBackendError, match="isolation"):
+        backend.guest_exec(SCN, vmid=result["vmid"], host_id=KALI_HOST, command=["/bin/true"])
+    refused = up(backend, "lab-s2")
+    assert not refused["ok"] and "VM.Audit" in refused["error"] and len(workers(farm)) == 2
+
+
+def test_guests_outside_the_pool_are_read_only_and_only_in_kali_mode(lab):
+    backend, farm = lab
+    path = f"{Q}/501/config"
+    with pytest.raises(PveError):
+        farm._guard("GET", path, {"current": 1}, {})
+    up(backend)
+    farm._guard("GET", path, {"current": 1}, {})
+    farm._owner_proof = farm._config_proof = farm._lab_nic_proof = 501
+    for method, suffix, data in (("PUT", "/config", {"net0": "virtio,bridge=vmbr991,firewall=1"}),
+                                 ("POST", "/status/shutdown", {}), ("POST", "/agent/exec", {"command": ["id"]})):
+        with pytest.raises(PveError):
+            farm._guard(method, f"{Q}/501{suffix}", {}, data)
+
+
+def test_ipv6_is_disabled_and_checked(lab):
+    backend, farm = lab
+    result = up(backend)
+    for vmid in (result["vmid"], result["target_vmid"]):
+        assert (vmid, ["/usr/sbin/sysctl", "-w", "net/ipv6/conf/ens18/disable_ipv6=1"]) in farm.execs
+        netplan = yaml.safe_load(farm.vms[vmid]["files"][pve_access.NETPLAN_GUEST])["network"]["ethernets"]["ens18"]
+        assert netplan["link-local"] == [] and netplan["accept-ra"] is False and netplan["dhcp6"] is False
+    farm.ipv6 = {900102, 900103}
+    refused = up(backend, "lab-s2")
+    assert not refused["ok"] and "IPv6" in refused["error"] and len(workers(farm)) == 2
 
 
 def test_a_default_route_fails_the_deploy_and_later_the_terminal(lab):
@@ -444,6 +533,44 @@ def test_subnets_are_distinct_and_teardown_frees_both_vms_and_the_subnet(lab):
     assert backend.down_kali_lab(SCN, host_id=LAB)["ok"]                            # idempotent
     backend._kali = KALI
     assert up(backend, "lab-s4")["subnet"] == "10.66.0.0/30"                        # reused only after release
+
+
+def drop_reservation(backend, host_id, vmid):
+    with _placement_lock(backend.settings.reservation_db) as db:
+        proxmox._clear_reservation(db, scenario_id=SCN, host_id=host_id, vmid=vmid)
+
+
+@pytest.mark.parametrize("host, key", [(KALI_HOST, "vmid"), (TARGET_HOST, "target_vmid")])
+def test_teardown_removes_a_live_vm_whose_reservation_row_is_missing(lab, host, key):
+    backend, farm = lab
+    result = up(backend)
+    drop_reservation(backend, host, result[key])
+    outcome = backend.down_kali_lab(SCN, host_id=LAB)
+    assert outcome["ok"] and workers(farm) == [] and durable(backend) == ([], [])
+
+
+@pytest.mark.parametrize("damage", ["owner", "identity", "delete", "left_pool"])
+def test_teardown_never_reports_success_while_an_unreserved_vm_is_alive(lab, damage):
+    backend, farm = lab
+    result = up(backend)
+    kali = result["vmid"]
+    drop_reservation(backend, KALI_HOST, kali)
+    config = farm.vms[kali]["config"]
+    if damage == "owner":
+        config["description"] = json.dumps({**json.loads(config["description"]), "reservation_owner": "0" * 32})
+    elif damage == "identity":
+        config.update(description="", tags="")
+    elif damage == "delete":
+        farm.fail_delete = {kali}
+    else:
+        answer = farm.answer
+        farm.answer = lambda method, path, *rest: (
+            {"members": [{"vmid": v} for v in farm.vms if v != kali]}
+            if path == "/api2/json/pools/cr-range" else answer(method, path, *rest))
+    outcome = backend.down_kali_lab(SCN, host_id=LAB)
+    assert not outcome["ok"] and not outcome["subnet_released"] and outcome["state"] == "uncertain"
+    assert workers(farm) == [kali]
+    assert [item["subnet"] for item in durable(backend)[1]] == ["10.66.0.0/30"]
 
 
 def test_partial_teardown_keeps_the_subnet_reserved(lab):
