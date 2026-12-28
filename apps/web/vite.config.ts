@@ -27,6 +27,9 @@ export default defineConfig({
   ...(process.env.CR_VITE_CACHE_DIR ? { cacheDir: process.env.CR_VITE_CACHE_DIR } : {}),
   server: {
     host: "0.0.0.0",
+    // Demo-only: expose through a tunnel by listing its host(s) in CR_VITE_ALLOWED_HOSTS
+    // (comma-separated; a leading dot matches all subdomains, e.g. ".ngrok-free.app").
+    ...(process.env.CR_VITE_ALLOWED_HOSTS ? { allowedHosts: process.env.CR_VITE_ALLOWED_HOSTS.split(",").map((h) => h.trim()).filter(Boolean) } : {}),
     port: 5173,
     ...(process.env.CR_VITE_NO_HMR ? { hmr: false } : {}),
     proxy: { "/api": { target: process.env.CR_API_URL ?? "http://0.0.0.0:8077", changeOrigin: true } },

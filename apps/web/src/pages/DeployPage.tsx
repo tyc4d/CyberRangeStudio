@@ -8,7 +8,7 @@ import { useScenario } from "../lib/scenario";
 import { ApiNotice, Busy, DataView, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGate } from "../components/ui";
 import { PlacementPanel } from "./PlacementPanel";
 import { getLocale, live, t, type MsgKey } from "../i18n";
-import type { EnvHost, EnvNetwork } from "@contracts";
+import type { EnvConnection, EnvHost, EnvNetwork } from "@contracts";
 
 const POLL_MS = 5000;
 
@@ -185,6 +185,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
   // Host name for a compose service id, from the approved plan. The gateway is not in the plan: it is platform plumbing.
   const planHosts: EnvHost[] = (ir.environment_plan as any)?.hosts ?? [];
   const planNetworks: EnvNetwork[] = (ir.environment_plan as any)?.networks ?? [];
+  const planConnections: EnvConnection[] = (ir.environment_plan as any)?.connections ?? [];
   const roleOf = (svc: string): string | undefined => planHosts.find((h) => h.id === svc)?.role;
   // Ports of the running deployment: the newest successful "up" in the audit trail (the up response carries the same list).
   const lastUp = rawRecords.find((r) => r.action === "up");
@@ -243,6 +244,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
       <PlacementPanel
         hosts={planHosts}
         networks={planNetworks}
+        connections={planConnections}
         containers={Array.isArray(containers) ? containers : []}
         target={placementTarget}
         actual={placementActual}
