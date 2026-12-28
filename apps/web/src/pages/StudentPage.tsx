@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useAuth } from "../lib/auth";
-import { api, type ApiError, type FlagResult, type LabView } from "../lib/api";
+import { api, type ApiError, type Difficulty, type FlagResult, type LabBrief, type LabTarget, type LabView } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
 import { ApiNotice, Busy, Empty, Notice, PageHead } from "../components/ui";
 import { getLocale, joinList, useT, type MsgKey } from "../i18n";
 
 // The student's own lab: start it, run commands in it from the in-browser terminal, stop it.
+// The mission briefing, attack box and target cards come from a separate request; the lab works without them.
 // Phase 5: the flag box below the lab panel submits the flag for the student's assigned exercise.
 
 const POLL_MS = 4000;
@@ -52,7 +53,7 @@ const TERM_MAX_COMMAND = 4096;    // same limit as the server
 interface TermEntry { id: number; command: string; stdout: string; stderr: string; exitcode: number | null; error?: string }
 
 /** In-browser terminal: each command runs in the student's own lab through the server. */
-function Terminal({ enabled }: { enabled: boolean }) {
+function Terminal({ enabled, kali }: { enabled: boolean; kali: boolean }) {
   const t = useT();
   const [entries, setEntries] = useState<TermEntry[]>([]);
   const [value, setValue] = useState("");
@@ -97,7 +98,7 @@ function Terminal({ enabled }: { enabled: boolean }) {
   return (
     <div className="lab-term" data-testid="lab-terminal">
       <div className="lab-term-head">
-        <h3 className="lab-step">{t("lab.term.title")}</h3>
+        <h3 className="lab-step">{kali ? `${t("brief.attacker")} · ${t("lab.term.title")}` : t("lab.term.title")}</h3>
         {entries.length > 0 && (
           <button type="button" className="small" onClick={() => setEntries([])}>{t("lab.term.clear")}</button>
         )}
@@ -132,7 +133,113 @@ function Terminal({ enabled }: { enabled: boolean }) {
   );
 }
 
-function ReadyPanel({ lab, onStop, stopping }: { lab: LabView; onStop: () => void; stopping: boolean }) {
+function DifficultyBadge({ level }: { level: Difficulty }) {
+  const t = useT();
+  const cls = { easy: "approved", medium: "pending", hard: "insufficient" }[level] ?? "";
+  return <span className={`badge ${cls}`}>{t(`flag.difficulty.${level}` as MsgKey)}</span>;
+}
+
+const PROSE = { margin: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere" } as const;
+const MACHINE_NAME = { marginRight: "auto", minWidth: 0, overflowWrap: "anywhere", fontSize: 15, color: "var(--text)" } as const;
+const TARGET_PILL: Record<LabTarget["status"], string> = { provisioning: "status-PARTIAL", up: "status-PASS", down: "status-FAIL" };
+
+/** Scenario story and objective. The text comes from the API and is shown as received. */
+function BriefingCard({ briefing }: { briefing: LabBrief["briefing"] }) {
+  const t = useT();
+  return (
+    <section className="card lab-card" data-testid="lab-briefing">
+      <div className="flag-head">
+        <h2>{t("brief.title")}</h2>
+        {briefing && <DifficultyBadge level={briefing.difficulty} />}
+      </div>
+      {briefing ? (
+        <>
+          <strong style={PROSE}>{briefing.title}</strong>
+          <h3 className="lab-step">{t("brief.scenario")}</h3>
+          <p style={PROSE}>{briefing.scenario}</p>
+          <h3 className="lab-step">{t("brief.objective")}</h3>
+          <p style={PROSE}>{briefing.objective}</p>
+        </>
+      ) : <Empty>{t("brief.none")}</Empty>}
+    </section>
+  );
+}
+
+function AttackerCard({ attacker, ready }: { attacker: LabBrief["attacker"]; ready: boolean }) {
+  const t = useT();
+  return (
+    <div className="card lab-card" style={{ alignContent: "start" }} data-testid="lab-attacker">
+      <div className="flag-head">
+        <h3 style={MACHINE_NAME}>{t("brief.attacker")}</h3>
+        <span className={`pill ${ready ? "status-PASS" : "status-NOT_TESTED"}`}>{t(ready ? "brief.attackerReady" : "brief.attackerWaiting")}</span>
+      </div>
+      {attacker.label && <div className="mono" style={PROSE}>{attacker.label}</div>}
+      <p style={PROSE}>{t("brief.attackerAccess")}</p>
+      {attacker.note && <p className="muted" style={PROSE}>{attacker.note}</p>}
+    </div>
+  );
+}
+
+function TargetCard({ target }: { target: LabTarget }) {
+  const t = useT();
+  return (
+    <div className="card lab-card" style={{ alignContent: "start" }} data-testid="lab-target">
+      <div className="flag-head">
+        <h3 style={MACHINE_NAME}>{target.name}</h3>
+        {target.difficulty && <DifficultyBadge level={target.difficulty} />}
+        <span className={`pill ${TARGET_PILL[target.status] ?? "status-NOT_TESTED"}`}>{t(`brief.status.${target.status}` as MsgKey)}</span>
+      </div>
+      <p className="muted" style={PROSE}>{target.role}</p>
+      <dl className="kv">
+        <dt>{t("brief.ip")}</dt>
+        <dd>{target.ip ? <strong className="mono">{target.ip}</strong> : <span className="muted">{t("brief.ipNone")}</span>}</dd>
+      </dl>
+      {target.ports.length ? (
+        <table className="tbl" aria-label={`${target.name} · ${t("brief.ports")}`}>
+          <thead><tr><th>{t("brief.port")}</th><th>{t("brief.proto")}</th><th>{t("brief.service")}</th></tr></thead>
+          <tbody>
+            {target.ports.map((p) => (
+              <tr key={`${p.proto}-${p.port}`}>
+                <td className="mono">{p.port}</td>
+                <td className="mono">{p.proto}</td>
+                <td style={{ overflowWrap: "anywhere" }}>{p.service}{p.version && <div className="muted">{p.version}</div>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : <p className="muted" style={PROSE}>{t("brief.portsNone")}</p>}
+    </div>
+  );
+}
+
+/** The student's attack box next to the machines it can attack. */
+function Machines({ brief, ready }: { brief: LabBrief; ready: boolean }) {
+  const t = useT();
+  return (
+    <section aria-label={t("brief.machines")}>
+      <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))" }}>
+        <AttackerCard attacker={brief.attacker} ready={ready} />
+        {brief.targets.map((x) => <TargetCard key={x.id} target={x} />)}
+        {brief.targets.length === 0 && <div className="card"><Empty>{t("brief.noTargets")}</Empty></div>}
+      </div>
+    </section>
+  );
+}
+
+/** Kill-chain steps. Closed by default, because they give away the solution. */
+function Hints({ hints }: { hints: NonNullable<LabBrief["hints"]> }) {
+  const t = useT();
+  return (
+    <details className="card deploy-more" data-testid="lab-hints">
+      <summary>{t("brief.hints")} <span className="muted">{t("brief.hintsNote")}</span></summary>
+      <ol style={{ paddingLeft: 24 }}>
+        {[...hints].sort((a, b) => a.step - b.step).map((h, i) => <li key={i} value={h.step} style={PROSE}>{h.text}</li>)}
+      </ol>
+    </details>
+  );
+}
+
+function ReadyPanel({ lab, brief, onStop, stopping }: { lab: LabView; brief: LabBrief | null; onStop: () => void; stopping: boolean }) {
   const t = useT();
   const targets = lab.target_hint?.targets ?? [];
   return (
@@ -140,10 +247,15 @@ function ReadyPanel({ lab, onStop, stopping }: { lab: LabView; onStop: () => voi
       <h2>{t("lab.ready.title")}</h2>
       <p className="muted">{t("lab.ready.expires", { time: fmtTime(lab.expires_at) })}</p>
 
-      <Terminal enabled={lab.terminal_ready === true && !stopping} />
+      <Terminal enabled={lab.terminal_ready === true && !stopping} kali={brief?.attacker.kind === "kali"} />
 
-      <h3 className="lab-step">{t("lab.step.targets")}</h3>
-      <p>{targets.length ? t("lab.targets", { list: joinList(targets) }) : t("lab.targetsNone")}</p>
+      {/* The target cards replace this line when the brief has targets. */}
+      {!brief?.targets.length && (
+        <>
+          <h3 className="lab-step">{t("lab.step.targets")}</h3>
+          <p>{targets.length ? t("lab.targets", { list: joinList(targets) }) : t("lab.targetsNone")}</p>
+        </>
+      )}
 
       <div className="row lab-actions">
         <button className="danger" onClick={onStop} disabled={stopping}>{t("lab.stop")}</button>
@@ -210,6 +322,7 @@ export function StudentPage() {
   const t = useT();
   const { user } = useAuth();
   const lab = useLoad(() => api.student.lab(), []);
+  const briefLoad = useLoad(() => api.student.getLabBrief(), []);
   const start = useAction(() => api.student.start());
   const stop = useAction(() => api.student.stop());
   const view = lab.data;
@@ -221,6 +334,25 @@ export function StudentPage() {
     const id = setInterval(() => void lab.reload(true), POLL_MS);
     return () => clearInterval(id);
   }, [state]); // eslint-disable-line
+
+  // After a failed refresh the last brief can be out of date (old IPs or status), so do not show it.
+  const brief = briefLoad.error ? null : briefLoad.data;
+
+  // Target IPs and status change with the lab. The first known state needs no refresh: the brief loads on mount.
+  const lastState = useRef(state);
+  useEffect(() => {
+    const changed = lastState.current !== undefined && lastState.current !== state;
+    lastState.current = state;
+    if (changed) void briefLoad.reload(true);
+  }, [state]); // eslint-disable-line
+
+  // A target can still be starting after the lab is ready.
+  const targetsStarting = state === "ready" && !!brief?.targets.some((x) => x.status === "provisioning");
+  useEffect(() => {
+    if (!targetsStarting) return;
+    const id = setInterval(() => void briefLoad.reload(true), POLL_MS);
+    return () => clearInterval(id);
+  }, [targetsStarting]); // eslint-disable-line
 
   const onStart = async () => { const v = await start.run(); if (v) lab.setData(v); };
   const onStop = async () => {
@@ -272,8 +404,11 @@ export function StudentPage() {
       </Notice>
     );
   } else if (state === "ready") {
-    body = <ReadyPanel lab={view} onStop={() => void onStop()} stopping={stop.busy} />;
+    body = <ReadyPanel lab={view} brief={brief} onStop={() => void onStop()} stopping={stop.busy} />;
   }
+
+  const ready = state === "ready";
+  const machines = brief && <Machines brief={brief} ready={ready && view?.terminal_ready === true && !stop.busy} />;
 
   return (
     <div className="page student-page">
@@ -281,7 +416,19 @@ export function StudentPage() {
       <ApiNotice error={lab.error} what={t("lab.what")} onRetry={() => void lab.reload()} />
       <ActionError error={start.error} what={t("lab.start")} />
       <ActionError error={stop.error} what={t("lab.stop")} />
+      {brief ? <BriefingCard briefing={brief.briefing} />
+        : briefLoad.loading ? <div className="card"><Busy label={t("brief.loading")} /></div>
+        : (
+          <div className="row muted" data-testid="lab-brief-unavailable">
+            <span>{t("brief.unavailable")}</span>
+            <button type="button" className="small" onClick={() => void briefLoad.reload()}>{t("brief.retry")}</button>
+          </div>
+        )}
+      {/* Ready: target addresses go above the terminal. Before that, the start button comes first. */}
+      {ready && machines}
       {body}
+      {!ready && machines}
+      {brief?.hints?.length ? <Hints hints={brief.hints} /> : null}
       {/* Phase 5: flag box (exercise catalog + scoring). */}
       <section className="lab-flag-slot" data-slot="flag"><FlagBox /></section>
     </div>

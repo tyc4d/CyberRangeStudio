@@ -203,6 +203,20 @@ export interface Exercise {
 export interface ExerciseScore { attempts: number; solved: boolean; solved_at?: number | null; last_attempt_at?: number | null }
 export interface MyExercise extends ExerciseScore { scenario_id: string; title: string; difficulty: Difficulty; description: string }
 export interface FlagResult { scenario_id: string; correct: boolean; solved: boolean; attempts: number; solved_at?: number | null }
+
+/* ---------- student lab briefing (GET /api/student/lab/brief): mission, attack machine and targets ---------- */
+export type LabPort = { port: number; proto: "tcp" | "udp"; service: string; version?: string };
+export type LabTarget = {
+  id: string; name: string; role: string; ip: string | null;
+  ports: LabPort[]; difficulty?: Difficulty; status: "provisioning" | "up" | "down";
+};
+export type LabBrief = {
+  briefing: { title: string; scenario: string; objective: string; difficulty: Difficulty } | null;
+  attacker: { kind: "kali"; label: string; access: "web-terminal"; note: string };
+  targets: LabTarget[];
+  hints?: { step: number; text: string }[];
+};
+
 export interface ExerciseMarker { proof_id: string; validated: boolean; objective_reached: boolean }
 export interface ProgressRow extends ExerciseScore {
   student_id: number; username: string; scenario_id: string; title: string; difficulty: Difficulty; assigned_at?: number;
@@ -215,6 +229,7 @@ export const api = {
   // student-platform labs: a student acts only on their own lab.
   student: {
     lab: () => req<LabView>("/api/student/lab"),
+    getLabBrief: () => req<LabBrief>("/api/student/lab/brief"),
     start: () => post<LabView>("/api/student/lab/start"),
     stop: () => post<LabView>("/api/student/lab/stop"),
     exec: (command: string) => post<ExecResult>("/api/student/lab/exec", { command }),
