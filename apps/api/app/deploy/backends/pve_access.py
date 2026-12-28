@@ -810,3 +810,307 @@ def compose_errors(compose_document: Mapping[str, Any], scenario_id: str, ip: st
             errors.append(f"target service {name} publishes a port")
         errors.extend(target_privilege_errors(name, service))
     return errors
+
+
+# =========================================================================== kali-lab mode (two VMs per lab)
+#
+#   student --in-browser terminal (QGA)--> Kali VM (.1) ---- vmbr991 /30 ---- Target VM (.2)
+#
+# Separate from the SSH training mode above: no bastion, no keys, no per-VM firewall rules. The guarantee is
+# EGRESS isolation: vmbr991 has no uplink and no host address, each VM has exactly one NIC on it, and no
+# guest has a default route. Cross-lab filtering on the shared bridge is out of scope (owner decision).
+
+KALI_LAB_MODE = "kali-lab"
+KALI_BRIDGE = "vmbr991"
+KALI_TEMPLATE_VMID = 900001
+KALI_TEMPLATE_NAME = "cr-kali-template"
+KALI_TEMPLATE_TAGS = frozenset({"cyberrange", "cr-template", "cr-role-kali", "cr-inst-codex-20261115"})
+ROLE_ATTACKER, ROLE_TARGET = "attacker", "target"
+NETPLAN_GUEST = "/etc/netplan/50-cloud-init.yaml"
+PUBLISH_PREFIX = "cr-pub-"
+MAX_TARGET_PORTS = 32
+_KALI_SPACE = ipaddress.IPv4Network("10.0.0.0/8")
+_SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+@dataclass(frozen=True)
+class KaliLabSettings:
+    enabled: bool
+    template_vmid: int = KALI_TEMPLATE_VMID
+    bridge: str = KALI_BRIDGE
+    subnet_base: str = "10.66.0.0/16"
+    # The SSH training mode puts a LAN-connected bastion on the same bridge; the two never coexist.
+    training_enabled: bool = False
+
+    @classmethod
+    def from_env(cls) -> "KaliLabSettings":
+        try:
+            template = int(os.getenv("CR_PVE_KALI_TEMPLATE_VMID", str(KALI_TEMPLATE_VMID)))
+        except ValueError:
+            template = -1       # refused by validate()
+        return cls(enabled=os.getenv("CR_PVE_KALI_ENABLED", "").strip().lower() == "true",
+                   template_vmid=template,
+                   bridge=os.getenv("CR_PVE_ACCESS_BRIDGE") or KALI_BRIDGE,
+                   subnet_base=os.getenv("CR_PVE_KALI_SUBNET_BASE") or "10.66.0.0/16",
+                   training_enabled=os.getenv("CR_PVE_TRAINING_ENABLED", "").strip().lower() == "true")
+
+    @property
+    def network(self) -> ipaddress.IPv4Network:
+        return ipaddress.IPv4Network(self.subnet_base, strict=True)
+
+    def validate(self) -> None:
+        if not self.enabled:
+            raise AccessError("kali-lab deploy mode is disabled (CR_PVE_KALI_ENABLED is not true)")
+        if self.training_enabled:
+            raise AccessError("kali-lab mode cannot share the access bridge with the SSH training mode; "
+                              "unset CR_PVE_TRAINING_ENABLED")
+        if self.bridge != KALI_BRIDGE:
+            raise AccessError(f"CR_PVE_ACCESS_BRIDGE must be {KALI_BRIDGE} for kali-lab mode")
+        if self.template_vmid != KALI_TEMPLATE_VMID:
+            raise AccessError(f"CR_PVE_KALI_TEMPLATE_VMID must be {KALI_TEMPLATE_VMID}")
+        try:
+            network = self.network
+        except ValueError:
+            raise AccessError("CR_PVE_KALI_SUBNET_BASE is not a valid IPv4 network") from None
+        if not network.subnet_of(_KALI_SPACE) or not 16 <= network.prefixlen <= 30:
+            raise AccessError("CR_PVE_KALI_SUBNET_BASE must be a /16 to /30 network inside 10.0.0.0/8")
+
+
+def kali_vm_host_ids(lab_host_id: str) -> dict[str, str]:
+    """Each VM of a lab holds its own durable reservation, under its own host id."""
+    return {ROLE_ATTACKER: f"{lab_host_id}-kali", ROLE_TARGET: f"{lab_host_id}-target"}
+
+
+def kali_net0_value(settings: KaliLabSettings) -> str:
+    return f"virtio,bridge={settings.bridge},firewall=1"
+
+
+def ensure_kali_schema(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS pve_kali_labs ("
+        "scenario_id TEXT NOT NULL, host_id TEXT NOT NULL, lab_nonce TEXT NOT NULL, "
+        "subnet TEXT NOT NULL UNIQUE, "
+        "kali_vmid INTEGER NOT NULL UNIQUE CHECK(kali_vmid BETWEEN 900100 AND 900999), "
+        "target_vmid INTEGER NOT NULL UNIQUE CHECK(target_vmid BETWEEN 900100 AND 900999), "
+        "ports_json TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('creating','active','deleting')), "
+        "updated_at TEXT NOT NULL, PRIMARY KEY(scenario_id, host_id), CHECK(kali_vmid <> target_vmid))")
+
+
+def kali_labs(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pve_kali_labs'").fetchone() is None:
+        return []
+    keys = ("scenario_id", "host_id", "lab_nonce", "subnet", "kali_vmid", "target_vmid", "ports_json", "state")
+    labs = []
+    for row in connection.execute(f"SELECT {', '.join(keys)} FROM pve_kali_labs ORDER BY kali_vmid").fetchall():
+        lab = dict(zip(keys, row))
+        hosts = list(ipaddress.IPv4Network(lab["subnet"]).hosts())
+        lab.update(kali_ip=str(hosts[0]), target_ip=str(hosts[1]), ports=json.loads(lab.pop("ports_json")))
+        labs.append(lab)
+    return labs
+
+
+def kali_lab(connection: sqlite3.Connection, scenario_id: str, host_id: str) -> dict[str, Any] | None:
+    return next((lab for lab in kali_labs(connection)
+                 if lab["scenario_id"] == scenario_id and lab["host_id"] == host_id), None)
+
+
+def allocate_kali_lab(connection: sqlite3.Connection, settings: KaliLabSettings, *, scenario_id: str, host_id: str,
+                      lab_nonce: str, kali_vmid: int, target_vmid: int, ports: list[dict[str, Any]],
+                      farm_used: set[str] | frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Durably reserve the first free /30 and both VMIDs. ``farm_used`` holds addresses seen on live VMs of
+    any API instance. The /30 stays taken until free_kali_lab, i.e. until both VMs are proven gone."""
+    ensure_kali_schema(connection)
+    taken = {lab["subnet"] for lab in kali_labs(connection)}
+    used = {ipaddress.IPv4Address(ip) for ip in farm_used}
+    subnet = next((net for net in settings.network.subnets(new_prefix=30)
+                   if str(net) not in taken and not any(ip in net for ip in used)), None)
+    if subnet is None:
+        raise AccessError("kali-lab subnet pool is exhausted")
+    try:
+        connection.execute(
+            "INSERT INTO pve_kali_labs(scenario_id, host_id, lab_nonce, subnet, kali_vmid, target_vmid, ports_json, "
+            "state, updated_at) VALUES(?,?,?,?,?,?,?,'creating',?)",
+            (scenario_id, host_id, lab_nonce, str(subnet), kali_vmid, target_vmid,
+             json.dumps(ports, sort_keys=True), datetime.now(timezone.utc).isoformat()))
+    except sqlite3.IntegrityError:
+        raise AccessError("this lab, one of its VMIDs, or its subnet is already reserved") from None
+    _commit(connection)
+    return kali_lab(connection, scenario_id, host_id)
+
+
+def set_kali_lab_state(connection: sqlite3.Connection, scenario_id: str, host_id: str, state: str) -> None:
+    connection.execute("UPDATE pve_kali_labs SET state=?, updated_at=? WHERE scenario_id=? AND host_id=?",
+                       (state, datetime.now(timezone.utc).isoformat(), scenario_id, host_id))
+    _commit(connection)
+
+
+def free_kali_lab(connection: sqlite3.Connection, scenario_id: str, host_id: str) -> None:
+    """Release the /30. Refused while either VM still holds a durable worker reservation."""
+    lab = kali_lab(connection, scenario_id, host_id)
+    if lab is None:
+        return
+    if connection.execute("SELECT 1 FROM pve_worker_reservations WHERE vmid IN (?,?) OR (scenario_id=? AND host_id IN (?,?))",
+                          (lab["kali_vmid"], lab["target_vmid"], scenario_id,
+                           *kali_vm_host_ids(host_id).values())).fetchone():
+        raise AccessError("a lab VM is still reserved; the /30 is retained")
+    connection.execute("DELETE FROM pve_kali_labs WHERE scenario_id=? AND host_id=?", (scenario_id, host_id))
+    _commit(connection)
+
+
+def kali_nic_errors(config: Mapping[str, Any], settings: KaliLabSettings) -> list[str]:
+    """PVE-config proof for one lab VM: exactly one virtio NIC on vmbr991, firewall=1, no gateway or DHCP."""
+    nics = {key: value for key, value in config.items() if re.fullmatch(r"net\d+", str(key)) and value}
+    if set(nics) != {"net0"}:
+        return [f"lab VM must have exactly one NIC (net0); found {sorted(nics) or 'none'}"]
+    errors: list[str] = []
+    net = parse_net(str(nics["net0"]))
+    if (net.get("model") != "virtio" or net.get("bridge") != KALI_BRIDGE or settings.bridge != KALI_BRIDGE
+            or net.get("firewall") != "1"):
+        errors.append(f"net0 must be virtio on {KALI_BRIDGE} with firewall=1")
+    if not re.fullmatch(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}", net.get("macaddr", "")):
+        errors.append("net0 has no valid MAC address")
+    if set(net) - {"model", "macaddr", "bridge", "firewall"}:
+        errors.append("net0 carries unexpected options")
+    for key, value in config.items():
+        if re.fullmatch(r"ipconfig\d+", str(key)) and value and re.search(r"gw6?=|dhcp|auto", str(value)):
+            errors.append(f"{key} must not configure a gateway or DHCP")
+    return errors
+
+
+def render_netplan(iface: str, ip: str) -> str:
+    """Static /30 address only: no gateway, no routes, and nothing that could learn a default route."""
+    if not _IFACE_RE.fullmatch(iface or "") or iface == "lo":
+        raise AccessError("invalid guest interface name")
+    return ("network:\n  version: 2\n  ethernets:\n"
+            f"    {iface}:\n      dhcp4: false\n      dhcp6: false\n      accept-ra: false\n"
+            f"      addresses: [\"{ipaddress.IPv4Address(ip)}/30\"]\n")
+
+
+def netplan_allowed(content: Any, settings: KaliLabSettings) -> bool:
+    """True only for exactly what render_netplan produces, with a usable /30 host of the lab pool."""
+    try:
+        [(iface, body)] = yaml.safe_load(content)["network"]["ethernets"].items()
+        [address] = body["addresses"]
+        interface = ipaddress.IPv4Interface(address)
+        return (interface.ip in settings.network and interface.ip in set(interface.network.hosts())
+                and content == render_netplan(iface, str(interface.ip)))
+    except (AccessError, AttributeError, KeyError, TypeError, ValueError, yaml.YAMLError):
+        return False
+
+
+def guest_network_errors(addr: Mapping[str, Any], route4: Mapping[str, Any], route6: Mapping[str, Any],
+                         mac: str, ip: str) -> list[str]:
+    """Guest proof from `ip -j addr show` and `ip -j -4/-6 route show default`."""
+    errors: list[str] = []
+    for label, result in (("IPv4", route4), ("IPv6", route6)):
+        try:
+            routes = json.loads(result.get("stdout") or "[]") if int(result.get("exitcode", 1)) == 0 else None
+        except (TypeError, ValueError):
+            routes = None
+        if routes != []:
+            errors.append(f"guest has an {label} default route (or it is unreadable)")
+    try:
+        rows = json.loads(addr.get("stdout") or "") if int(addr.get("exitcode", 1)) == 0 else []
+        assigned = [[(info.get("local"), info.get("prefixlen")) for info in row.get("addr_info", [])
+                     if info.get("family") == "inet"]
+                    for row in rows if mac and str(row.get("address", "")).lower() == mac.lower()]
+    except (AttributeError, TypeError, ValueError):
+        assigned = []
+    if assigned != [[(ip, 30)]]:
+        errors.append("guest interface does not hold exactly the lab's static /30 address")
+    return errors
+
+
+def validate_target_ports(ports: Any, services: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """[{service, port, published, protocol}]: which container ports the Target publishes on its lab address."""
+    if not isinstance(ports, list) or not 1 <= len(ports) <= MAX_TARGET_PORTS:
+        raise AccessError(f"kali-lab mode needs 1-{MAX_TARGET_PORTS} target ports")
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+    for item in ports:
+        if not isinstance(item, Mapping) or set(item) != {"service", "port", "published", "protocol"}:
+            raise AccessError("target port entry is invalid")
+        numbers = (item["port"], item["published"])
+        if (item["service"] not in services or item["protocol"] not in {"tcp", "udp"}
+                or any(isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 65535 for n in numbers)):
+            raise AccessError("target port entry names an unknown service, protocol or port")
+        if (item["published"], item["protocol"]) in seen:
+            raise AccessError("target ports publish the same port twice")
+        seen.add((item["published"], item["protocol"]))
+        result.append(dict(item))
+    return result
+
+
+def publish_network(service: str) -> str:
+    return f"{PUBLISH_PREFIX}{service}"
+
+
+def _publish_options() -> dict[str, str]:
+    return {MASQ_OPT: "false"}
+
+
+def kali_target_compose(parsed: Mapping[str, Any], scenario_id: str, ip: str,
+                        ports: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+    """Publish the chosen ports on the Target's lab address only.
+
+    Docker cannot publish from an internal network, so each published service also joins its OWN
+    non-masquerading bridge. The networks are separate, so publishing never links two targets.
+    """
+    document = json.loads(json.dumps(parsed))
+    services, networks = document["services"], document["networks"]
+    ports = validate_target_ports(ports, services)
+    ip = str(ipaddress.IPv4Address(ip))
+    for name, network in networks.items():
+        if str(name).startswith(PUBLISH_PREFIX):
+            raise AccessError(f"scenario may not define the reserved network {name}")
+        if network.get("internal") is not True or (network.get("driver_opts") or {}).get(ISOLATED_OPT) != "isolated":
+            raise AccessError(f"scenario network {name} is not internal + isolated")
+    for name, service in services.items():
+        problems = target_privilege_errors(name, service)
+        if service.get("ports") or problems:
+            raise AccessError("; ".join(problems) or f"scenario service {name} already publishes ports")
+    for item in ports:
+        name = item["service"]
+        if not _SERVICE_RE.fullmatch(name):
+            raise AccessError("invalid target service name")
+        service, network = services[name], publish_network(name)
+        if network not in networks:
+            networks[network] = {"name": f"cr-demo-{scenario_id}-{network}", "driver": "bridge", "internal": False,
+                                 "driver_opts": _publish_options()}
+            if isinstance(service["networks"], list):
+                service["networks"].append(network)
+            else:
+                service["networks"][network] = None
+        service.setdefault("ports", []).append(f"{ip}:{item['published']}:{item['port']}/{item['protocol']}")
+    return yaml.safe_dump(document, sort_keys=False, allow_unicode=True), document
+
+
+def kali_compose_errors(document: Any, ip: str, ports: list[dict[str, Any]]) -> list[str]:
+    """Guest `docker compose config` proof: exactly the recorded ports, bound to the lab address only."""
+    services = document.get("services") if isinstance(document, Mapping) else None
+    networks = document.get("networks") if isinstance(document, Mapping) else None
+    if not isinstance(services, Mapping) or not isinstance(networks, Mapping) or not networks:
+        return ["guest Compose configuration is unreadable"]
+    errors: list[str] = []
+    published = sorted({item["service"] for item in ports})
+    if {str(name) for name in networks if str(name).startswith(PUBLISH_PREFIX)} != {publish_network(s) for s in published}:
+        errors.append("publishing networks differ from the recorded target ports")
+    observed = []
+    for name, service in services.items():
+        if not isinstance(service, Mapping):
+            errors.append(f"target service {name} is unreadable")
+            continue
+        errors.extend(target_privilege_errors(name, service))
+        attached = service.get("networks")
+        attached = {str(n) for n in (attached if isinstance(attached, (list, dict)) else [])
+                    if str(n).startswith(PUBLISH_PREFIX)}
+        if attached != ({publish_network(name)} if name in published else set()):
+            errors.append(f"target service {name} is on an unexpected publishing network")
+        for port in service.get("ports") or []:
+            port = port if isinstance(port, Mapping) else {}
+            observed.append((name, str(port.get("host_ip")), str(port.get("published")), str(port.get("target")),
+                             str(port.get("protocol", "tcp"))))
+    expected = [(p["service"], ip, str(p["published"]), str(p["port"]), p["protocol"]) for p in ports]
+    if sorted(observed) != sorted(expected):
+        errors.append("target must publish exactly the recorded ports on its lab address")
+    return errors

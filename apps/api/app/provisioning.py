@@ -15,6 +15,9 @@ placement, isolation or teardown:
   * Teardown is ``ProxmoxBackend.down`` (verified), with ``recover_down`` as the fallback; the periodic
     sweep also runs the owner-token ``reap_orphans``.
 
+With ``CR_PVE_KALI_ENABLED=true`` new labs use the ``kali-lab`` mode instead: a Kali VM (the student's terminal)
+and a Target VM on one isolated /30. The mode is stored per lab, so a lab is always torn down the way it was built.
+
 This module's own state (``labs.db``, table ``student_labs``) records per-student ownership
 (student, scenario, vmid, reservation generation, lab nonce) and lifecycle. The access_ip, ssh_port,
 bastion_* and key_* columns are left from the earlier SSH design and are no longer written:
@@ -35,6 +38,7 @@ overlap and never race their own teardown.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import secrets
@@ -95,7 +99,15 @@ def _int_env(name: str, default: int, low: int, high: int) -> int:
 
 def max_concurrent_labs() -> int:
     from app.deploy.backends.proxmox import MAX_WORKER_VMS
-    return _int_env("CR_MAX_CONCURRENT_LABS", 3, 1, MAX_WORKER_VMS)
+    limit = MAX_WORKER_VMS // 2 if kali_labs_enabled() else MAX_WORKER_VMS     # a kali-lab holds two VMs
+    return min(limit, _int_env("CR_MAX_CONCURRENT_LABS", 3, 1, MAX_WORKER_VMS))
+
+
+KALI_LAB = "kali-lab"
+
+
+def kali_labs_enabled() -> bool:
+    return os.getenv("CR_PVE_KALI_ENABLED", "").strip().lower() == "true"
 
 
 def lab_ttl_seconds() -> int:
@@ -138,6 +150,12 @@ def service_problems() -> list[str]:
             problems.append("CR_DEPLOY_BACKEND is not 'proxmox'")
         if os.getenv("CR_PVE_MODE", "probe").strip().lower() != "live":
             problems.append("CR_PVE_MODE is not 'live'")
+    if kali_labs_enabled():
+        from app.deploy.backends.pve_access import AccessError, KaliLabSettings
+        try:
+            KaliLabSettings.from_env().validate()
+        except AccessError as exc:
+            problems.append(str(exc))
     return problems
 
 
@@ -159,6 +177,15 @@ def _conn() -> sqlite3.Connection:
             error_code TEXT, error TEXT, cleanup_attempts INTEGER NOT NULL DEFAULT 0, boot TEXT,
             created_at REAL, started_at REAL, ready_at REAL, expires_at REAL, ended_at REAL, updated_at REAL
         )""")
+    columns = {str(row[1]) for row in c.execute("PRAGMA table_info(student_labs)").fetchall()}
+    for column, definition in (("deploy_mode", "TEXT NOT NULL DEFAULT 'analysis'"), ("target_vmid", "INTEGER"),
+                               ("target_ip", "TEXT"), ("target_ports_json", "TEXT")):
+        if column not in columns:
+            try:
+                c.execute(f"ALTER TABLE student_labs ADD COLUMN {column} {definition}")
+            except sqlite3.OperationalError as exc:        # another process added it first
+                if "duplicate column" not in str(exc).lower():
+                    raise
     # Hard guarantees even if application logic were wrong: one live lab per student, and no two
     # live labs on the same VMID. (The access_ip index is from the SSH design; the column stays NULL.)
     c.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS student_labs_one_live ON student_labs(student_id) "
@@ -167,6 +194,8 @@ def _conn() -> sqlite3.Connection:
               f"WHERE vmid IS NOT NULL AND state IN ({live})")
     c.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS student_labs_live_ip ON student_labs(access_ip) "
               f"WHERE access_ip IS NOT NULL AND state IN ({live})")
+    c.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS student_labs_live_target ON student_labs(target_vmid) "
+              f"WHERE target_vmid IS NOT NULL AND state IN ({live})")
     return c
 
 
@@ -295,6 +324,40 @@ def _compose_for(scenario_id: str) -> str:
         raise LabError("not_ready", f"the lab environment is not prepared yet ({type(exc).__name__})", 409) from None
 
 
+def _is_attacker_host(host: dict[str, Any]) -> bool:
+    return "attacker" in str(host.get("role", "")).casefold()
+
+
+def _target_ports(scenario_id: str, compose: str) -> list[dict[str, Any]]:
+    """Ports the Target VM publishes to Kali: only what the approved plan lets the attacker reach.
+
+    Services the plan keeps internal are not published. All containers share the Target's one address, so a
+    second service on the same port gets the next free port from 20000."""
+    plan = (store.get(scenario_id) or {}).get("environment_plan") or {}
+    services = set((yaml.safe_load(compose) or {}).get("services") or {})
+    hosts = [h for h in plan.get("hosts") or [] if isinstance(h, dict) and h.get("id")]
+    attackers = {h["id"] for h in hosts if _is_attacker_host(h)}
+    targets = {h["id"]: h for h in hosts if h["id"] not in attackers and h["id"] in services}
+    wanted = [(c.get("to_host"), c.get("port"), c.get("protocol") or "tcp") for c in plan.get("connections") or []
+              if isinstance(c, dict) and c.get("from_host") in attackers and c.get("to_host") in targets]
+    if not wanted:
+        vantage = {n for h in hosts if h["id"] in attackers for n in h.get("networks") or []}
+        wanted = [(host_id, svc.get("port"), svc.get("protocol") or "tcp") for host_id, host in targets.items()
+                  if vantage & set(host.get("networks") or []) for svc in host.get("services") or []]
+    ports: list[dict[str, Any]] = []
+    taken: set[tuple[int, str]] = set()
+    for service, port, protocol in dict.fromkeys(wanted):
+        if isinstance(port, bool) or not isinstance(port, int):
+            continue
+        published = port if (port, protocol) not in taken else next(
+            p for p in range(20000, 65536) if (p, protocol) not in taken)
+        taken.add((published, protocol))
+        ports.append({"service": service, "port": port, "published": published, "protocol": protocol})
+    if not ports:
+        raise LabError("not_ready", "the lab has no target service that the attacker can reach", 409)
+    return ports
+
+
 _ATTACKER_SERVICE = "attacker"
 
 
@@ -336,7 +399,10 @@ def start_lab(student_id: int, scenario_id: str | None = None) -> dict[str, Any]
         log.warning("lab service unavailable: %s", "; ".join(problems))
         raise LabError("service_unavailable", "the lab service is not available", 503)
     scenario_id = _assigned_scenario(student_id, scenario_id)
-    _compose_for(scenario_id)                       # fail fast when the environment is not prepared
+    compose = _compose_for(scenario_id)             # fail fast when the environment is not prepared
+    deploy_mode = KALI_LAB if kali_labs_enabled() else "analysis"
+    if deploy_mode == KALI_LAB:
+        _target_ports(scenario_id, compose)
     now = time.time()
     lab_id = secrets.token_hex(8)
     try:
@@ -351,8 +417,9 @@ def start_lab(student_id: int, scenario_id: str | None = None) -> dict[str, Any]
                 else:
                     raise LabError("capacity_full", "all lab slots are in use; try again later", 429)
                 c.execute("INSERT INTO student_labs(lab_id, student_id, scenario_id, host_id, state, boot, "
-                          "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
-                          (lab_id, student_id, scenario_id, host_id_for(student_id), state, _BOOT, now, now))
+                          "created_at, updated_at, deploy_mode) VALUES(?,?,?,?,?,?,?,?,?)",
+                          (lab_id, student_id, scenario_id, host_id_for(student_id), state, _BOOT, now, now,
+                           deploy_mode))
     except sqlite3.IntegrityError:
         state = None                                # the partial unique index caught a concurrent start
     if state == "provisioning":
@@ -441,6 +508,69 @@ def capacity() -> dict[str, Any]:
             "queue_enabled": queue_enabled()}
 
 
+# ----------------------------------------------------------------------------- student briefing
+
+def _text(*values: Any) -> str:
+    return next((v.strip() for v in values if isinstance(v, str) and v.strip()), "")
+
+
+def lab_brief(student_id: int) -> dict[str, Any]:
+    """Briefing, attack box and targets of the caller's OWN live kali-lab, looked up by student id only.
+
+    Without a live lab the briefing is null and there are no targets. A lab in analysis mode has no Kali VM,
+    so there is no brief for it."""
+    with _Txn() as c:
+        row = _live_row(c, student_id)
+    if (row["deploy_mode"] != KALI_LAB) if row else not kali_labs_enabled():
+        raise LabError("no_brief", "this lab has no attack machine briefing", 404)
+    brief: dict[str, Any] = {
+        "briefing": None, "targets": [],
+        "attacker": {"kind": "kali", "label": "Kali Linux", "access": "web-terminal", "note": ""}}
+    if row is None:
+        return brief
+    ir = store.get(row["scenario_id"]) or {}
+    exercise = store_auth.get_exercise(row["scenario_id"]) or {}
+    actions = [a for a in ir.get("actions") or [] if isinstance(a, dict) and _text(a.get("name"))]
+    last = actions[-1] if actions else {}
+    title = _text(exercise.get("title"), ir.get("name"), row["scenario_id"])
+    brief["briefing"] = {
+        "title": title,
+        "scenario": _text(exercise.get("description"), ir.get("story"), ir.get("summary"), ir.get("description"), title),
+        "objective": _text(ir.get("objective"), last.get("description"), last.get("name"), title),
+        "difficulty": exercise.get("difficulty") or "medium"}
+    if row["target_ports_json"]:
+        ports = json.loads(row["target_ports_json"])        # what was really published
+    else:
+        try:
+            ports = _target_ports(row["scenario_id"], _compose_for(row["scenario_id"]))
+        except LabError:
+            ports = []
+    ready = row["state"] == "ready" and not row["stop_requested"]
+    status = "up" if ready else ("provisioning" if row["state"] in {"queued", "provisioning"}
+                                 and not row["stop_requested"] else "down")
+    ir_hosts = {h.get("id"): h for h in ir.get("hosts") or [] if isinstance(h, dict)}
+    versions = {s.get("name"): s.get("version") for s in ir.get("services") or [] if isinstance(s, dict)}
+    for host in (ir.get("environment_plan") or {}).get("hosts") or []:
+        mine = [p for p in ports if p["service"] == host.get("id")]
+        if not mine:
+            continue
+        names = {(s.get("port"), s.get("protocol") or "tcp"): s.get("name") for s in host.get("services") or []}
+        shown = []
+        for p in mine:
+            name = _text(names.get((p["port"], p["protocol"])))
+            # The version that really runs wins over the version the report states.
+            version = _text(host.get("deployed_version"), None if host.get("substitute_for") else versions.get(name))
+            shown.append({"port": p["published"], "proto": p["protocol"], "service": name or "unknown",
+                          **({"version": version} if version else {})})
+        brief["targets"].append({
+            "id": host["id"], "name": _text(ir_hosts.get(host["id"], {}).get("name"), host["id"]),
+            "role": _text(host.get("role")), "ip": row["target_ip"] if ready else None,
+            "ports": shown, "status": status})
+    if actions:
+        brief["hints"] = [{"step": i, "text": _text(a["name"])} for i, a in enumerate(actions, start=1)]
+    return brief
+
+
 # ----------------------------------------------------------------------------- in-browser terminal
 
 def _exec_lock(lab_id: str) -> threading.Lock:
@@ -453,11 +583,20 @@ def _clip(value: Any) -> str:
     return text if len(text) <= EXEC_MAX_OUTPUT else text[:EXEC_MAX_OUTPUT] + "\n[output truncated]\n"
 
 
+def _exec_host_id(row: dict[str, Any]) -> str:
+    host_id = host_id_for(row["student_id"])
+    if row["deploy_mode"] != KALI_LAB:
+        return host_id
+    from app.deploy.backends.pve_access import ROLE_ATTACKER, kali_vm_host_ids
+    return kali_vm_host_ids(host_id)[ROLE_ATTACKER]
+
+
 def exec_in_lab(student_id: int, command_line: str) -> dict[str, Any]:
     """Run one shell command line in the caller's OWN ready lab worker through the guest agent.
 
     Only the owning student's (scenario, vmid, host_id) is ever passed to the backend; guest_exec
-    rechecks the active reservation, worker ownership and verified zero-NIC isolation on every call.
+    rechecks the active reservation, worker ownership and verified isolation on every call. In a kali-lab
+    the recorded vmid is the Kali VM; the Target VM is never a command destination.
     """
     if not isinstance(command_line, str) or not command_line.strip():
         raise LabError("bad_command", "the command is empty", 400)
@@ -484,7 +623,7 @@ def exec_in_lab(student_id: int, command_line: str) -> dict[str, Any]:
                 raise LabError("lab_not_ready", "your lab is not ready", 409)
             try:
                 result = _backend().guest_exec(row["scenario_id"], vmid=int(row["vmid"]),
-                                               host_id=host_id_for(student_id),
+                                               host_id=_exec_host_id(current),
                                                command=["/bin/sh", "-lc", command_line], timeout=EXEC_TIMEOUT)
             except Exception as exc:
                 log.warning("lab %s terminal command failed: %s", lab_id, type(exc).__name__)
@@ -530,20 +669,24 @@ def _provision(lab_id: str) -> None:
     if row is None or row["state"] != "provisioning":
         return
     _update(lab_id, boot=_BOOT, started_at=time.time())
-    scenario_id, host_id = row["scenario_id"], row["host_id"]
+    scenario_id, host_id, kali = row["scenario_id"], row["host_id"], row["deploy_mode"] == KALI_LAB
     outcome: dict[str, Any]
     backend = None
     try:
         compose = _compose_for(scenario_id)
         digest = hashlib.sha256(compose.encode("utf-8")).hexdigest()
+        ports = _target_ports(scenario_id, compose) if kali else None
+        if ports:
+            _update(lab_id, target_ports_json=json.dumps(ports))
         with _BACKEND_LOCK:
             # Waiting for the lock can take minutes (other labs build first): re-check the stop request.
             if (_row(lab_id) or {}).get("stop_requested"):
                 raise _StoppedEarly()
             backend = _backend()
             # Default deploy mode (analysis): a zero-NIC worker. No access network, no SSH.
+            mode = {"deploy_mode": KALI_LAB, "target_ports": ports} if kali else {}
             outcome = backend.up(scenario_id, compose, host_id=host_id, attach_lab_network=False,
-                                 compose_sha256=digest)
+                                 compose_sha256=digest, **mode)
             if not isinstance(outcome, dict):
                 outcome = {"ok": False, "state": "failed", "error": "backend returned invalid data"}
             outcome.pop("access", None)      # never stored or shown, should a backend ever return one
@@ -551,12 +694,20 @@ def _provision(lab_id: str) -> None:
             if success:
                 # Same independent re-check the manager does after an analysis deploy.
                 from app.deploy import manager
-                isolation = manager._proxmox_isolation_report(scenario_id, outcome.get("vmid"), host_id,
-                                                              backend=backend)
-                if not isolation.get("isolated"):
-                    success = False
-                    outcome.update(ok=False, state="failed", isolation_failed=True,
-                                   error=isolation.get("error") or "lab isolation was not confirmed")
+                checks = [(outcome.get("vmid"), host_id)]
+                if kali:
+                    from app.deploy.backends.pve_access import ROLE_ATTACKER, ROLE_TARGET, kali_vm_host_ids
+                    vm_hosts = kali_vm_host_ids(host_id)
+                    checks = [(outcome.get("vmid"), vm_hosts[ROLE_ATTACKER]),
+                              (outcome.get("target_vmid"), vm_hosts[ROLE_TARGET])]
+                for check_vmid, check_host in checks:
+                    isolation = manager._proxmox_isolation_report(scenario_id, check_vmid, check_host,
+                                                                  backend=backend)
+                    if not isolation.get("isolated"):
+                        success = False
+                        outcome.update(ok=False, state="failed", isolation_failed=True,
+                                       error=isolation.get("error") or "lab isolation was not confirmed")
+                        break
     except _StoppedEarly:
         _finish(lab_id, "stopped")              # stopped before anything was created
         _promote_queue()
@@ -572,7 +723,7 @@ def _provision(lab_id: str) -> None:
 
     vmid = outcome.get("vmid") if isinstance(outcome.get("vmid"), int) else None
     details = {"lab_id": lab_id, "student_id": row["student_id"], "host_id": host_id, "vmid": vmid,
-               "generation_id": outcome.get("generation_id"), "deploy_mode": "analysis",
+               "generation_id": outcome.get("generation_id"), "deploy_mode": row["deploy_mode"],
                "result": {k: v for k, v in outcome.items() if k not in {"containers", "plan"}}}
     if success and vmid is None:
         success = False
@@ -582,7 +733,8 @@ def _provision(lab_id: str) -> None:
         expires = now + lab_ttl_seconds()
         try:
             _update(lab_id, state="ready", vmid=vmid, generation_id=outcome.get("generation_id"),
-                    ready_at=now, expires_at=expires)
+                    ready_at=now, expires_at=expires,
+                    **({"target_vmid": outcome["target_vmid"], "target_ip": outcome["target_ip"]} if kali else {}))
         except Exception as exc:
             # The worker runs but we could not record it: never hand it out; tear it down.
             _update(lab_id, state="stopping", vmid=vmid, stop_requested=1, stop_reason="record_failed",
@@ -602,7 +754,7 @@ def _provision(lab_id: str) -> None:
     # Failure: the backend cleans up after itself; prove nothing is left before releasing the slot.
     error = str(outcome.get("error") or outcome.get("state") or "lab deployment failed")
     _update(lab_id, error=error, error_code=_error_code(outcome))   # vmid stays in the audit record only
-    cleanup = _cleanup(scenario_id, host_id, backend)
+    cleanup = _cleanup(scenario_id, host_id, backend, deploy_mode=row["deploy_mode"])
     details["cleanup"] = cleanup
     if cleanup.get("ok"):
         _finish(lab_id, "error")
@@ -620,7 +772,7 @@ def _held_reservation(backend: Any, scenario_id: str, host_id: str) -> dict[str,
                      if h["scenario_id"] == scenario_id and h["host_id"] == host_id), None)
 
 
-def _cleanup(scenario_id: str, host_id: str, backend: Any = None) -> dict[str, Any]:
+def _cleanup(scenario_id: str, host_id: str, backend: Any = None, *, deploy_mode: str = "analysis") -> dict[str, Any]:
     """Verified teardown of whatever this lab still holds.
 
     Keyed on THIS lab's reservation (scenario_id, host_id), not on the scenario: other students may
@@ -630,6 +782,12 @@ def _cleanup(scenario_id: str, host_id: str, backend: Any = None) -> dict[str, A
     with _BACKEND_LOCK:
         try:
             backend = backend or _backend()
+            if deploy_mode == KALI_LAB:
+                # Both VMs and the /30; ok only when both VMs are proven gone.
+                result = backend.down_kali_lab(scenario_id, host_id=host_id)
+                ok = isinstance(result, dict) and result.get("ok") is True
+                return {"ok": ok, "method": "down_kali_lab",
+                        **({} if ok else {"error": (result or {}).get("error") or "teardown not confirmed"})}
             held = _held_reservation(backend, scenario_id, host_id)
         except Exception as exc:
             return {"ok": False, "error": f"backend unavailable: {type(exc).__name__}"}
@@ -681,7 +839,7 @@ def _teardown_once(lab_id: str) -> None:
     if row is None or row["state"] not in {"stopping", "teardown_failed"}:
         return
     _update(lab_id, boot=_BOOT)
-    cleanup = _cleanup(row["scenario_id"], row["host_id"])
+    cleanup = _cleanup(row["scenario_id"], row["host_id"], deploy_mode=row["deploy_mode"])
     attempts = int(row["cleanup_attempts"] or 0) + 1
     if cleanup.get("ok"):
         _update(lab_id, cleanup_attempts=attempts)

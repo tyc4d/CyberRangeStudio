@@ -31,6 +31,18 @@ class PveError(RuntimeError):
     pass
 
 
+KALI_TEMPLATE_VMID = 900001
+
+
+def template_identity_ok(description: Mapping[str, Any]) -> bool:
+    """Workers are clones of 900000. The one exception is the attacker VM of a kali-lab (clone of 900001)."""
+    template = description.get("template")
+    if template == 900000:
+        return description.get("lab_role") != "attacker"
+    return (template == KALI_TEMPLATE_VMID and description.get("deploy_mode") == "kali-lab"
+            and description.get("lab_role") == "attacker")
+
+
 def redact(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {str(key): ("[REDACTED]" if _SECRET_KEYS.search(str(key)) else redact(item))
@@ -215,7 +227,10 @@ class PveClient:
                         or re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/900[1-9]\d{2}/(?:config|status/current|agent/exec-status|snapshot(?:/deployed/config)?)", path)
                         # Read-only: the bastion (900002) is a cr-range member, so pool preflight reads it.
                         or path in {"/api2/json/nodes/pve4-bbf/qemu/900002/config",
-                                    "/api2/json/nodes/pve4-bbf/qemu/900002/status/current"}
+                                    "/api2/json/nodes/pve4-bbf/qemu/900002/status/current",
+                                    # Same for the Kali template once it joins the pool.
+                                    "/api2/json/nodes/pve4-bbf/qemu/900001/config",
+                                    "/api2/json/nodes/pve4-bbf/qemu/900001/status/current"}
                         or re.fullmatch(r"/api2/json/nodes/pve4-bbf/tasks/[^/]+/status", path)):
                     raise PveError("GET endpoint is not allowlisted")
             if params:
@@ -230,10 +245,16 @@ class PveClient:
         access = _training_access(self)
         if access is not None and _guard_training_write(self, access, method, path, data):
             return
-        if method == "POST" and re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/900000/clone", path):
+        kali = _kali_access(self)
+        if kali is not None and _guard_kali_write(self, kali, method, path, data):
+            return
+        clone = re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/(900000|900001)/clone", path)
+        if method == "POST" and clone:
+            if int(clone.group(1)) == KALI_TEMPLATE_VMID and kali is None:
+                raise PveError("the Kali template may only be cloned in kali-lab mode")
             if set(data) - {"newid", "name", "pool", "full"}:
                 raise PveError("clone parameters are not allowlisted")
-            source = 900000
+            source = int(clone.group(1))
             target = data.get("newid")
             if source in PROTECTED_VMIDS or not _worker_vmid(target) or int(target) in PROTECTED_VMIDS:
                 raise PveError("clone source/target VMID is outside the product policy")
@@ -290,7 +311,8 @@ class PveClient:
             metadata = _parse_description(data.get("description", ""))
             scenario_id = metadata.get("scenario_id")
             if (not isinstance(scenario_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", scenario_id)
-                    or data.get("name") != f"cr-{scenario_id[:20].replace('_', '-')}-worker"):
+                    or data.get("name") != f"cr-{scenario_id[:20].replace('_', '-')}-"
+                                           f"{'kali' if metadata.get('template') == KALI_TEMPLATE_VMID else 'worker'}"):
                 raise PveError("worker configuration requires a validated scenario name")
             if data.get("cores", 2) != 2 or data.get("memory", 4096) != 4096:
                 raise PveError("worker CPU and memory must match approved limits")
@@ -298,7 +320,9 @@ class PveClient:
                 raise PveError("worker ownership tags are incomplete")
             tags = set(str(data.get("tags", "")).split(";"))
             if (metadata.get("created_by") != "cyberrange" or metadata.get("role") != "worker"
-                    or metadata.get("template") != 900000 or not metadata.get("scenario_id")
+                    or not template_identity_ok(metadata)
+                    or (metadata.get("deploy_mode") == "kali-lab" and kali is None)
+                    or not metadata.get("scenario_id")
                     or not metadata.get("host_id") or not re.fullmatch(r"[a-f0-9]{12}", str(metadata.get("creation_nonce", "")))
                     or f"cr-scn-{scenario_id[:20].replace('_', '-')}" not in tags
                     or not any(tag.startswith("cr-inst-") for tag in tags)):
@@ -382,7 +406,7 @@ class PveClient:
             raise PveError("delete refused: worker ownership tags do not match")
         if (description.get("created_by") != "cyberrange" or description.get("scenario_id") != scenario_id
                 or description.get("host_id") != host_id or description.get("role") != "worker"
-                or description.get("template") != 900000
+                or not template_identity_ok(description)
                 or description.get("backend_instance") != backend_instance
                 or description.get("creation_nonce") != creation_nonce):
             raise PveError("delete refused: worker ownership description does not match")
@@ -421,6 +445,26 @@ class PveClient:
                                 purpose="attach single training access NIC")
         finally:
             self._training_nic_proof = None
+
+    def configure_lab_nic(self, vmid: int, *, scenario_id: str, host_id: str, backend_instance: str) -> Any:
+        """Attach the single vmbr991 NIC to an owned kali-lab VM that has none yet (never an analysis worker)."""
+        from app.deploy.backends import pve_access
+        kali = _kali_access(self)
+        if kali is None:
+            raise PveError("lab NIC requires enabled kali-lab settings")
+        self._verify_owned_vmid(vmid, scenario_id, host_id, backend_instance)
+        config = _response_data(self.request("GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config"))
+        if _parse_description(config.get("description", "")).get("deploy_mode") != "kali-lab":
+            raise PveError("only a kali-lab VM may receive a lab NIC")
+        if any(re.fullmatch(r"net\d+", str(key)) and value for key, value in config.items()):
+            raise PveError("lab VM already has a NIC")
+        self._lab_nic_proof = vmid
+        try:
+            return self.request("PUT", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config",
+                                data={"net0": pve_access.kali_net0_value(kali)},
+                                purpose="attach single isolated lab NIC")
+        finally:
+            self._lab_nic_proof = None
 
     def request_owned_firewall(self, method: str, vmid: int, suffix: str, *, scenario_id: str,
                                host_id: str, backend_instance: str,
@@ -512,6 +556,12 @@ class PveClient:
         inherited = _parse_description(config.get("description", ""))
         if config.get("name") != pending_name:
             raise PveError("provisional clone name changed; refusing operation")
+        if source_metadata.get("template_vmid") == KALI_TEMPLATE_VMID:
+            # The Kali template carries no build metadata; its inherited tags and description identify it.
+            if (not source_metadata.get("source_sha256")
+                    or template_fingerprint(config) != source_metadata.get("source_sha256")):
+                raise PveError("provisional clone does not match the Kali template")
+            return True
         for key in ("source_sha256", "source_commit", "host_id"):
             if not source_metadata.get(key) or inherited.get(key) != source_metadata.get(key):
                 raise PveError("provisional clone template source metadata does not match")
@@ -532,7 +582,7 @@ class PveClient:
             raise PveError("worker ownership tags do not match")
         if (description.get("created_by") != "cyberrange" or description.get("scenario_id") != scenario_id
                 or description.get("host_id") != host_id or description.get("role") != "worker"
-                or description.get("template") != 900000
+                or not template_identity_ok(description)
                 or description.get("backend_instance") != backend_instance):
             raise PveError("worker ownership description does not match")
 
@@ -598,6 +648,48 @@ class PveClient:
             raise PveError("stopped PVE clone task has no terminal exit status")
         return {"status": status, "exitstatus": exitstatus if isinstance(exitstatus, str) else None,
                 "task": match.group("task"), "id": match.group("id"), "node": match.group("node")}
+
+
+def template_fingerprint(config: Mapping[str, Any]) -> str:
+    """SHA-256 over the tags and description a clone inherits from its template."""
+    import hashlib
+    tags = sorted(filter(None, str(config.get("tags", "")).split(";")))
+    body = json.dumps([tags, str(config.get("description", "") or "").strip()])
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _kali_access(client: Any) -> Any:
+    """Enabled, validated kali-lab settings attached by the backend, else None."""
+    settings = getattr(client, "kali", None)
+    if settings is None:
+        return None
+    try:
+        settings.validate()
+    except Exception:
+        return None
+    return settings
+
+
+def _guard_kali_write(client: Any, kali: Any, method: str, path: str, data: Mapping[str, Any]) -> bool:
+    """Validate the two kali-lab-only writes fully (True), or fall through to the unchanged guard (False)."""
+    from app.deploy.backends import pve_access
+
+    match = re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/(900[1-9]\d{2})/(config|agent/file-write)", path)
+    if not match:
+        return False
+    vmid, suffix = int(match.group(1)), match.group(2)
+    if suffix == "config" and any(re.fullmatch(r"(?:net|ipconfig)\d+", str(key)) for key in data):
+        if (method != "PUT" or getattr(client, "_lab_nic_proof", None) != vmid
+                or dict(data) != {"net0": pve_access.kali_net0_value(kali)}):
+            raise PveError("lab NIC must be exactly one firewalled virtio NIC on the isolated bridge")
+        return True
+    if suffix == "agent/file-write" and data.get("file") == pve_access.NETPLAN_GUEST:
+        if method != "POST" or getattr(client, "_owner_proof", None) != vmid:
+            raise PveError("worker write requires fresh pool/tag/description ownership proof")
+        if set(data) != {"file", "content"} or not pve_access.netplan_allowed(data.get("content"), kali):
+            raise PveError("guest network file must be exactly one static lab address without a gateway")
+        return True
+    return False
 
 
 _BASTION_VMID = 900002

@@ -1,7 +1,8 @@
-"""Student lab API (student-platform Phase 4): each student's own zero-NIC lab.
+"""Student lab API (student-platform Phase 4): each student's own lab.
 
 Students: GET/POST /api/student/lab[...] act only on the caller's own lab. POST /api/student/lab/exec
-runs one command in that lab (in-browser terminal, via the guest agent; no SSH).
+runs one command in that lab (in-browser terminal, via the guest agent; no SSH); in kali-lab mode that is the
+Kali VM. GET /api/student/lab/brief describes the mission and targets of a kali-lab.
 Instructors: GET /api/instructor/labs lists every live lab.
 Exercise catalog, flags and scoring are Phase 5 and are not here.
 """
@@ -35,6 +36,16 @@ def _lab_error(exc: provisioning.LabError) -> HTTPException:
 @router.get("/lab")
 def get_lab(user: dict = Depends(require_user("student"))):
     return provisioning.lab_view(user["id"])
+
+
+@router.get("/lab/brief")
+def get_lab_brief(response: Response, user: dict = Depends(require_user("student"))):
+    """Mission briefing, attack machine and targets of the caller's own lab."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return provisioning.lab_brief(user["id"])
+    except provisioning.LabError as exc:
+        raise _lab_error(exc)
 
 
 @router.post("/lab/start")
