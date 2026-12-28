@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import base64
+import ipaddress
 import json
 import re
 import secrets
@@ -17,10 +18,10 @@ from urllib.parse import quote
 import yaml
 
 from app.deploy.pve_client import (PveClient, PveError, PveSettings, PROTECTED_VMIDS,
-                                   redact, redact_output)
+                                   redact, redact_output, template_fingerprint, template_identity_ok)
 from app.deploy.backends.probe_supervisor import PROBE_SUPERVISOR_PATH, PROBE_SUPERVISOR_SCRIPT
 from app.deploy.backends import pve_access
-from app.deploy.backends.pve_access import AccessError, AccessSettings
+from app.deploy.backends.pve_access import AccessError, AccessSettings, KaliLabSettings
 
 WORKER_MEMORY_MIB = 4096
 WORKER_VCPUS = 2
@@ -42,7 +43,8 @@ _PROBE_TERMINAL_STATES = ("cancelled", "completed", "failed")
 _SHUTDOWN_FORCE_AFTER_SECONDS = 90
 _NONCE_RE = re.compile(r"^[a-f0-9]{12}$")
 _OWNER_TOKEN_RE = re.compile(r"^[a-f0-9]{32}$")
-DEPLOY_MODES = ("analysis", "training")
+DEPLOY_MODES = ("analysis", "training", pve_access.KALI_LAB_MODE)
+_LAB_NETWORK_CHECKS = 20
 
 
 class ProxmoxBackendError(RuntimeError):
@@ -240,8 +242,9 @@ def _persist_reservation(connection: sqlite3.Connection, *, scenario_id: str,
     connection.execute("BEGIN EXCLUSIVE")
 
 
-def _recovery_identity(scenario_id: str, host_id: str, creation_nonce: str) -> dict[str, Any]:
-    return {"scenario_id": scenario_id, "host_id": host_id, "template_vmid": 900000,
+def _recovery_identity(scenario_id: str, host_id: str, creation_nonce: str,
+                       template_vmid: int = 900000) -> dict[str, Any]:
+    return {"scenario_id": scenario_id, "host_id": host_id, "template_vmid": template_vmid,
             "backend_instance": _BACKEND_INSTANCE, "creation_nonce": creation_nonce}
 
 
@@ -256,13 +259,16 @@ def _reservation_recovery_identity(held: Mapping[str, Any], scenario_id: str,
     except (TypeError, ValueError, json.JSONDecodeError):
         identity, source_metadata = None, None
     nonce = identity.get("creation_nonce") if isinstance(identity, dict) else None
+    # A reservation is for a clone of 900000 unless its source metadata names the Kali template.
+    template_vmid = (pve_access.KALI_TEMPLATE_VMID if isinstance(source_metadata, dict)
+                     and source_metadata.get("template_vmid") == pve_access.KALI_TEMPLATE_VMID else 900000)
     expected_name = (re.fullmatch(
         rf"cr-pending-{re.escape(_pve_vm_name_id(scenario_id[:16]))}-([a-f0-9]{{12}})", pending_name)
         if isinstance(pending_name, str) else None)
     if (not isinstance(identity, dict) or not isinstance(source_metadata, dict)
             or not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{12}", nonce)
             or not expected_name or expected_name.group(1) != nonce
-            or identity != _recovery_identity(scenario_id, host_id, nonce)
+            or identity != _recovery_identity(scenario_id, host_id, nonce, template_vmid)
             or not re.fullmatch(r"[a-fA-F0-9]{64}", str(source_metadata.get("source_sha256", "")))
             or not isinstance(source_metadata.get("source_commit"), str)
             or not source_metadata.get("source_commit")
@@ -462,11 +468,13 @@ class ProxmoxBackend:
     """One disposable worker VM per scenario; no host Docker fallback exists here."""
 
     def __init__(self, settings: PveSettings | None = None, *, client: PveClient | None = None,
-                 access: AccessSettings | None = None):
+                 access: AccessSettings | None = None, kali: KaliLabSettings | None = None):
         self.settings = settings or PveSettings.from_env()
         self.client = client or PveClient(self.settings)
         # Training (student SSH) settings; None means "read from env on first training use".
         self._access = access
+        # kali-lab settings; None means "read from env on first kali-lab use".
+        self._kali = kali
 
     @classmethod
     def from_env(cls) -> "ProxmoxBackend":
@@ -483,8 +491,8 @@ class ProxmoxBackend:
         return result
 
     def _clone_worker(self, vmid: int, pending_name: str,
-                      on_task: Any | None = None) -> str | None:
-        path = f"/api2/json/nodes/pve4-bbf/qemu/900000/clone"
+                      on_task: Any | None = None, *, template_vmid: int = 900000) -> str | None:
+        path = f"/api2/json/nodes/pve4-bbf/qemu/{template_vmid}/clone"
         result = self.client.request("POST", path,
                                      data={"newid": vmid, "name": pending_name, "pool": "cr-range", "full": 0},
                                      purpose="clone approved Linux worker template")
@@ -686,9 +694,19 @@ class ProxmoxBackend:
 
     def up(self, scenario_id: str, compose_yaml: str, *, host_id: str = "worker",
            attach_lab_network: bool = False, compose_sha256: str | None = None,
-           deploy_mode: str = "analysis") -> dict[str, Any]:
+           deploy_mode: str = "analysis",
+           target_ports: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         if deploy_mode not in DEPLOY_MODES:
-            raise ProxmoxBackendError("deploy_mode must be 'analysis' or 'training'")
+            raise ProxmoxBackendError("deploy_mode must be 'analysis', 'training' or 'kali-lab'")
+        if deploy_mode == pve_access.KALI_LAB_MODE:
+            if attach_lab_network:
+                raise ProxmoxBackendError("attach_lab_network is unsupported")
+            with _placement_lock(self.settings.reservation_db) as reservation_db:
+                return self._up_kali_locked(scenario_id, compose_yaml, host_id=host_id,
+                                            compose_sha256=compose_sha256, target_ports=target_ports,
+                                            reservation_db=reservation_db)
+        if target_ports is not None:
+            raise ProxmoxBackendError("target_ports is only valid in kali-lab mode")
         with _placement_lock(self.settings.reservation_db) as reservation_db:
             return self._up_locked(scenario_id, compose_yaml, host_id=host_id,
                                    attach_lab_network=attach_lab_network, compose_sha256=compose_sha256,
@@ -1174,6 +1192,9 @@ class ProxmoxBackend:
                                   "evidence": {"backend": "proxmox", "vmid": vmid}, "details": []}
         try:
             config = self._assert_owned(vmid, scenario_id, host_id)
+            if _description(config.get("description", "")).get("deploy_mode") == pve_access.KALI_LAB_MODE:
+                return self._kali_isolation_report(scenario_id, vmid=vmid, host_id=host_id,
+                                                   config=config, reservation_db=reservation_db)
             if "deploy_mode" in _description(config.get("description", "")):
                 # Only a worker this backend created in training mode carries the marker; it is
                 # judged by the stricter training topology, never by relaxing the analysis rules.
@@ -1554,6 +1575,430 @@ class ProxmoxBackend:
             details.append(str(redact(str(exc))))
             return report
 
+    # ================================================================== kali-lab mode (Kali VM + Target VM)
+    # Runs only for deploy_mode="kali-lab". Analysis workers never reach it.
+
+    def _kali_settings(self) -> KaliLabSettings:
+        kali = self._kali or KaliLabSettings.from_env()
+        try:
+            kali.validate()
+        except AccessError as exc:
+            raise ProxmoxBackendError(str(exc)) from None
+        self._kali = kali
+        # The client guard accepts the lab NIC, netplan and Kali-clone writes only while these are attached.
+        self.client.kali = kali
+        return kali
+
+    def _kali_farm_scan(self, kali: KaliLabSettings, exclude: set[int] | frozenset[int] = frozenset()) -> set[str]:
+        """Addresses live farm VMs of any API instance already use. Refuses a multi-homed VM on the lab
+        bridge: it could forward traffic out and break the egress isolation."""
+        pool = self._get("/api2/json/pools/cr-range")
+        if not isinstance(pool, Mapping) or not isinstance(pool.get("members"), list):
+            raise ProxmoxBackendError("cr-range pool membership could not be read")
+        used: set[str] = set()
+        for vmid in sorted(_pool_vmids(pool["members"]) - set(exclude)):
+            config = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config")
+            nics = [pve_access.parse_net(str(value)) for key, value in config.items()
+                    if re.fullmatch(r"net\d+", str(key)) and value]
+            if len(nics) > 1 and any(net.get("bridge") == kali.bridge for net in nics):
+                raise ProxmoxBackendError(f"VM {vmid} connects {kali.bridge} to another network; no lab can start")
+            address = _description(config.get("description", "")).get("access_ip")
+            if isinstance(address, str) and re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", address):
+                used.add(address)
+        return used
+
+    def kali_preflight(self, ready: Mapping[str, Any]) -> dict[str, Any]:
+        """Read-only checks on top of a passed preflight(): bridge, Kali template and room for TWO VMs."""
+        report: dict[str, Any] = {"ok": False, "checks": {}, "errors": []}
+        errors = report["errors"]
+        try:
+            kali = self._kali_settings()
+            bridge = self._access_bridge_report(kali)
+            report["checks"]["access_bridge"] = bridge
+            errors.extend(bridge["errors"])
+            base = f"/api2/json/nodes/pve4-bbf/qemu/{kali.template_vmid}"
+            template, status = self._get(f"{base}/config"), self._get(f"{base}/status/current")
+            checks = ready["checks"]
+            disks = {key: str(value) for key, value in template.items()
+                     if re.fullmatch(r"(?:scsi|sata|virtio|ide|efidisk|tpmstate|unused)\d+", str(key))}
+            sizes = [_disk_size_gib(value) or 0 for value in disks.values()]
+            agent = str(template.get("agent", ""))
+            for passed, message in (
+                    (kali.template_vmid in checks["pool_members"], "is not in cr-range"),
+                    (template.get("name") == pve_access.KALI_TEMPLATE_NAME, "has the wrong name"),
+                    (pve_access.KALI_TEMPLATE_TAGS <= set(str(template.get("tags", "")).split(";")),
+                     "lacks its ownership tags"),
+                    (str(template.get("template", "0")) == "1" and status.get("status") == "stopped",
+                     "is not a stopped template"),
+                    (not any(re.fullmatch(r"net\d+", str(key)) and value for key, value in template.items()),
+                     "has a NIC"),
+                    (agent == "1" or "enabled=1" in agent.split(",") or agent.split(",")[0] == "1",
+                     "has no guest agent"),
+                    (max(sizes, default=0) > 0 and all(value.startswith("local-lvm:") or value.startswith("none,")
+                                                       for value in disks.values()),
+                     "has a disk outside local-lvm or of unknown size")):
+                if not passed:
+                    errors.append(f"Kali template {kali.template_vmid} {message}")
+            if (int(checks["node_memory_free_mib"]) < self.settings.reserved_memory_mib + 2 * WORKER_MEMORY_MIB
+                    or int(checks["pool_memory_available_mib"]) < 2 * WORKER_MEMORY_MIB):
+                errors.append("not enough node or cr-range memory for two lab VMs; notify product owner")
+            if max(int(checks["worker_vmid_count"]), int(checks["running_pool_vms"])) + 2 > MAX_WORKER_VMS:
+                errors.append("cr-range runtime VM quota has no room for two lab VMs")
+            needed = self.settings.datastore_reserve_gib + WORKER_DISK_GIB + sum(sizes)
+            if int(checks["datastore_free_bytes"]) < needed * 1024**3:
+                errors.append("insufficient local-lvm space for two lab VMs; notify product owner")
+            report["template_source"] = {
+                "template_vmid": kali.template_vmid, "source_sha256": template_fingerprint(template),
+                "source_commit": f"pve-template-{kali.template_vmid}", "host_id": pve_access.KALI_TEMPLATE_NAME}
+        except (PveError, ProxmoxBackendError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            errors.append(str(redact(str(exc)))[:500])
+        report["ok"] = not errors
+        return report
+
+    def _up_kali_locked(self, scenario_id: str, compose_yaml: str, *, host_id: str, compose_sha256: str | None,
+                        target_ports: list[dict[str, Any]] | None,
+                        reservation_db: sqlite3.Connection) -> dict[str, Any]:
+        scenario_id, host_id = _safe_id(scenario_id, "scenario id"), _safe_id(host_id, "host id")
+        vm_hosts = {role: _safe_id(value, "host id")
+                    for role, value in pve_access.kali_vm_host_ids(host_id).items()}
+        kali = self._kali_settings()
+        if self.settings.mode != "live":
+            raise ProxmoxBackendError("kali-lab mode requires live Proxmox mode")
+        held = _reservations(reservation_db)
+        labs = pve_access.kali_labs(reservation_db)
+        conflict = None
+        if any(row["state"] != "active" for row in held):
+            conflict = "a durable worker reservation is not active; manual reconciliation is required"
+        elif (any(row["scenario_id"] == scenario_id and row["host_id"] in {host_id, *vm_hosts.values()} for row in held)
+              or any(lab["scenario_id"] == scenario_id and lab["host_id"] == host_id for lab in labs)):
+            conflict = "this scenario host already holds a durable reservation"
+        elif len(held) + 2 > MAX_WORKER_VMS:
+            conflict = "the approved worker VM limit has no room for two lab VMs"
+        if conflict:
+            return {"ok": False, "state": "reservation_conflict", "error": conflict}
+        if not isinstance(compose_yaml, str) or not compose_yaml:
+            raise ProxmoxBackendError("Compose document is empty")
+        if compose_sha256 and not secrets.compare_digest(
+                hashlib.sha256(compose_yaml.encode()).hexdigest(), compose_sha256):
+            raise ProxmoxBackendError("source Compose digest mismatch")
+        _, parsed = _normalize_compose(compose_yaml, scenario_id)
+        demo_files = _demo_app_files(parsed)
+        try:        # validate the whole target document before any write
+            ports = pve_access.validate_target_ports(target_ports, parsed["services"])
+            pve_access.kali_target_compose(parsed, scenario_id, "10.0.0.2", ports)
+        except AccessError as exc:
+            raise ProxmoxBackendError(str(exc)) from None
+        ready = self.preflight()
+        if not ready["ok"]:
+            return {"ok": False, "state": "preflight_failed", "preflight": ready}
+        kali_ready = self.kali_preflight(ready)
+        if not kali_ready["ok"]:
+            return {"ok": False, "state": "preflight_failed", "error": "; ".join(kali_ready["errors"]),
+                    "kali_preflight": kali_ready}
+        taken = ({row["vmid"] for row in held} | {lease["vmid"] for lease in pve_access.leases(reservation_db)}
+                 | {vmid for lab in labs for vmid in (lab["kali_vmid"], lab["target_vmid"])})
+        try:
+            farm_used = self._kali_farm_scan(kali)
+            kali_vmid = self._next_vmid(exclude=taken)
+            target_vmid = self._next_vmid(exclude=taken | {kali_vmid})
+            lab = pve_access.allocate_kali_lab(
+                reservation_db, kali, scenario_id=scenario_id, host_id=host_id, lab_nonce=secrets.token_hex(16),
+                kali_vmid=kali_vmid, target_vmid=target_vmid, ports=ports, farm_used=farm_used)
+        except (PveError, ProxmoxBackendError, AccessError) as exc:
+            return {"ok": False, "state": "failed", "error": str(redact(str(exc)))}
+        result: dict[str, Any] = {
+            "ok": False, "state": "creating", "deploy_mode": pve_access.KALI_LAB_MODE, "scenario_id": scenario_id,
+            "vmid": kali_vmid, "target_vmid": target_vmid, "subnet": lab["subnet"],
+            "kali_ip": lab["kali_ip"], "target_ip": lab["target_ip"]}
+        try:
+            compose, document = pve_access.kali_target_compose(parsed, scenario_id, lab["target_ip"], ports)
+            digest = hashlib.sha256(compose.encode()).hexdigest()
+            vms = {pve_access.ROLE_ATTACKER: (kali_vmid, lab["kali_ip"], kali_ready["template_source"]),
+                   pve_access.ROLE_TARGET: (target_vmid, lab["target_ip"], ready["checks"]["template_source"])}
+            for role, (vmid, ip, source) in vms.items():
+                self._create_lab_vm(reservation_db, kali, lab, role=role, vmid=vmid, ip=ip, source=source,
+                                    host_id=vm_hosts[role], digest=digest)
+            # Another API instance keeps its own database: re-read the farm now that our VMs name their /30.
+            network = ipaddress.IPv4Network(lab["subnet"])
+            if any(ipaddress.IPv4Address(ip) in network
+                   for ip in self._kali_farm_scan(kali, exclude={kali_vmid, target_vmid})):
+                raise ProxmoxBackendError("another API instance took the same lab subnet")
+            for role, (vmid, _, _) in vms.items():
+                self._lab_vm_owned(reservation_db, lab, vmid, vm_hosts[role])
+                self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/start", {},
+                                  scenario_id, vm_hosts[role], "start owned lab VM")
+            for role, (vmid, ip, _) in vms.items():
+                self._wait_qga(vmid, scenario_id, vm_hosts[role])
+                self._configure_lab_address(vmid, scenario_id, vm_hosts[role], ip)
+            self._start_target_compose(target_vmid, scenario_id, vm_hosts[pve_access.ROLE_TARGET],
+                                       compose, demo_files, set(document["services"]))
+            result["isolation"] = {}
+            for role, (vmid, _, _) in vms.items():
+                isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=vm_hosts[role],
+                                                  reservation_db=reservation_db)
+                result["isolation"][role] = isolation
+                if not isolation.get("checked") or not isolation.get("isolated"):
+                    raise ProxmoxBackendError(f"{role} VM isolation verification failed; deployment rejected: "
+                                              + "; ".join(isolation.get("details", [])))
+            for role, (vmid, _, _) in vms.items():
+                _persist_reservation(reservation_db, scenario_id=scenario_id, host_id=vm_hosts[role],
+                                     vmid=vmid, state="active")
+            pve_access.set_kali_lab_state(reservation_db, scenario_id, host_id, "active")
+            result.update(ok=True, state="running", compose_sha256=digest,
+                          generation_id=_reservation(reservation_db, kali_vmid)["generation_id"])
+            return result
+        except (PveError, ProxmoxBackendError, AccessError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+            # The lab was never handed out: remove whatever exists, keep the /30 unless both VMs are proven gone.
+            result.update(ok=False, state="failed", error=str(redact(str(exc))))
+            try:
+                result["cleanup"] = self._down_kali_locked(scenario_id, host_id, reservation_db)
+            except (PveError, ProxmoxBackendError, AccessError, sqlite3.Error) as cleanup_exc:
+                result["cleanup"] = {"ok": False, "error": str(redact(str(cleanup_exc)))}
+            return result
+
+    def _create_lab_vm(self, reservation_db: sqlite3.Connection, kali: KaliLabSettings, lab: Mapping[str, Any], *,
+                       role: str, vmid: int, ip: str, source: Mapping[str, Any], host_id: str, digest: str) -> None:
+        """Reserve, clone, take ownership of and wire one stopped lab VM."""
+        scenario_id = lab["scenario_id"]
+        attacker = role == pve_access.ROLE_ATTACKER
+        template = kali.template_vmid if attacker else 900000
+        nonce = secrets.token_hex(6)
+        pending_name = f"cr-pending-{_pve_vm_name_id(scenario_id[:16])}-{nonce}"
+        identity = {"scenario_id": scenario_id, "host_id": host_id, "vmid": vmid}
+        _persist_reservation(reservation_db, **identity, state="clone_requested", provisional_name=pending_name,
+                             source_metadata=source, delete_intent="not_requested",
+                             recovery_identity=_recovery_identity(scenario_id, host_id, nonce, template))
+        journal = len(self.client.records)
+        try:
+            self._clone_worker(vmid, pending_name, template_vmid=template, on_task=lambda upid: _persist_reservation(
+                reservation_db, **identity, state="cloning", clone_upid=upid))
+        except PveError:
+            sent = [entry for entry in self.client.records[journal:] if entry.get("method") == "POST"
+                    and str(entry.get("path", "")).endswith("/clone")]
+            if not sent or sent[-1].get("http_status") in {400, 401, 403}:
+                _clear_reservation(reservation_db, **identity)      # no clone task was ever created
+            raise
+        _persist_reservation(reservation_db, **identity, state="clone_complete")
+        description = json.dumps(
+            {"created_by": OWNER, "scenario_id": scenario_id, "host_id": host_id, "role": "worker",
+             "created_at": datetime.now(timezone.utc).isoformat(), "template": template, "compose_sha256": digest,
+             "backend_instance": _BACKEND_INSTANCE, "creation_nonce": nonce,
+             "reservation_owner": _reservation_owner(reservation_db), "deploy_mode": pve_access.KALI_LAB_MODE,
+             "lab_role": role, "lab_host_id": lab["host_id"], "lab_nonce": lab["lab_nonce"], "access_ip": ip},
+            sort_keys=True, separators=(",", ":"))
+        scenario_name = _pve_vm_name_id(scenario_id[:20])
+        self.client.configure_creating_clone(
+            vmid, pending_name=pending_name, source_metadata=source, creation_nonce=nonce,
+            data={"name": f"cr-{scenario_name}-{'kali' if attacker else 'worker'}",
+                  "cores": WORKER_VCPUS, "memory": WORKER_MEMORY_MIB, "description": description,
+                  "tags": f"cyberrange;cr-scn-{scenario_name};cr-role-worker;cr-inst-{_BACKEND_INSTANCE}"})
+        self._lab_vm_owned(reservation_db, lab, vmid, host_id)
+        self._await_operation(self.client.configure_lab_nic(vmid, scenario_id=scenario_id, host_id=host_id,
+                                                            backend_instance=_BACKEND_INSTANCE))
+        errors = pve_access.kali_nic_errors(self._lab_vm_owned(reservation_db, lab, vmid, host_id), kali)
+        if errors:
+            raise ProxmoxBackendError("lab network read-back failed: " + "; ".join(errors))
+
+    def _lab_vm_owned(self, reservation_db: sqlite3.Connection, lab: Mapping[str, Any], vmid: int,
+                      host_id: str) -> dict[str, Any]:
+        """Live ownership + durable reservation nonce + lab nonce for one VM of this exact lab."""
+        role = next((r for r, key in ((pve_access.ROLE_ATTACKER, "kali_vmid"), (pve_access.ROLE_TARGET, "target_vmid"))
+                     if lab[key] == vmid), None)
+        if role is None or pve_access.kali_vm_host_ids(lab["host_id"])[role] != host_id:
+            raise ProxmoxBackendError("VM does not belong to this lab")
+        config = self._assert_owned(vmid, lab["scenario_id"], host_id)
+        description = _description(config.get("description", ""))
+        held = _reservation(reservation_db, vmid)
+        if held is None or held["scenario_id"] != lab["scenario_id"] or held["host_id"] != host_id:
+            raise ProxmoxBackendError("lab VM has no matching durable reservation")
+        identity, _ = _reservation_recovery_identity(held, lab["scenario_id"], host_id)
+        expected = {"creation_nonce": identity["creation_nonce"], "template": identity["template_vmid"],
+                    "deploy_mode": pve_access.KALI_LAB_MODE, "lab_role": role, "lab_host_id": lab["host_id"],
+                    "lab_nonce": lab["lab_nonce"],
+                    "access_ip": lab["kali_ip" if role == pve_access.ROLE_ATTACKER else "target_ip"]}
+        if any(description.get(key) != value for key, value in expected.items()):
+            raise ProxmoxBackendError("lab VM does not match its durable reservation and nonces")
+        return config
+
+    def _lab_guest_addresses(self, vmid: int, scenario_id: str, host_id: str) -> dict[str, Any]:
+        return self._guest_exec(vmid, ["/usr/sbin/ip", "-j", "addr", "show"],
+                                scenario_id=scenario_id, host_id=host_id, timeout=20)
+
+    def _lab_guest_errors(self, vmid: int, config: Mapping[str, Any], scenario_id: str, host_id: str,
+                          ip: str) -> list[str]:
+        route4, route6 = (self._guest_exec(vmid, ["/usr/sbin/ip", "-j", family, "route", "show", "default"],
+                                           scenario_id=scenario_id, host_id=host_id, timeout=20)
+                          for family in ("-4", "-6"))
+        mac = pve_access.parse_net(str(config.get("net0", ""))).get("macaddr", "")
+        return pve_access.guest_network_errors(self._lab_guest_addresses(vmid, scenario_id, host_id),
+                                               route4, route6, mac, ip)
+
+    def _configure_lab_address(self, vmid: int, scenario_id: str, host_id: str, ip: str) -> None:
+        """Static /30 through netplan. The interface name is detected by net0's MAC, never assumed."""
+        config = self._assert_owned(vmid, scenario_id, host_id)
+        iface = self._guest_access_iface(vmid, config, scenario_id, host_id)
+        self.client.request_owned("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/agent/file-write",
+                                  scenario_id=scenario_id, host_id=host_id, backend_instance=_BACKEND_INSTANCE,
+                                  data={"file": pve_access.NETPLAN_GUEST,
+                                        "content": pve_access.render_netplan(iface, ip)},
+                                  purpose="write static lab address inside owned guest")
+        for command in (["/usr/bin/chmod", "0600", pve_access.NETPLAN_GUEST], ["/usr/sbin/netplan", "apply"]):
+            if int(self._guest_exec(vmid, command, scenario_id=scenario_id, host_id=host_id,
+                                    timeout=60).get("exitcode", 1)) != 0:
+                raise ProxmoxBackendError("guest lab address could not be applied")
+        errors: list[str] = []
+        for _ in range(_LAB_NETWORK_CHECKS):        # the address appears shortly after `netplan apply` returns
+            errors = self._lab_guest_errors(vmid, config, scenario_id, host_id, ip)
+            if not errors:
+                return
+            time.sleep(self.settings.task_poll_interval)
+        raise ProxmoxBackendError("guest lab network is not as required: " + "; ".join(errors))
+
+    def _start_target_compose(self, vmid: int, scenario_id: str, host_id: str, compose: str,
+                              demo_files: Mapping[str, str], services: set[str]) -> None:
+        secret = secrets.token_urlsafe(24)
+        files = {"/opt/cr-runtime/docker-compose.yml": compose,
+                 _COMPOSE_ENV_GUEST: ("CR_BIND_IP=127.0.0.1\nCR_PG_AUTH_METHOD=trust\n"
+                                      f"CR_PG_PASSWORD={secret}\nCR_DB_PASSWORD={secret}\n"), **demo_files}
+        for path, content in files.items():
+            self._guest_write(vmid, path, content, scenario_id, host_id)
+        chmod = self._guest_exec(vmid, ["/usr/bin/chmod", "0600", _COMPOSE_ENV_GUEST],
+                                 scenario_id=scenario_id, host_id=host_id, timeout=20)
+        if int(chmod.get("exitcode", 1)) != 0:
+            raise ProxmoxBackendError("could not restrict permissions on the target Compose environment file")
+        started = self._guest_exec(vmid, _compose_command(scenario_id, "up", "--detach", "--pull", "never",
+                                                          "--wait", "--wait-timeout", "240"),
+                                   scenario_id=scenario_id, host_id=host_id, timeout=900)
+        if int(started.get("exitcode", 1)) != 0:
+            raise ProxmoxBackendError("target docker compose up failed: " + _safe_guest_diagnostic(
+                started.get("stderr") or started.get("stdout"), (secret,)))
+        self._require_healthy_compose(self._compose_ps(vmid, scenario_id, host_id), services)
+
+    def _kali_isolation_report(self, scenario_id: str, *, vmid: int, host_id: str, config: Mapping[str, Any],
+                               reservation_db: sqlite3.Connection | None) -> dict[str, Any]:
+        """Fail-closed evidence for one VM of a kali-lab; the peer VM's PVE config is checked as well."""
+        if reservation_db is None:
+            with _placement_lock(self.settings.reservation_db) as db:
+                return self._kali_isolation_report(scenario_id, vmid=vmid, host_id=host_id,
+                                                   config=config, reservation_db=db)
+        report: dict[str, Any] = {"isolated": False, "checked": False, "details": [],
+                                  "evidence": {"backend": "proxmox", "vmid": vmid,
+                                               "deploy_mode": pve_access.KALI_LAB_MODE}}
+        details = report["details"]
+        try:
+            kali = self._kali_settings()
+            lab = next((item for item in pve_access.kali_labs(reservation_db) if item["scenario_id"] == scenario_id
+                        and vmid in (item["kali_vmid"], item["target_vmid"])), None)
+            if lab is None or lab["state"] == "deleting":
+                details.append("VM has no matching live lab record")
+                return report
+            vm_hosts = pve_access.kali_vm_host_ids(lab["host_id"])
+            configs = {item: self._lab_vm_owned(reservation_db, lab, item, expected)
+                       for item, expected in ((lab["kali_vmid"], vm_hosts[pve_access.ROLE_ATTACKER]),
+                                              (lab["target_vmid"], vm_hosts[pve_access.ROLE_TARGET]))}
+            attacker = vmid == lab["kali_vmid"]
+            if host_id != vm_hosts[pve_access.ROLE_ATTACKER if attacker else pve_access.ROLE_TARGET]:
+                details.append("VM host identity does not match its lab role")
+                return report
+            ip = lab["kali_ip" if attacker else "target_ip"]
+            report["evidence"].update(access_ip=ip, vm_nics=sorted(
+                key for key, value in configs[vmid].items() if re.fullmatch(r"net\d+", str(key)) and value))
+            bridge = self._access_bridge_report(kali)
+            errors = list(bridge["errors"])
+            for item, item_config in configs.items():
+                errors += [f"VM {item}: {error}" for error in pve_access.kali_nic_errors(item_config, kali)]
+            if errors or not bridge["ok"]:
+                report["checked"] = True
+                details.extend(errors or ["access bridge is not verified"])
+                return report
+            status = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/current")
+            if status.get("status") != "running":
+                details.append("guest isolation could not be checked while VM is stopped")
+                return report
+            errors = self._lab_guest_errors(vmid, configs[vmid], scenario_id, host_id, ip)
+            if not attacker:
+                errors += self._target_docker_errors(vmid, scenario_id, host_id, lab)
+            report["checked"] = True
+            report["isolated"] = not errors
+            details.extend(errors)
+            return report
+        except (PveError, ProxmoxBackendError, AccessError, KeyError, TypeError, ValueError) as exc:
+            details.append(str(redact(str(exc))))
+            return report
+
+    def _target_docker_errors(self, vmid: int, scenario_id: str, host_id: str,
+                              lab: Mapping[str, Any]) -> list[str]:
+        shown = self._guest_exec(vmid, _compose_command(scenario_id, "config", "--format", "json"),
+                                 scenario_id=scenario_id, host_id=host_id, timeout=60)
+        if int(shown.get("exitcode", 1)) != 0:
+            return ["guest Compose configuration could not be read"]
+        document = json.loads(shown.get("stdout", ""))
+        errors = pve_access.kali_compose_errors(document, lab["target_ip"], lab["ports"])
+        if errors:
+            return errors
+        for key, network in document["networks"].items():
+            name = network.get("name") if isinstance(network, Mapping) else None
+            if (not isinstance(name, str) or not name.startswith(_project_name(scenario_id) + "-")
+                    or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)):
+                errors.append("scenario Compose network name is invalid")
+                continue
+            inspected = self._guest_exec(vmid, ["/usr/bin/docker", "network", "inspect", "--format", "{{json .}}", name],
+                                         scenario_id=scenario_id, host_id=host_id, timeout=30)
+            actual = json.loads(inspected.get("stdout", "")) if int(inspected.get("exitcode", 1)) == 0 else {}
+            options = actual.get("Options") if isinstance(actual.get("Options"), Mapping) else {}
+            if str(key).startswith(pve_access.PUBLISH_PREFIX):
+                correct = actual.get("Internal") is False and options.get(pve_access.MASQ_OPT) == "false"
+            else:
+                correct = actual.get("Internal") is True and options.get(_ISOLATED_BRIDGE_OPT) == "isolated"
+            if actual.get("Name") != name or actual.get("Driver") != "bridge" or not correct:
+                errors.append(f"Docker network {name} is not isolated as required")
+        return errors
+
+    def down_kali_lab(self, scenario_id: str, *, host_id: str) -> dict[str, Any]:
+        """Verified, idempotent teardown of BOTH lab VMs; frees the /30 only when both are proven gone.
+
+        Works from durable records alone, so it still runs after kali-lab mode was switched off."""
+        scenario_id, host_id = _safe_id(scenario_id, "scenario id"), _safe_id(host_id, "host id")
+        with _placement_lock(self.settings.reservation_db) as reservation_db:
+            return self._down_kali_locked(scenario_id, host_id, reservation_db)
+
+    def _down_kali_locked(self, scenario_id: str, host_id: str,
+                          reservation_db: sqlite3.Connection) -> dict[str, Any]:
+        lab = pve_access.kali_lab(reservation_db, scenario_id, host_id)
+        vms: dict[str, Any] = {}
+        if lab is not None:
+            pve_access.set_kali_lab_state(reservation_db, scenario_id, host_id, "deleting")
+        for role, vm_host in pve_access.kali_vm_host_ids(host_id).items():
+            held = next((row for row in _reservations(reservation_db)
+                         if row["scenario_id"] == scenario_id and row["host_id"] == vm_host), None)
+            if held is None:
+                vms[role] = {"ok": True, "state": "no_reservation"}
+                continue
+            error = None
+            if held["state"] == "active":
+                try:
+                    vms[role] = self._down_locked(scenario_id, vmid=held["vmid"], host_id=vm_host,
+                                                  reservation_db=reservation_db)
+                    continue
+                except (PveError, ProxmoxBackendError, sqlite3.Error) as exc:
+                    error = str(redact(str(exc)))
+            # Partial lifecycles (interrupted clone or delete) are removed only with exact task proof.
+            try:
+                vms[role] = self._recover_down_locked(scenario_id, vm_host, reservation_db)
+            except (PveError, ProxmoxBackendError, sqlite3.Error) as exc:
+                vms[role] = {"ok": False, "state": "uncertain", "vmid": held["vmid"], "error": str(redact(str(exc)))}
+            if error and not vms[role].get("ok"):
+                vms[role]["down_error"] = error
+        ok = all(item.get("ok") is True for item in vms.values())
+        if ok:
+            pve_access.free_kali_lab(reservation_db, scenario_id, host_id)
+        result = {"backend": "proxmox", "scenario_id": scenario_id, "ok": ok, "vms": vms,
+                  "state": "removed" if ok else "uncertain", "subnet_released": ok and lab is not None}
+        if not ok:
+            result["error"] = "; ".join(f"{role}: {item.get('down_error') or item.get('error') or 'not confirmed'}"
+                                        for role, item in vms.items() if not item.get("ok"))
+        return result
+
     def _bastion_exec(self, command: list[str], purpose: str, timeout: float = 30) -> str:
         """Run one allowlisted bastion command via QGA; returns stdout or raises."""
         path = f"/api2/json/nodes/pve4-bbf/qemu/{pve_access.BASTION_VMID}/agent"
@@ -1675,147 +2120,151 @@ class ProxmoxBackend:
         """Recover only a scenario reservation whose exact clone task and VM identity are provable."""
         scenario_id, host_id = _safe_id(scenario_id, "scenario id"), _safe_id(host_id, "host id")
         with _placement_lock(self.settings.reservation_db) as reservation_db:
-            scenario_rows = [held for held in _reservations(reservation_db)
-                             if held["scenario_id"] == scenario_id]
-            matches = [held for held in scenario_rows if held["host_id"] == host_id]
-            if not matches:
-                if scenario_rows:
-                    return {"found": True, "ok": False, "state": "uncertain",
-                            "error": "scenario reservation belongs to a different host; reservation retained"}
-                # No reservation is not proof that nothing runs: check the farm for an owned
-                # worker of this scenario before anyone reports the scenario stopped.
-                return self._recover_unreserved_locked(scenario_id, host_id, reservation_db)
-            if len(matches) != 1:
-                return {"found": True, "ok": False, "state": "uncertain",
-                        "error": "multiple matching PVE reservations require manual reconciliation"}
-            held = matches[0]
-            vmid = held["vmid"]
-            if not 900100 <= vmid <= 900999 or vmid in PROTECTED_VMIDS:
-                return {"found": True, "ok": False, "state": "uncertain",
-                        "error": "reserved VMID is outside the owned worker range; reservation retained"}
-            # Once a destroy UPID is durable, it is the authoritative lifecycle
-            # identity regardless of a later crash-state rewrite (for example,
-            # cleanup exception handling changing `deleting` to `reconcile`).
-            # Always resume this exact task before considering any clone cleanup;
-            # otherwise recovery could submit a second DELETE while qmdestroy runs.
-            delete_upid = held.get("delete_upid")
-            if delete_upid is not None:
-                if not isinstance(delete_upid, str) or not delete_upid:
-                    return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                            "error": "delete task identity is invalid; reservation retained for manual reconciliation"}
-                try:
-                    self._wait_exact_delete_upid(delete_upid, vmid)
-                    _clear_reservation(reservation_db, scenario_id=scenario_id,
-                                       host_id=host_id, vmid=vmid)
-                    return {"found": True, "ok": True, "state": "removed", "vmid": vmid,
-                            "recovered_deleted": True, "delete_upid": delete_upid}
-                except (PveError, ProxmoxBackendError, sqlite3.Error, TypeError, ValueError) as exc:
-                    return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                            "error": f"deleting reservation is not proven absent ({type(exc).__name__}); reservation retained"}
-            delete_intent = held.get("delete_intent")
-            if delete_intent == "pending" or (
-                    delete_intent is None and held.get("state") in {"deleting", "reconcile"}):
-                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": "a delete may have been sent without a durable UPID; reservation retained for manual reconciliation"}
-            if delete_intent not in {None, "not_requested"}:
-                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": "reservation delete intent is invalid; reservation retained for manual reconciliation"}
-            if held.get("state") not in {"active", "clone_requested", "cloning", "clone_complete",
-                                          "creating", "reconcile", "deleting"}:
-                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": "reservation lifecycle state is not recoverable; reservation retained"}
-            active_probe = _active_probe_for_worker(reservation_db, vmid)
-            if active_probe:
-                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": "worker has an unresolved probe operation; reservation retained"}
-            try:
-                identity, source_metadata = _reservation_recovery_identity(held, scenario_id, host_id)
-            except ProxmoxBackendError as exc:
-                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": f"{exc}; reservation retained for manual reconciliation"}
-            nonce = identity["creation_nonce"]
-            pending_name = held["provisional_name"]
-            upid = held.get("clone_upid")
-            if not isinstance(upid, str) or not upid:
-                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": "clone task identity was not durably recorded; reservation retained for manual reconciliation"}
-            try:
-                task = self.client.task_status(upid)
-            except (PveError, ProxmoxBackendError, TypeError, ValueError) as exc:
-                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": f"clone task or template identity could not be verified ({type(exc).__name__}); reservation retained"}
-            if (not isinstance(task, Mapping) or task.get("status") != "stopped"
-                    or not isinstance(task.get("exitstatus"), str) or not task.get("exitstatus")):
-                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": "clone task is still running or has no terminal proof; reservation retained"}
-            if task.get("task") != "qmclone" or task.get("id") != "900000" or task.get("node") != self.settings.node:
-                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": "persisted task is not the expected clone from template 900000; reservation retained"}
+            return self._recover_down_locked(scenario_id, host_id, reservation_db)
 
-            try:
-                pool = _data(self.client.request("GET", "/api2/json/pools/cr-range",
-                                                 purpose="reconcile reserved worker pool membership"))
-                if not isinstance(pool, Mapping) or vmid not in _pool_vmids(pool.get("members", [])):
-                    return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                            "error": "reserved VM is not proven as a cr-range member; reservation retained"}
-                config = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config")
-            except (PveError, ProxmoxBackendError) as exc:
+    def _recover_down_locked(self, scenario_id: str, host_id: str,
+                             reservation_db: sqlite3.Connection) -> dict[str, Any]:
+        scenario_rows = [held for held in _reservations(reservation_db)
+                         if held["scenario_id"] == scenario_id]
+        matches = [held for held in scenario_rows if held["host_id"] == host_id]
+        if not matches:
+            if scenario_rows:
+                return {"found": True, "ok": False, "state": "uncertain",
+                        "error": "scenario reservation belongs to a different host; reservation retained"}
+            # No reservation is not proof that nothing runs: check the farm for an owned
+            # worker of this scenario before anyone reports the scenario stopped.
+            return self._recover_unreserved_locked(scenario_id, host_id, reservation_db)
+        if len(matches) != 1:
+            return {"found": True, "ok": False, "state": "uncertain",
+                    "error": "multiple matching PVE reservations require manual reconciliation"}
+        held = matches[0]
+        vmid = held["vmid"]
+        if not 900100 <= vmid <= 900999 or vmid in PROTECTED_VMIDS:
+            return {"found": True, "ok": False, "state": "uncertain",
+                    "error": "reserved VMID is outside the owned worker range; reservation retained"}
+        # Once a destroy UPID is durable, it is the authoritative lifecycle
+        # identity regardless of a later crash-state rewrite (for example,
+        # cleanup exception handling changing `deleting` to `reconcile`).
+        # Always resume this exact task before considering any clone cleanup;
+        # otherwise recovery could submit a second DELETE while qmdestroy runs.
+        delete_upid = held.get("delete_upid")
+        if delete_upid is not None:
+            if not isinstance(delete_upid, str) or not delete_upid:
                 return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": f"reserved VM identity could not be read ({type(exc).__name__}); reservation retained"}
-
-            # Once task completion and reservation identity are proven, prefer the normal
-            # owned-worker cleanup path. It rechecks pool, tags, description, and probe state.
+                        "error": "delete task identity is invalid; reservation retained for manual reconciliation"}
             try:
-                self._assert_owned(vmid, scenario_id, host_id)
-            except (PveError, ProxmoxBackendError):
-                expected_source = all(source_metadata.get(key) for key in
-                                      ("source_sha256", "source_commit", "host_id"))
-                if config.get("name") != pending_name or not expected_source:
+                self._wait_exact_delete_upid(delete_upid, vmid)
+                _clear_reservation(reservation_db, scenario_id=scenario_id,
+                                   host_id=host_id, vmid=vmid)
+                return {"found": True, "ok": True, "state": "removed", "vmid": vmid,
+                        "recovered_deleted": True, "delete_upid": delete_upid}
+            except (PveError, ProxmoxBackendError, sqlite3.Error, TypeError, ValueError) as exc:
+                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                        "error": f"deleting reservation is not proven absent ({type(exc).__name__}); reservation retained"}
+        delete_intent = held.get("delete_intent")
+        if delete_intent == "pending" or (
+                delete_intent is None and held.get("state") in {"deleting", "reconcile"}):
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": "a delete may have been sent without a durable UPID; reservation retained for manual reconciliation"}
+        if delete_intent not in {None, "not_requested"}:
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": "reservation delete intent is invalid; reservation retained for manual reconciliation"}
+        if held.get("state") not in {"active", "clone_requested", "cloning", "clone_complete",
+                                      "creating", "reconcile", "deleting"}:
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": "reservation lifecycle state is not recoverable; reservation retained"}
+        active_probe = _active_probe_for_worker(reservation_db, vmid)
+        if active_probe:
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": "worker has an unresolved probe operation; reservation retained"}
+        try:
+            identity, source_metadata = _reservation_recovery_identity(held, scenario_id, host_id)
+        except ProxmoxBackendError as exc:
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": f"{exc}; reservation retained for manual reconciliation"}
+        nonce = identity["creation_nonce"]
+        pending_name = held["provisional_name"]
+        upid = held.get("clone_upid")
+        if not isinstance(upid, str) or not upid:
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": "clone task identity was not durably recorded; reservation retained for manual reconciliation"}
+        try:
+            task = self.client.task_status(upid)
+        except (PveError, ProxmoxBackendError, TypeError, ValueError) as exc:
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": f"clone task or template identity could not be verified ({type(exc).__name__}); reservation retained"}
+        if (not isinstance(task, Mapping) or task.get("status") != "stopped"
+                or not isinstance(task.get("exitstatus"), str) or not task.get("exitstatus")):
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": "clone task is still running or has no terminal proof; reservation retained"}
+        if task.get("task") != "qmclone" or task.get("id") != str(identity["template_vmid"]) or task.get("node") != self.settings.node:
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": "persisted task is not the expected clone from its template; reservation retained"}
+
+        try:
+            pool = _data(self.client.request("GET", "/api2/json/pools/cr-range",
+                                             purpose="reconcile reserved worker pool membership"))
+            if not isinstance(pool, Mapping) or vmid not in _pool_vmids(pool.get("members", [])):
+                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                        "error": "reserved VM is not proven as a cr-range member; reservation retained"}
+            config = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config")
+        except (PveError, ProxmoxBackendError) as exc:
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": f"reserved VM identity could not be read ({type(exc).__name__}); reservation retained"}
+
+        # Once task completion and reservation identity are proven, prefer the normal
+        # owned-worker cleanup path. It rechecks pool, tags, description, and probe state.
+        try:
+            self._assert_owned(vmid, scenario_id, host_id)
+        except (PveError, ProxmoxBackendError):
+            expected_source = all(source_metadata.get(key) for key in
+                                  ("source_sha256", "source_commit", "host_id"))
+            if config.get("name") != pending_name or not expected_source:
+                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                        "error": "reserved VM is neither the exact provisional clone nor an owned worker; reservation retained"}
+            try:
+                _persist_reservation(reservation_db, scenario_id=scenario_id, host_id=host_id,
+                                     vmid=vmid, state="deleting", delete_intent="pending")
+                deleted = self.client.delete_creating_clone(vmid, pending_name=pending_name,
+                                                             source_metadata=source_metadata,
+                                                             creation_nonce=nonce)
+                if isinstance(deleted, Mapping) and deleted.get("absent") is True:
                     return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                            "error": "reserved VM is neither the exact provisional clone nor an owned worker; reservation retained"}
-                try:
+                            "error": "provisional clone disappeared before verified deletion; reservation retained"}
+                payload = _data(deleted)
+                if not (isinstance(payload, str) and payload.startswith("UPID:")):
+                    return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                            "error": "PVE did not confirm provisional clone deletion; reservation retained"}
+
+                def record_delete_task(upid: str) -> None:
                     _persist_reservation(reservation_db, scenario_id=scenario_id, host_id=host_id,
-                                         vmid=vmid, state="deleting", delete_intent="pending")
-                    deleted = self.client.delete_creating_clone(vmid, pending_name=pending_name,
-                                                                 source_metadata=source_metadata,
-                                                                 creation_nonce=nonce)
-                    if isinstance(deleted, Mapping) and deleted.get("absent") is True:
-                        return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                                "error": "provisional clone disappeared before verified deletion; reservation retained"}
-                    payload = _data(deleted)
-                    if not (isinstance(payload, str) and payload.startswith("UPID:")):
-                        return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                                "error": "PVE did not confirm provisional clone deletion; reservation retained"}
+                                         vmid=vmid, state="deleting", delete_upid=upid,
+                                         delete_intent="pending")
 
-                    def record_delete_task(upid: str) -> None:
-                        _persist_reservation(reservation_db, scenario_id=scenario_id, host_id=host_id,
-                                             vmid=vmid, state="deleting", delete_upid=upid,
-                                             delete_intent="pending")
-
-                    self._await_delete_task(deleted, vmid, on_upid=record_delete_task)
-                    _clear_reservation(reservation_db, scenario_id=scenario_id,
-                                       host_id=host_id, vmid=vmid)
-                    return {"found": True, "ok": True, "state": "removed", "vmid": vmid,
-                            "recovered_provisional": True}
-                except (PveError, ProxmoxBackendError, sqlite3.Error) as exc:
-                    return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                            "error": f"provisional cleanup was not confirmed ({type(exc).__name__}); reservation retained"}
-
-            # A fully configured owned worker could only follow a successful clone task.
-            if task.get("exitstatus") != "OK":
-                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": "owned VM has a non-success clone task result; reservation retained"}
-            description = _description(config.get("description", ""))
-            if description.get("creation_nonce") != nonce:
-                return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": "owned worker creation nonce does not match reservation; reservation retained"}
-            try:
-                result = self._down_locked(scenario_id, vmid=vmid, host_id=host_id,
-                                           reservation_db=reservation_db, creation_nonce=nonce)
+                self._await_delete_task(deleted, vmid, on_upid=record_delete_task)
+                _clear_reservation(reservation_db, scenario_id=scenario_id,
+                                   host_id=host_id, vmid=vmid)
+                return {"found": True, "ok": True, "state": "removed", "vmid": vmid,
+                        "recovered_provisional": True}
             except (PveError, ProxmoxBackendError, sqlite3.Error) as exc:
                 return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
-                        "error": f"owned worker cleanup was not confirmed ({type(exc).__name__}); reservation retained"}
-            return {"found": True, **result, "recovered_owned": True}
+                        "error": f"provisional cleanup was not confirmed ({type(exc).__name__}); reservation retained"}
+
+        # A fully configured owned worker could only follow a successful clone task.
+        if task.get("exitstatus") != "OK":
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": "owned VM has a non-success clone task result; reservation retained"}
+        description = _description(config.get("description", ""))
+        if description.get("creation_nonce") != nonce:
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": "owned worker creation nonce does not match reservation; reservation retained"}
+        try:
+            result = self._down_locked(scenario_id, vmid=vmid, host_id=host_id,
+                                       reservation_db=reservation_db, creation_nonce=nonce)
+        except (PveError, ProxmoxBackendError, sqlite3.Error) as exc:
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": f"owned worker cleanup was not confirmed ({type(exc).__name__}); reservation retained"}
+        return {"found": True, **result, "recovered_owned": True}
 
     def _recover_unreserved_locked(self, scenario_id: str, host_id: str,
                                    reservation_db: sqlite3.Connection) -> dict[str, Any]:
@@ -1864,7 +2313,7 @@ class ProxmoxBackend:
             vm_scenario, vm_host = description.get("scenario_id"), description.get("host_id")
             nonce = description.get("creation_nonce")
             if (description.get("created_by") != OWNER or description.get("role") != "worker"
-                    or description.get("template") != 900000
+                    or not template_identity_ok(description)
                     or description.get("backend_instance") != _BACKEND_INSTANCE
                     or not isinstance(vm_scenario, str) or not _ID_RE.fullmatch(vm_scenario)
                     or not isinstance(vm_host, str) or not _ID_RE.fullmatch(vm_host)
@@ -1954,9 +2403,12 @@ class ProxmoxBackend:
             raise ProxmoxBackendError("worker creation nonce changed before shutdown")
         compose_cleanup: dict[str, Any]
         try:
-            compose_cleanup = self._guest_exec(
-                vmid, _compose_command(scenario_id, "down", "--volumes", "--remove-orphans"),
-                scenario_id=scenario_id, host_id=host_id, timeout=240)
+            if _description(config.get("description", "")).get("lab_role") == pve_access.ROLE_ATTACKER:
+                compose_cleanup = {"exitcode": 0, "stdout": "", "stderr": "", "skipped": "Kali VM runs no Compose project"}
+            else:
+                compose_cleanup = self._guest_exec(
+                    vmid, _compose_command(scenario_id, "down", "--volumes", "--remove-orphans"),
+                    scenario_id=scenario_id, host_id=host_id, timeout=240)
             if int(compose_cleanup.get("exitcode", 1)) != 0:
                 compose_cleanup["cleanup_error"] = "guest Compose down returned a nonzero exit code"
         except (PveError, ProxmoxBackendError) as exc:
@@ -2013,7 +2465,7 @@ class ProxmoxBackend:
             raise ProxmoxBackendError("VM ownership tags do not match the requested scenario")
         if (description.get("created_by") != OWNER or description.get("scenario_id") != scenario_id
                 or description.get("host_id") != host_id or description.get("role") != "worker"
-                or description.get("template") != 900000 or description.get("backend_instance") != _BACKEND_INSTANCE):
+                or not template_identity_ok(description) or description.get("backend_instance") != _BACKEND_INSTANCE):
             raise ProxmoxBackendError("VM ownership description does not match backend identity")
         return config
 
