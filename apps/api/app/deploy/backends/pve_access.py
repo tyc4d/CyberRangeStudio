@@ -952,13 +952,13 @@ def set_kali_lab_state(connection: sqlite3.Connection, scenario_id: str, host_id
 
 
 def free_kali_lab(connection: sqlite3.Connection, scenario_id: str, host_id: str) -> None:
-    """Release the /30. Refused while either VM still holds a durable worker reservation."""
-    lab = kali_lab(connection, scenario_id, host_id)
-    if lab is None:
+    """Release the /30, after the caller proved on the node that both VMs are gone.
+
+    Refused while either VM still holds its reservation. Another worker may already reuse a freed VMID."""
+    if kali_lab(connection, scenario_id, host_id) is None:
         return
-    if connection.execute("SELECT 1 FROM pve_worker_reservations WHERE vmid IN (?,?) OR (scenario_id=? AND host_id IN (?,?))",
-                          (lab["kali_vmid"], lab["target_vmid"], scenario_id,
-                           *kali_vm_host_ids(host_id).values())).fetchone():
+    if connection.execute("SELECT 1 FROM pve_worker_reservations WHERE scenario_id=? AND host_id IN (?,?)",
+                          (scenario_id, *kali_vm_host_ids(host_id).values())).fetchone():
         raise AccessError("a lab VM is still reserved; the /30 is retained")
     connection.execute("DELETE FROM pve_kali_labs WHERE scenario_id=? AND host_id=?", (scenario_id, host_id))
     _commit(connection)

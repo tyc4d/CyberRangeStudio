@@ -1599,7 +1599,7 @@ class ProxmoxBackend:
                 or any(not isinstance(value, Mapping) or "VM.Audit" not in value
                        for path, value in permissions.items() if str(path).startswith("/vms/"))):
             raise ProxmoxBackendError("the API token cannot audit every VM (needs propagated VM.Audit on /vms); "
-                                      "lab bridge isolation is not proven")
+                                      "the node guest list is not proven complete")
         guests: dict[int, dict[str, Any]] = {}
         for kind in ("qemu", "lxc"):
             rows = self._get(f"/api2/json/nodes/pve4-bbf/{kind}")
@@ -1985,12 +1985,11 @@ class ProxmoxBackend:
                 errors.append(f"Docker network {name} is not isolated as required")
         return errors
 
-    def _prove_lab_vm_gone(self, reservation_db: sqlite3.Connection, lab: Mapping[str, Any] | None,
-                           scenario_id: str, host_id: str, role: str) -> dict[str, Any] | None:
-        """None when the farm confirms this lab VM is absent. An unreserved VM that carries this database's
-        owner token is destroyed first; anything else still present is reported, never assumed gone."""
-        vm_host = pve_access.kali_vm_host_ids(host_id)[role]
-        reaped: list[int] = []
+    def _reap_lab_orphan(self, reservation_db: sqlite3.Connection, scenario_id: str,
+                         vm_host: str) -> dict[str, Any] | None:
+        """Destroy an unreserved cr-range VM of this lab that carries this database's owner token.
+
+        None means only that there was nothing to destroy; `_lab_vms_left` decides whether the VM is gone."""
         try:
             scan = self._scan_owned_workers(reservation_db, scenario_id=scenario_id)
             left = [worker for worker in scan["owned"] + scan["reserved"] if worker["host_id"] == vm_host]
@@ -1999,19 +1998,50 @@ class ProxmoxBackend:
                     return {"ok": False, "state": "uncertain", "vmid": worker["vmid"],
                             "error": f"VM {worker['vmid']} of this lab still exists and was not touched"}
             outcome = self._reap_locked(left)
-            if outcome["errors"]:
-                return {"ok": False, "state": "uncertain", **outcome["errors"][0]}
-            reaped = outcome["reaped"]
-            if lab is not None:
-                vmid = lab["kali_vmid" if role == pve_access.ROLE_ATTACKER else "target_vmid"]
-                # Also covers a VM that left the pool or lost its identity. A row for this VMID now
-                # belongs to another worker, so ours was already proven gone.
-                if _reservation(reservation_db, vmid) is None:
-                    self._verify_worker_absent(vmid)
         except (PveError, ProxmoxBackendError, KeyError, TypeError, ValueError, AttributeError) as exc:
             return {"ok": False, "state": "uncertain",
                     "error": f"lab VM removal is not proven: {redact(str(exc))}"}
-        return {"ok": True, "state": "removed", "vmid": reaped[0], "recovered_orphan": True} if reaped else None
+        if outcome["errors"]:
+            return {"ok": False, "state": "uncertain", **outcome["errors"][0]}
+        if outcome["reaped"]:
+            return {"ok": True, "state": "removed", "vmid": outcome["reaped"][0], "recovered_orphan": True}
+        return None
+
+    def _lab_vms_left(self, reservation_db: sqlite3.Connection, scenario_id: str,
+                      vmids: Mapping[str, set[int]]) -> dict[str, dict[str, Any]]:
+        """Final proof of removal, from EVERY guest on the node: in the pool or not, tagged or not.
+
+        `vmids` maps each lab VM's host id to the VMIDs it is known to have used. When no record names one,
+        any unreserved worker-range guest that does not identify itself as another worker could be this VM,
+        so it blocks the proof. Returns the VMs that are not proven gone; raises if the proof is incomplete."""
+        with self.client.node_census():
+            guests = self._node_guests()
+        reservations = {row["vmid"]: (row["scenario_id"], row["host_id"]) for row in _reservations(reservation_db)}
+        identities: dict[int, tuple[str, str] | None] = {}
+        for vmid, config in guests.items():
+            description = _description(config.get("description", ""))
+            identity = (description.get("scenario_id"), description.get("host_id"))
+            valid = description.get("created_by") == OWNER and all(
+                isinstance(value, str) and _ID_RE.fullmatch(value) for value in identity)
+            identities[vmid] = identity if valid else None
+        left: dict[str, dict[str, Any]] = {}
+        for vm_host, known in vmids.items():
+            present = {vmid for vmid, identity in identities.items() if identity == (scenario_id, vm_host)}
+            # A known VMID may be in use again, but only by the worker that now holds its reservation.
+            present |= {vmid for vmid in known if vmid in guests
+                        and (identities[vmid] is None or identities[vmid] != reservations.get(vmid))}
+            if not known:
+                present |= {vmid for vmid, identity in identities.items() if identity is None
+                            and 900100 <= vmid <= 900999 and vmid not in PROTECTED_VMIDS
+                            and vmid not in reservations}
+            if present:
+                left[vm_host] = {"ok": False, "state": "uncertain", "vmid": min(present),
+                                 "error": "removal is not proven; still on the node: "
+                                          + ", ".join(f"VM {vmid}" for vmid in sorted(present))}
+                continue
+            for vmid in sorted(known - set(reservations)):
+                self._verify_worker_absent(vmid)        # PVE also confirms that the VMID is free cluster-wide
+        return left
 
     def down_kali_lab(self, scenario_id: str, *, host_id: str) -> dict[str, Any]:
         """Verified, idempotent teardown of BOTH lab VMs; frees the /30 only when both are proven gone.
@@ -2025,14 +2055,19 @@ class ProxmoxBackend:
                           reservation_db: sqlite3.Connection) -> dict[str, Any]:
         lab = pve_access.kali_lab(reservation_db, scenario_id, host_id)
         vms: dict[str, Any] = {}
+        vm_hosts = pve_access.kali_vm_host_ids(host_id)
+        vmids: dict[str, set[int]] = {vm_host: set() for vm_host in vm_hosts.values()}
         if lab is not None:
+            vmids[vm_hosts[pve_access.ROLE_ATTACKER]].add(lab["kali_vmid"])
+            vmids[vm_hosts[pve_access.ROLE_TARGET]].add(lab["target_vmid"])
             pve_access.set_kali_lab_state(reservation_db, scenario_id, host_id, "deleting")
-        for role, vm_host in pve_access.kali_vm_host_ids(host_id).items():
+        for role, vm_host in vm_hosts.items():
             held = next((row for row in _reservations(reservation_db)
                          if row["scenario_id"] == scenario_id and row["host_id"] == vm_host), None)
             if held is None:
                 vms[role] = {"ok": True, "state": "no_reservation"}
                 continue
+            vmids[vm_host].add(held["vmid"])
             error = None
             if held["state"] == "active":
                 try:
@@ -2049,11 +2084,22 @@ class ProxmoxBackend:
             if error and not vms[role].get("ok"):
                 vms[role]["down_error"] = error
         # A missing reservation row proves nothing: check the farm itself before calling the lab removed.
-        for role in vms:
+        for role, vm_host in vm_hosts.items():
             if vms[role].get("ok") is True:
-                gone = self._prove_lab_vm_gone(reservation_db, lab, scenario_id, host_id, role)
-                if gone is not None:
-                    vms[role] = gone
+                reaped = self._reap_lab_orphan(reservation_db, scenario_id, vm_host)
+                if reaped is not None:
+                    vms[role] = reaped
+                    vmids[vm_host] |= {reaped["vmid"]} if reaped["ok"] else set()
+        unproven = {vm_host: vmids[vm_host] for role, vm_host in vm_hosts.items() if vms[role].get("ok") is True}
+        if unproven:
+            try:
+                left = self._lab_vms_left(reservation_db, scenario_id, unproven)
+            except (PveError, ProxmoxBackendError, KeyError, TypeError, ValueError, AttributeError) as exc:
+                error = {"ok": False, "state": "uncertain",
+                         "error": f"lab VM removal is not proven: {redact(str(exc))}"}
+                left = {vm_host: dict(error) for vm_host in unproven}
+            for role, vm_host in vm_hosts.items():
+                vms[role] = left.get(vm_host, vms[role])
         ok = all(item.get("ok") is True for item in vms.values())
         if ok:
             pve_access.free_kali_lab(reservation_db, scenario_id, host_id)
