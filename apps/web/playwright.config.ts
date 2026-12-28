@@ -1,3 +1,7 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { defineConfig } from "@playwright/test";
 
 // Local-only browser e2e. Both servers are loopback; nothing here talks to an external target.
@@ -7,7 +11,14 @@ const WEB_PORT = Number(process.env.CR_E2E_WEB_PORT ?? 5184);
 const API_URL = `http://127.0.0.1:${API_PORT}`;
 const WEB_URL = `http://127.0.0.1:${WEB_PORT}`;
 
+// Throwaway instructor for this run (e2e/auth.ts). Set once here; the worker processes inherit it.
+process.env.CR_E2E_USER ??= `e2e_${crypto.randomBytes(4).toString("hex")}`;
+process.env.CR_E2E_PASS ??= crypto.randomBytes(18).toString("base64url");
+process.env.CR_E2E_AUTH_STATE ??= path.join(fs.mkdtempSync(path.join(os.tmpdir(), "cr-e2e-")), "state.json");
+
 export default defineConfig({
+  globalSetup: "./e2e/global-setup.ts",
+  globalTeardown: "./e2e/global-teardown.ts",
   testDir: "./e2e",
   outputDir: "./e2e/artifacts/test-results",
   timeout: 10 * 60_000,
@@ -22,6 +33,7 @@ export default defineConfig({
   ],
   use: {
     baseURL: WEB_URL,
+    storageState: process.env.CR_E2E_AUTH_STATE,
     browserName: "chromium",
     viewport: { width: 1440, height: 900 },
     locale: "zh-TW",

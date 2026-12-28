@@ -2,13 +2,14 @@
 // upload CTI -> analysis -> supplement missing -> edit flow (confirm dependencies) -> dependencies -> topology
 // -> IaC preview -> approve topology -> deploy -> validate -> report -> teardown.
 //
-// Honest by design: nothing is mocked. The deploy half is SKIPPED (not passed) when Docker is unavailable,
+// Honest by design: nothing is mocked, unless CR_E2E_LLM=fixed replaces the LLM's answer (recorded in the log). The deploy half is SKIPPED (not passed) when Docker is unavailable,
 // and every step's outcome, browser console error and failed API call is written to e2e/artifacts/run-log.json.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
+import { asInstructor } from "./auth";
 import { relayGets } from "./net-relay";
 import zh from "../src/i18n/zh-TW";
 
@@ -48,6 +49,7 @@ const log = {
   finished_at: "",
   base_url: "",
   docker: DOCKER_PROBLEM ? `unavailable: ${DOCKER_PROBLEM}` : "available",
+  llm: process.env.CR_E2E_LLM === "fixed" ? "fixed answer (fixed-llm.py), no model was called" : "real",
   scenario_id: null as string | null,
   steps: [] as StepLog[],
   validation_levels: null as Record<string, string> | null,
@@ -89,7 +91,7 @@ async function step(name: string, body: () => Promise<string | void>) {
 
 /** Plan hosts the backend deploys with a stand-in for the software the report names. */
 async function substituteHosts(): Promise<any[]> {
-  const ir = await (await page.request.get(`/api/scenario/${log.scenario_id}`)).json();
+  const ir = await (await page.request.get(`/api/scenario/${log.scenario_id}`, asInstructor())).json();
   return (ir.environment_plan?.hosts ?? []).filter((h: any) => h.substitute_for);
 }
 
@@ -123,7 +125,7 @@ test.beforeAll(async ({ browser, baseURL }) => {
 test.afterAll(async ({ request }) => {
   // Safety net only: if the flow died after deploying, do not leave containers behind. Recorded so it is not mistaken for a UI teardown.
   if (deployed && log.scenario_id) {
-    const r = await request.post(`/api/deploy/${log.scenario_id}/down`, { data: {} }).catch(() => null);
+    const r = await request.post(`/api/deploy/${log.scenario_id}/down`, { ...asInstructor(), data: {} }).catch(() => null);
     log.notes.push(`safety-net teardown via API (the UI teardown did not complete): HTTP ${r?.status() ?? "no response"}`);
   }
   writeLog();
@@ -142,7 +144,13 @@ test("情資上傳到拓樸核准（上傳、分析、補充、流程、依賴�
   });
 
   await step("analyze", async () => {
+    const answered = page.waitForResponse((r) => r.url().endsWith("/api/ingest/analyze"), { timeout: LLM_TIMEOUT });
     await page.getByRole("button", { name: L("imp.start") }).click();
+    const response = await answered;
+    // Only a refused credential is an environment problem; any other failure stays a failure.
+    if (response.status() === 502 && /AuthenticationError/.test(await response.text())) {
+      test.skip(true, "the LLM credential was refused (401): renew it, or run with CR_E2E_LLM=fixed");
+    }
     await expect(heading(L("an.title"))).toBeVisible({ timeout: LLM_TIMEOUT });
     log.scenario_id = await page.evaluate(() => localStorage.getItem("cr.scenario"));
     expect(log.scenario_id, "scenario id stored after analysis").toBeTruthy();
@@ -278,12 +286,14 @@ test("部署、驗證、報告、清理（需要 Docker）", async () => {
     // Health is polled by the page; wait until every container reports healthy.
     await expect(page.getByTestId("health-state")).toHaveText("healthy", { timeout: 120_000 });
     await expect(page.getByTestId("deploy-records").locator("tbody tr").first()).toContainText(L("dp.act.up"));
-    // The forwarder is shown as a platform component, never as a scenario host; ports shown are the ones Docker bound.
-    const live = await (await page.request.get(`/api/deploy/${log.scenario_id}/status`)).json();
+    // The forwarder is shown as a platform component, never as a scenario host.
+    const live = await (await page.request.get(`/api/deploy/${log.scenario_id}/status`, asInstructor())).json();
     const gateways = live.containers.filter((c: any) => c.service === "cr-gateway").length;
     await expect(page.getByTestId("container-table").locator('tr[data-kind="platform"]')).toHaveCount(gateways);
     await expect(page.getByTestId("container-table").locator('tr[data-kind="lab"]')).toHaveCount(live.containers.length - gateways);
-    for (const p of live.containers.flatMap((c: any) => c.ports ?? [])) await expect(page.getByTestId("published-ports")).toContainText(`:${p.host_port}`);
+    // The deploy page no longer lists addresses (InstructorAccess was removed in 909e3e1): check the backend's answer.
+    expect(live.published_ports.length, "bound ports are reported").toBeGreaterThan(0);
+    for (const p of live.published_ports) expect(p.host_ip, "bound to loopback only").toBe("127.0.0.1");
     const names = execFileSync("docker", ["ps", "--filter", `name=cr-demo-${log.scenario_id}`, "--format", "{{.Names}}"]).toString().trim().split("\n").filter(Boolean);
     expect(names.length, "containers really exist in Docker").toBeGreaterThan(0);
     return `containers: ${names.join(", ")}`;
@@ -298,7 +308,7 @@ test("部署、驗證、報告、清理（需要 Docker）", async () => {
   });
 
   await step("report", async () => {
-    const resp = await page.request.get(`/api/validate/${log.scenario_id}/report`);
+    const resp = await page.request.get(`/api/validate/${log.scenario_id}/report`, asInstructor());
     const report = await resp.json();
     log.validation_levels = report.levels;
     const subs = await substituteHosts();

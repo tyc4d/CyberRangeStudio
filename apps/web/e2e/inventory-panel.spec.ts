@@ -4,6 +4,7 @@
 // Checks: tier / substitute / reproduced CVE / version basis are shown as the backend decided; the override control
 // sends the right request; strings follow cr.locale (zh-TW and en); phone width has no horizontal page scroll.
 import { expect, test, type Page, type Route } from "@playwright/test";
+import zh from "../src/i18n/zh-TW";
 import fs from "node:fs";
 
 const fx = JSON.parse(fs.readFileSync(new URL("./fixtures/inventory-mock.json", import.meta.url), "utf8"));
@@ -22,6 +23,8 @@ const IR = {
 async function mockApi(page: Page, locale: "zh-TW" | "en") {
   const sent: any[] = [];
   let items = structuredClone(fx.items);
+  // The backend refuses host OS overrides, so the version choice is exercised on a service row with the same resolver answer.
+  items.push({ ...structuredClone(items.find((i: any) => i.ref_id === "host_dc")), ref_kind: "service", ref_id: "svc_files" });
   await page.addInitScript(([sid, loc]) => { localStorage.setItem("cr.scenario", sid); localStorage.setItem("cr.locale", loc); }, [SID, locale]);
   await page.route("**/api/**", async (route: Route) => {
     const url = new URL(route.request().url());
@@ -56,22 +59,25 @@ test("盤點表顯示後端判斷，覆寫送出正確請求（zh-TW）", async 
   await expect(panel).toBeVisible();
 
   const horizon = panel.getByTestId("inv-row-svc_horizon");
-  await expect(horizon.getByTestId("inv-tier-have")).toHaveText("已可部署");
+  await expect(horizon.getByTestId("inv-tier-have")).toHaveText(zh["inv.tier.have"]);
   await expect(horizon.getByTestId("inv-substitute")).toBeVisible();
   await expect(horizon).toContainText("vuln-log4shell-solr");
-  await expect(horizon).toContainText("代替 VMware Horizon");
+  await expect(horizon).toContainText(zh["inv.substituteOf"].replace("{name}", "VMware Horizon"));
   await expect(horizon).toContainText("CVE-2021-44228");
   await expect(horizon.getByTestId("inv-basis-substituted")).toBeVisible();
 
   const ad = panel.getByTestId("inv-row-svc_ad");
   await expect(ad.getByTestId("inv-tier-unavailable")).toBeVisible();
-  await expect(ad).toContainText("不部署");
+  await expect(ad).toContainText(zh["inv.notDeployed"]);
   await expect(ad.getByTestId("inv-needs-question")).toHaveCount(0);
 
   const dc = panel.getByTestId("inv-row-host_dc");
   await expect(dc.getByTestId("inv-tier-obtainable")).toBeVisible();
   await expect(dc.getByTestId("inv-needs-question")).toBeVisible();
-  await expect(panel.getByTestId("inv-summary")).toContainText("替代品 1");
+  // Host OS overrides are not supported by the backend: the button is locked and the row says why.
+  await expect(dc.getByTestId("inv-edit-host_dc")).toBeDisabled();
+  await expect(dc).toContainText(zh["inv.hostOverrideUnavailable"]);
+  await expect(panel.getByTestId("inv-summary")).toContainText(zh["inv.summary.substitute"].replace("{n}", "1"));
 
   // Accept the auto-proposed substitute.
   await horizon.getByTestId("inv-edit-svc_horizon").click();
@@ -80,12 +86,13 @@ test("盤點表顯示後端判斷，覆寫送出正確請求（zh-TW）", async 
   await expect(horizon.getByTestId("inv-substitute")).toBeVisible(); // still flagged after acceptance
 
   // Supply a version from the backend's suggestions for the genuine ambiguity.
-  await dc.getByTestId("inv-edit-host_dc").click();
-  await page.getByTestId("inv-editor-host_dc").getByRole("button", { name: /2019/ }).click();
-  await page.getByTestId("inv-apply-host_dc").click();
-  await expect(dc.getByTestId("inv-basis-user_supplied")).toBeVisible();
-  await expect(dc).toContainText("os-windows-server-2019-eval");
-  await expect(dc.getByTestId("inv-needs-question")).toHaveCount(0);
+  const files = panel.getByTestId("inv-row-svc_files");
+  await files.getByTestId("inv-edit-svc_files").click();
+  await page.getByTestId("inv-editor-svc_files").getByRole("button", { name: /2019/ }).click();
+  await page.getByTestId("inv-apply-svc_files").click();
+  await expect(files.getByTestId("inv-basis-user_supplied")).toBeVisible();
+  await expect(files).toContainText("os-windows-server-2019-eval");
+  await expect(files.getByTestId("inv-needs-question")).toHaveCount(0);
 
   // Replace offers only deployable components.
   await ad.getByTestId("inv-edit-svc_ad").click();
@@ -93,9 +100,9 @@ test("盤點表顯示後端判斷，覆寫送出正確請求（zh-TW）", async 
   expect(opts.some((o) => o.startsWith("unsupported-"))).toBe(false);
   expect(opts.some((o) => o.startsWith("oss-nginx"))).toBe(true);
 
-  await panel.screenshot({ path: "e2e/artifacts/inventory-panel-desktop.png" });
+  await panel.screenshot({ path: test.info().outputPath("inventory-panel-desktop.png") });
   expect(sent[0]).toEqual({ ref_id: "svc_horizon", action: "accept" });
-  expect(sent[1].ref_id).toBe("host_dc");
+  expect(sent[1].ref_id).toBe("svc_files");
   expect(sent[1].action).toBe("version");
   expect(sent[1].version).toBe("2019"); // the pinned version, not the display label
 });
@@ -161,9 +168,9 @@ test("phone width: the panel itself never overflows its card", async ({ page }) 
   await page.goto("/deps");
   const panel = page.getByTestId("inventory-panel");
   await expect(panel).toBeVisible();
-  await page.getByTestId("inv-edit-host_dc").click();
-  await expect(page.getByTestId("inv-editor-host_dc")).toBeVisible();
+  await page.getByTestId("inv-edit-svc_files").click();
+  await expect(page.getByTestId("inv-editor-svc_files")).toBeVisible();
   const over = await panel.evaluate((el) => el.scrollWidth - el.clientWidth);
   expect(over).toBeLessThanOrEqual(0);
-  await panel.screenshot({ path: "e2e/artifacts/inventory-panel-phone.png" });
+  await panel.screenshot({ path: test.info().outputPath("inventory-panel-phone.png") });
 });

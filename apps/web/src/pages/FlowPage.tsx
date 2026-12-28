@@ -734,6 +734,8 @@ function Editor({ ir }: { ir: ScenarioIR }) {
   // Fit the whole graph once, after React Flow has measured the cards: fitting earlier uses guessed sizes and can leave
   // a long chain half outside the window. Later edits never move the viewport on their own.
   const rf = useRef<ReactFlowInstance | null>(null);
+  // The cards can be measured before onInit runs, so the fit waits for both; otherwise it would be skipped for good.
+  const [rfReady, setRfReady] = useState(false);
   const paneRef = useRef<HTMLDivElement>(null);
   const fitted = useRef(false);
   const measured = nodes.length > 0 && nodes.every((n) => n.width && n.height);
@@ -747,7 +749,7 @@ function Editor({ ir }: { ir: ScenarioIR }) {
       setNodes((ns) => ns.map((n) => ({ ...n, position: auto[n.id] ?? n.position })));
     }
     requestAnimationFrame(() => fitAll(inst, paneRef.current));
-  }, [measured]);
+  }, [measured, rfReady]);
   const persistPositions = () => {
     const pos = Object.fromEntries(nodes.map((n) => [n.id, n.position]));
     stored.current = pos;
@@ -932,7 +934,7 @@ function Editor({ ir }: { ir: ScenarioIR }) {
               if (flow.length) removeFlowEdges(flow);
             }}
             deleteKeyCode={["Delete", "Backspace"]}
-            onInit={(inst) => { rf.current = inst; }}
+            onInit={(inst) => { rf.current = inst; setRfReady(true); }}
             defaultViewport={{ x: SIDE, y: 96, zoom: MIN_FIT }} minZoom={0.2}
             panOnScroll zoomOnPinch
             proOptions={{ hideAttribution: true }}
