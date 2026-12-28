@@ -44,6 +44,13 @@ class LocalComposeIntegrationTests(unittest.TestCase):
         store.create({
         "schema_version": "1.0", "id": scenario_id, "name": "Local harmless integration example",
         "provenance": {"input_kind": "text", "input_sha256": "0" * 64}, "actions": [], "relations": [],
+        # Each deployed host is backed by the source service that selects its component.
+        "hosts": [{"id": "demo-api", "role": "demo-api", "source": "user", "epistemic_status": "supported"},
+                  {"id": "demo-client", "role": "demo-client", "source": "user", "epistemic_status": "supported"}],
+        "services": [{"id": "svc-demo-api", "name": "http", "host_ref": "demo-api", "catalogue_component": "demo-api",
+                      "port": 8080, "protocol": "tcp", "source": "user", "epistemic_status": "supported"},
+                     {"id": "svc-demo-client", "name": "demo-client", "host_ref": "demo-client", "catalogue_component": "demo-client",
+                      "source": "user", "epistemic_status": "supported"}],
         "environment_plan": {
             "hosts": [
                 {"id": "demo-api", "role": "demo-api", "image_hint": "demo-api",
@@ -401,6 +408,13 @@ class HostIsolationIntegrationTests(unittest.TestCase):
                 store.create({
                     "schema_version": "1.0", "id": scenario_id, "name": "host isolation check",
                     "provenance": {"input_kind": "text", "input_sha256": "0" * 64}, "actions": [], "relations": [],
+                    # Each deployed host is backed by the source service that selects its component.
+                    "hosts": [{"id": "demo-api", "role": "exposed demo-api", "source": "user", "epistemic_status": "supported"},
+                              {"id": "demo-client", "role": "demo-client", "source": "user", "epistemic_status": "supported"}],
+                    "services": [{"id": "svc-demo-api", "name": "http", "host_ref": "demo-api", "catalogue_component": "demo-api",
+                                  "port": 8080, "protocol": "tcp", "source": "user", "epistemic_status": "supported"},
+                                 {"id": "svc-demo-client", "name": "demo-client", "host_ref": "demo-client", "catalogue_component": "demo-client",
+                                  "source": "user", "epistemic_status": "supported"}],
                     "environment_plan": {
                         "hosts": [
                             {"id": "demo-api", "role": "exposed demo-api", "image_hint": "demo-api",

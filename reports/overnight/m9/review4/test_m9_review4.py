@@ -142,7 +142,7 @@ def test_status_cannot_announce_terminal_while_older_execute_is_running(lab, mod
     service.execute(SID, ["a1"])
     assert observed["older_job"]["state"] == "running"
     if mode == "cancel-accepted":
-        assert observed["cancel"] == {"cancelled": True}
+        assert observed["cancel"] == r2.CANCELLED
         assert observed["older_job"]["cancel"] == 1
     assert observed["status"]["job_state"] not in {"done", "cancelled", "error"}, observed
 
@@ -171,7 +171,7 @@ def test_actual_concurrent_jobs_both_receive_cancel_and_keep_results_separate(la
             assert arrived["a2"].wait(3)
             status = runner.execution_status(SID)
             assert [p["action_id"] for p in status["per_action"]] == ["a2"]
-            assert runner.cancel_execution(SID) == {"cancelled": True}
+            assert runner.cancel_execution(SID) == r2.CANCELLED
             assert len(set(jobs.values())) == 2
             assert all(store.is_cancelled(jid) for jid in jobs.values())
         finally:
@@ -208,7 +208,7 @@ def test_real_threads_newer_done_does_not_hide_older_active_from_cancel_confirma
         finally:
             release.set()
         first.result()
-    assert accepted == {"cancelled": True}
+    assert accepted == r2.CANCELLED
     assert old["state"] == "running" and old["cancel"] == 1
     assert snapshot["job_state"] not in {"done", "cancelled", "error"}, {
         "older_job_state": old["state"], "older_cancel_flag": old["cancel"],
@@ -231,7 +231,7 @@ def test_new_empty_terminal_job_never_reuses_older_verified_passes(lab, monkeypa
 
         def cancel_after_insert(*args, **kwargs):
             real_create(*args, **kwargs)
-            assert runner.cancel_execution(SID) == {"cancelled": True}
+            assert runner.cancel_execution(SID) == r2.CANCELLED
 
         monkeypatch.setattr(store, "create_job", cancel_after_insert)
         assert service.execute(SID) == []
@@ -266,6 +266,7 @@ def test_original_transport_is_fail_closed_even_with_accepted_ownership(lab, mon
     monkeypatch.setattr(runner, "_probe_with_cancel", ORIGINAL_PROBE)
     launch = Mock(side_effect=AssertionError("no actual launch is permitted"))
     monkeypatch.setattr(manager, "probe_in_service", launch)
+    monkeypatch.setattr(manager, "start_probe_operation", launch)
     req = r1.request()
     if already_cancelled:
         from dataclasses import replace
@@ -286,9 +287,7 @@ def test_original_transport_is_fail_closed_even_with_accepted_ownership(lab, mon
     (MARKER, "", 124), (MARKER, "", 125), (MARKER, "", 127),
     ("{\"status\":\"PASS\",\"output\":\"" + MARKER + "\"}", "", 0),
 ])
-def test_fresh_output_spoofs_cannot_manufacture_pass(lab, stdout, stderr, code, monkeypatch):
-    # Timeout cleanup is also synthetic, even though production wrapper is replaced here.
-    monkeypatch.setattr(runner, "_cleanup_probe", lambda *args: "synthetic no helper")
+def test_fresh_output_spoofs_cannot_manufacture_pass(lab, stdout, stderr, code):
     lab[2].return_value = ({"returncode": code, "stdout": stdout, "stderr": stderr}, None)
     runs = service.execute(SID)
     assert runs[0]["status"] != "PASS"

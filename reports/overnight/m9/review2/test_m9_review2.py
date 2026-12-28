@@ -32,6 +32,8 @@ legacy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(legacy)
 SID = legacy.SID
 MARKER = payloads.STRUTS_S2045_MARKER
+# No guest operation is registered here, so cancelling has nothing left to join.
+CANCELLED = {"cancelled": True, "joined": True, "uncertain": False, "operations": 0}
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +54,7 @@ def lab(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "_DB", tmp_path / "poc.db")
     monkeypatch.setattr(service.store, "get", lambda sid: ir if sid == SID else None)
     monkeypatch.setattr(manager, "deploy_backend", lambda: "proxmox")
+    monkeypatch.setattr(manager, "active_probe_operations", lambda sid: [])
     monkeypatch.setattr(manager, "_lifecycle_records", lambda sid: [record] if sid == SID else [])
     monkeypatch.setattr(runner, "assert_target_owned", lambda sid, target: {
         "scenario_id": sid, "service_ref": target["service_ref"], "container_id": "c" * 64,
@@ -248,7 +251,7 @@ def test_cancel_public_batch_stops_later_independent_actions(lab):
         return {"returncode": 125, "stdout": "", "stderr": "cancelled before delivery"}, None
     transport.side_effect = cancel_current
     results = service.execute(SID)
-    assert cancellations[0] == {"cancelled": True}
+    assert cancellations[0] == CANCELLED
     assert transport.call_count == 1, {"attempts": transport.call_count, "cancellations": cancellations,
                                        "results": [(r["action_id"], r["status"]) for r in results]}
 
@@ -262,12 +265,14 @@ def test_real_transport_is_fail_closed_without_launch(monkeypatch, tmp_path, bac
     monkeypatch.setattr(runner, "assert_target_owned", lambda *a: {"service_ref": "web"})
     launch = Mock(side_effect=AssertionError("a deferred helper must never launch"))
     monkeypatch.setattr(manager, "probe_in_service", launch)
+    monkeypatch.setattr(manager, "start_probe_operation", launch)
+    monkeypatch.setattr(manager, "probe_worker_identity", lambda *a: None)
     run = runner.SandboxRunner().execute(legacy.request(cancel=cancel))
     assert run.status == "BLOCKED" and not run.stages.delivered and not run.stages.responded
     launch.assert_not_called()
     assert not any(e.kind == "exploit_effect" for e in run.evidence)
     if backend == "proxmox" and not cancel:
-        assert "guaranteed-cancel transport handle" in run.failure_reason
+        assert "no pinned active Proxmox worker generation" in run.failure_reason
 
 
 @pytest.mark.parametrize("mutation", ["external", "edge", "other-lab", "non-isolated", "not-member"])
