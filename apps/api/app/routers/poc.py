@@ -7,7 +7,9 @@ additive routes the GUI needs (specified in reports/overnight/m9/requests/).
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from typing import Any
+
+from fastapi import Header, APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -97,13 +99,38 @@ def poc_export(scenario_id: str, request: ExportRequest | None = None):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+def _bundle_names_a_flag_place(path: Any) -> bool:
+    """True when the stored ZIP itself says where a flag goes, or cannot be read to rule that out."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as bundle:
+            for member in bundle.infolist():
+                if member.file_size > 64 * 1024 * 1024:
+                    return True
+                if b"flag_placement" in bundle.read(member):
+                    return True
+    except (OSError, zipfile.BadZipFile, RuntimeError):
+        return True
+    return False
+
+
 @router.get("/{scenario_id}/export/download")
-def poc_export_download(scenario_id: str):
-    """Return the latest export ZIP bytes for this scenario."""
+def poc_export_download(scenario_id: str, authorization: str | None = Header(default=None)):
+    """Return the latest export ZIP bytes for this scenario.
+
+    A stored bundle is judged by what it contains, not by what the scenario looks like today: a bundle that
+    names a flag placement is for an instructor session, also after the flag source or the plan changed."""
+    from app import store_auth
+    from app.auth import bearer_token
     from app.poc.export import latest_bundle
 
     path = latest_bundle(scenario_id)
     if not path:
         raise HTTPException(status_code=404, detail="no export bundle for scenario")
+    if _bundle_names_a_flag_place(path):
+        user = store_auth.get_session_user(bearer_token(authorization if isinstance(authorization, str) else None) or "")
+        if user is None or user["role"] != "instructor":
+            raise HTTPException(status_code=403, detail={"code": "instructor_required",
+                                                         "message": "instructor role required"})
     return FileResponse(str(path), media_type="application/zip",
                         filename=f"cyberrange-export-{scenario_id}.zip")

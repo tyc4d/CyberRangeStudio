@@ -396,10 +396,17 @@ _CONTAINER_ID_RE = re.compile(r"[0-9a-f]{64}")
 # environment (the command inside the container) or its command line (the docker client)? The marker is
 # passed in two halves so that this check does not find itself.
 _FLAG_PROCESS_SCAN = (
-    'n="CR_FLAG_OP=$1$2"; for d in /proc/[0-9]*; do '
+    'n="CR_FLAG_OP=$1$2"; c=0; for d in /proc/[0-9]*; do c=$((c+1)); '
     'if tr "\\0" "\\n" < "$d/environ" 2>/dev/null | grep -qxF -- "$n"; then echo alive; exit 0; fi; '
     'if tr "\\0" "\\n" < "$d/cmdline" 2>/dev/null | grep -qxF -- "$n"; then echo alive; exit 0; fi; '
-    'done; echo gone')
+    'done; if [ "$c" -lt 1 ] || [ ! -r /proc/1/environ ]; then echo unreadable; exit 0; fi; echo "gone $c"')
+_FLAG_SCAN_GONE = re.compile(r"gone [1-9][0-9]{0,6}\n")
+
+
+def _qga_exited(status: Mapping[str, Any]) -> bool:
+    """QGA says the process ended: exactly true or 1. A string, a missing field or anything else is not that."""
+    value = status.get("exited")
+    return value is True or (isinstance(value, int) and not isinstance(value, bool) and value == 1)
 
 
 class FlagOperationUnresolved(ProxmoxBackendError):
@@ -423,7 +430,7 @@ def _flag_operations(database_path: str) -> sqlite3.Connection:
         "generation_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','uncertain','done')), "
         "pid INTEGER, deadline_at REAL, updated_at TEXT NOT NULL)")
     have = {str(row[1]) for row in connection.execute("PRAGMA table_info(pve_flag_operations)").fetchall()}
-    for column in ("nonce_sha256", "resolution", "lab_host_id"):
+    for column in ("nonce_sha256", "resolution", "lab_host_id", "creation_sha256"):
         if column not in have:
             try:
                 connection.execute(f"ALTER TABLE pve_flag_operations ADD COLUMN {column} TEXT")
@@ -434,7 +441,7 @@ def _flag_operations(database_path: str) -> sqlite3.Connection:
 
 
 _FLAG_OPERATION_COLUMNS = ("operation_id", "scenario_id", "host_id", "vmid", "generation_id", "state", "pid",
-                           "nonce_sha256", "lab_host_id", "updated_at")
+                           "nonce_sha256", "lab_host_id", "updated_at", "creation_sha256", "resolution")
 
 
 def _flag_operation_rows(database_path: str, where: str, arguments: tuple[Any, ...]) -> list[dict[str, Any]]:
@@ -542,7 +549,8 @@ class ProxmoxBackend:
 
     def __init__(self, settings: PveSettings | None = None, *, client: PveClient | None = None,
                  access: AccessSettings | None = None, kali: KaliLabSettings | None = None):
-        self._flag_teardown_authorized: set[int] = set()
+        # vmid -> sha256 of the creation nonce of the one VM instance an operator recovery may remove
+        self._flag_teardown_authorized: dict[int, str] = {}
         self.settings = settings or PveSettings.from_env()
         self.client = client or PveClient(self.settings)
         # Training (student SSH) settings; None means "read from env on first training use".
@@ -2664,8 +2672,12 @@ class ProxmoxBackend:
         return removed
 
     def _next_vmid(self, exclude: set[int] | frozenset[int] = frozenset()) -> int:
+        blocked = {row["vmid"] for row in _flag_operation_rows(self.settings.reservation_db,
+                                                               "state IN ('running','uncertain')", ())}
         for vmid in range(900100, 901000):
-            if vmid in PROTECTED_VMIDS or vmid in exclude:
+            # A VMID that an unresolved flag operation names is not reused: the operation must never come
+            # to point at another VM.
+            if vmid in PROTECTED_VMIDS or vmid in exclude or vmid in blocked:
                 continue
             try:
                 result = self._get("/api2/json/cluster/nextid", params={"vmid": vmid})
@@ -2753,8 +2765,8 @@ class ProxmoxBackend:
                                     *, creation_nonce: str,
                                     on_delete_intent: Any | None = None,
                                     on_delete_task: Any | None = None) -> None:
-        if _active_flag_operation(self.settings.reservation_db, vmid) is not None \
-                and vmid not in self._flag_teardown_authorized:
+        if _active_flag_operation(self.settings.reservation_db, vmid) is not None and not secrets.compare_digest(
+                self._flag_teardown_authorized.get(vmid, ""), hashlib.sha256(str(creation_nonce).encode()).hexdigest()):
             # Every path that destroys a VM ends here. Without proof that the flag command is finished,
             # only the audited operator recovery may go on.
             raise ProxmoxBackendError("VM removal is blocked by an unresolved flag operation")
@@ -2807,62 +2819,123 @@ class ProxmoxBackend:
 
     def _flag_operation_blocks(self, vmid: int, reservation_db: sqlite3.Connection | None = None) -> bool:
         if vmid in self._flag_teardown_authorized:
-            return False
+            return False                  # the destroy choke point still checks which instance it is
         return self.resolve_flag_operation(vmid, reservation_db) is not None
 
-    def _flag_identity(self, operation: Mapping[str, Any], reservation_db: sqlite3.Connection | None) -> bool:
-        """True when the VM at this VMID is still the one the operation was sent to."""
+    def _flag_instance(self, operation: Mapping[str, Any], reservation_db: sqlite3.Connection | None) -> str:
+        """Which VM stands at the operation's VMID now, judged against what the operation recorded when it
+        started (reservation generation, creation nonce, and for a kali-lab the lab nonce and Target role):
+
+        ``same``     every recorded value is present and equal: it is the operation's own VM.
+        ``replaced`` the VMID is reserved under another generation: the operation's VM was removed
+                     (a reservation is only cleared after its VM was proven gone).
+        ``absent``   no reservation and no VM at this VMID.
+        ``unknown``  anything else, including any value that is missing or cannot be read.
+        """
         vmid = operation["vmid"]
+        if reservation_db is None:
+            return "unknown"
         try:
-            if reservation_db is not None:
-                held = _reservation(reservation_db, vmid)
-                if held is not None and not secrets.compare_digest(str(held["generation_id"] or ""),
-                                                                   str(operation["generation_id"])):
-                    return False
+            held = _reservation(reservation_db, vmid)
+            if held is None:
+                try:
+                    self._verify_worker_absent(vmid)
+                    return "absent"
+                except (PveError, ProxmoxBackendError):
+                    return "unknown"
+            if not operation.get("generation_id") or not secrets.compare_digest(
+                    str(held["generation_id"] or ""), str(operation["generation_id"])):
+                return "replaced" if held["generation_id"] and operation.get("generation_id") else "unknown"
+            if (held["scenario_id"] != operation["scenario_id"] or held["host_id"] != operation["host_id"]
+                    or not operation.get("creation_sha256") or not operation.get("nonce_sha256")):
+                return "unknown"
+            durable = _reservation_recovery_identity(held, held["scenario_id"], held["host_id"])[0]["creation_nonce"]
             description = _description(
                 self._assert_owned(vmid, operation["scenario_id"], operation["host_id"]).get("description", ""))
-            live = description.get("lab_nonce") if operation.get("lab_host_id") else description.get("creation_nonce")
-            return (isinstance(live, str) and bool(operation.get("nonce_sha256"))
-                    and secrets.compare_digest(hashlib.sha256(live.encode()).hexdigest(), operation["nonce_sha256"]))
-        except (PveError, ProxmoxBackendError, sqlite3.Error):
-            return False
+            digest = lambda value: hashlib.sha256(str(value).encode()).hexdigest()      # noqa: E731
+            if (not isinstance(description.get("creation_nonce"), str)
+                    or not secrets.compare_digest(digest(durable), operation["creation_sha256"])
+                    or not secrets.compare_digest(digest(description["creation_nonce"]), operation["creation_sha256"])):
+                return "unknown"
+            if operation.get("lab_host_id"):
+                lab = pve_access.kali_lab(reservation_db, operation["scenario_id"], operation["lab_host_id"])
+                if (lab is None or lab["target_vmid"] != vmid or description.get("lab_role") != pve_access.ROLE_TARGET
+                        or not isinstance(description.get("lab_nonce"), str)
+                        or not secrets.compare_digest(digest(lab["lab_nonce"]), operation["nonce_sha256"])
+                        or not secrets.compare_digest(digest(description["lab_nonce"]), operation["nonce_sha256"])):
+                    return "unknown"
+            elif (description.get("lab_role") is not None
+                  or not secrets.compare_digest(operation["nonce_sha256"], operation["creation_sha256"])):
+                return "unknown"
+            return "same"
+        except (PveError, ProxmoxBackendError, AccessError, sqlite3.Error, KeyError, TypeError, ValueError):
+            return "unknown"
 
-    def _flag_process_gone(self, operation: Mapping[str, Any]) -> str | None:
-        """The proof that this operation's command is finished in the guest, or None without proof."""
+    def _flag_expected_description(self, operation: Mapping[str, Any],
+                                   reservation_db: sqlite3.Connection) -> dict[str, Any]:
+        """What the live description must still say at the last read before a command for this operation."""
+        held = _reservation(reservation_db, operation["vmid"])
+        creation = _reservation_recovery_identity(held, held["scenario_id"], held["host_id"])[0]["creation_nonce"]
+        if operation.get("lab_host_id"):
+            lab = pve_access.kali_lab(reservation_db, operation["scenario_id"], operation["lab_host_id"])
+            return {"creation_nonce": creation, "lab_role": pve_access.ROLE_TARGET, "lab_nonce": lab["lab_nonce"],
+                    "lab_host_id": lab["host_id"]}
+        return {"creation_nonce": creation, "lab_role": None, "lab_nonce": None, "lab_host_id": None}
+
+    def _flag_process_gone(self, operation: Mapping[str, Any], reservation_db: sqlite3.Connection) -> str | None:
+        """Positive proof that this operation's command is finished in its own VM, or None.
+
+        BOTH are needed: QGA reports the recorded process exited by itself (a command whose reply was lost
+        has no recorded process, and may still be on its way, so it can never be proven this way), AND a
+        scan of the VM, which names how many processes it looked at, finds none that carries the
+        operation's marker. A process that QGA says is still running, an unreadable status, a failed or
+        unreadable scan, or any contradiction is no proof.
+        """
         vmid, scenario_id, host_id = operation["vmid"], operation["scenario_id"], operation["host_id"]
-        if isinstance(operation["pid"], int) and operation["pid"] > 0:
-            try:
-                status = _data(self.client.request(
-                    "GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/agent/exec-status",
-                    params={"pid": operation["pid"]}, purpose="check whether a flag command finished"))
-                if (isinstance(status, Mapping) and status.get("exited") and "signal" not in status
-                        and status.get("exitcode") not in _FLAG_KILLED and isinstance(status.get("exitcode"), int)):
-                    return "process_exited"
-            except (PveError, ProxmoxBackendError, TypeError, ValueError):
-                pass                      # the pid cannot be asked: the scan below may still prove it
+        pid = operation["pid"]
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return None
         try:
+            status = _data(self.client.request(
+                "GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/agent/exec-status",
+                params={"pid": pid}, purpose="check whether a flag command finished"))
+            if (not isinstance(status, Mapping) or not _qga_exited(status) or "signal" in status
+                    or isinstance(status.get("exitcode"), bool) or not isinstance(status.get("exitcode"), int)
+                    or status["exitcode"] in _FLAG_KILLED):
+                return None
             marker = operation["operation_id"]
             scan = self._guest_exec(vmid, ["/bin/sh", "-c", _FLAG_PROCESS_SCAN, "cr-flag-scan", marker[:16], marker[16:]],
-                                    scenario_id=scenario_id, host_id=host_id, timeout=30, strict=True)
-            if (int(scan.get("exitcode", 1)) == 0 and not scan.get("truncated") and not scan.get("signalled")
-                    and not scan.get("stderr") and scan.get("stdout") == "gone\n"):
-                return "no_process_with_marker"
-        except (PveError, ProxmoxBackendError, TypeError, ValueError):
+                                    scenario_id=scenario_id, host_id=host_id, timeout=30, strict=True,
+                                    expected_description=self._flag_expected_description(operation, reservation_db))
+            if (scan.get("exitcode") == 0 and scan.get("finished") is True and not scan.get("truncated")
+                    and not scan.get("signalled") and not scan.get("stderr")
+                    and _FLAG_SCAN_GONE.fullmatch(str(scan.get("stdout", "")))):
+                return "process_exited_and_no_marker"
+        except (PveError, ProxmoxBackendError, AccessError, sqlite3.Error, KeyError, TypeError, ValueError):
             return None
         return None
 
     def resolve_flag_operation(self, vmid: int, reservation_db: sqlite3.Connection | None = None) -> dict[str, Any] | None:
         """None when no flag command can still be running in this VM; otherwise the unresolved operation.
 
-        An operation is released only on proof from the SAME VM it was sent to (reservation generation and
-        nonce unchanged): QGA reports its process exited normally, or a scan of the VM finds no process
-        that carries the operation's marker. Time passing proves nothing and releases nothing. Without
-        proof the operation stays; the way out is ``recover_flag_operation``.
+        Released only on positive proof, judged under the caller's placement lock:
+        the VM is the operation's OWN (``_flag_instance`` = same, before and after the proof is gathered)
+        and ``_flag_process_gone`` proves the command finished; or the operation's own VM no longer exists
+        (the VMID is reserved under another generation, or nothing is there at all). Time passing, a VM of
+        another identity, a missing value: none of these releases anything. Without ``reservation_db``
+        nothing can be judged, so nothing is released.
         """
         operation = _active_flag_operation(self.settings.reservation_db, vmid)
         if operation is None:
             return None
-        proof = self._flag_process_gone(operation) if self._flag_identity(operation, reservation_db) else None
+        instance = self._flag_instance(operation, reservation_db)
+        proof = None
+        if instance == "same":
+            proof = self._flag_process_gone(operation, reservation_db)
+            if proof is not None and self._flag_instance(operation, reservation_db) != "same":
+                proof = None
+        elif instance in {"replaced", "absent"}:
+            proof = "own_vm_replaced" if instance == "replaced" else "own_vm_absent"
         if proof is None:
             return operation
         self._release_flag_operation(operation["operation_id"], proof)
@@ -2881,50 +2954,57 @@ class ProxmoxBackend:
     def recover_flag_operation(self, operation_id: str, *, destroy: bool = False) -> dict[str, Any]:
         """Operator recovery of one blocking flag operation. The caller is an audited instructor action.
 
-        First the normal proof is tried again. If that fails and ``destroy`` is set, the VM the operation
-        was sent to (for a kali-lab: the whole lab) is torn down through the ordinary, ownership-checked
-        teardown, and the operation is released only after the VM is proven absent. Without proof and
-        without a proven removal nothing is released: there is no way to release on assumption.
+        Everything is read and decided under one placement lock. First the normal proof is tried again
+        (this also releases an operation whose own VM is already gone). If that fails and ``destroy`` is
+        set, the teardown goes ahead ONLY when the VM at the VMID is proven to be the operation's own:
+        the reservation generation and the creation nonce that the operation recorded when it started (and
+        for a kali-lab the lab nonce and the Target role) all present and equal. Any conflict or missing
+        value removes nothing. The teardown is the ordinary ownership-checked one, authorised for exactly
+        that VM instance, and the operation is released only after the VM is proven absent.
         """
-        rows = _flag_operation_rows(self.settings.reservation_db,
-                                    "operation_id=? AND state IN ('running','uncertain')", (str(operation_id),))
-        if not rows:
-            return {"found": False, "released": False}
-        operation = rows[0]
-        vmid = operation["vmid"]
-        result: dict[str, Any] = {"found": True, "released": False, "operation_id": operation["operation_id"],
-                                  "vmid": vmid, "scenario_id": operation["scenario_id"]}
         with _placement_lock(self.settings.reservation_db) as reservation_db:
+            rows = _flag_operation_rows(self.settings.reservation_db,
+                                        "operation_id=? AND state IN ('running','uncertain')", (str(operation_id),))
+            if not rows:
+                return {"found": False, "released": False}
+            operation = rows[0]
+            vmid = operation["vmid"]
+            result: dict[str, Any] = {"found": True, "released": False, "operation_id": operation["operation_id"],
+                                      "vmid": vmid, "scenario_id": operation["scenario_id"],
+                                      "host_id": operation["host_id"], "generation_id": operation["generation_id"],
+                                      "lab_host_id": operation.get("lab_host_id"), "removed": False}
             if self.resolve_flag_operation(vmid, reservation_db) is None:
-                proof = _flag_operation_rows(self.settings.reservation_db, "operation_id=?",
-                                             (operation["operation_id"],))
-                return {**result, "released": True, "proof": (proof[0] if proof else {}).get("resolution")
-                        or "process_finished"}
+                done = _flag_operation_rows(self.settings.reservation_db, "operation_id=?", (operation["operation_id"],))
+                return {**result, "released": True, "proof": done[0]["resolution"] if done else None}
             if not destroy:
                 return {**result, "reason": "no_proof"}
-            self._flag_teardown_authorized.add(vmid)
+            if self._flag_instance(operation, reservation_db) != "same":
+                # Not provably the operation's own VM: it is not this operation's to remove.
+                return {**result, "reason": "not_the_operations_vm"}
+            self._flag_teardown_authorized[vmid] = operation["creation_sha256"]
             try:
                 if operation.get("lab_host_id"):
                     removal = self._down_kali_locked(operation["scenario_id"], operation["lab_host_id"], reservation_db)
                 else:
-                    held = _reservation(reservation_db, vmid)
-                    if held is not None and held["state"] == "active":
-                        removal = self._down_locked(operation["scenario_id"], vmid=vmid,
-                                                    host_id=operation["host_id"], reservation_db=reservation_db)
-                    else:
-                        removal = self._recover_down_locked(operation["scenario_id"], operation["host_id"],
-                                                            reservation_db)
+                    removal = self._down_locked(operation["scenario_id"], vmid=vmid,
+                                                host_id=operation["host_id"], reservation_db=reservation_db)
                 removed = isinstance(removal, Mapping) and removal.get("ok") is True
                 if removed:
-                    self._verify_worker_absent(vmid)          # the proof: the VM does not exist any more
+                    self._verify_worker_absent(vmid)          # the proof: that VM does not exist any more
             except (PveError, ProxmoxBackendError, AccessError, sqlite3.Error):
                 removed = False
             finally:
-                self._flag_teardown_authorized.discard(vmid)
+                self._flag_teardown_authorized.pop(vmid, None)
             if not removed:
                 return {**result, "reason": "removal_not_confirmed"}
-            self._release_flag_operation(operation["operation_id"], "vm_destroyed")
-            return {**result, "released": True, "proof": "vm_destroyed"}
+            result["removed"] = True
+            try:
+                self._release_flag_operation(operation["operation_id"], "own_vm_destroyed")
+            except sqlite3.Error:
+                # The VM is gone but the release could not be written. Trying again later finds the
+                # operation's own VM absent (or its VMID never reused) and releases without touching anything.
+                return {**result, "reason": "release_not_recorded"}
+            return {**result, "released": True, "proof": "own_vm_destroyed"}
 
     @contextmanager
     def fenced_guest_session(self, scenario_id: str, *, vmid: int, host_id: str, generation_id: str, role: str,
@@ -2955,6 +3035,8 @@ class ProxmoxBackend:
                 or not isinstance(generation_id, str) or not generation_id):
             raise ProxmoxBackendError("fenced guest session requires a complete lab identity")
         with _placement_lock(self.settings.reservation_db) as reservation_db:
+            identity: dict[str, str] = {}
+
             def verify() -> dict[str, Any]:
                 """Prove the lab and return what the live description must still say at the last read."""
                 held = _reservation(reservation_db, vmid)
@@ -2966,6 +3048,7 @@ class ProxmoxBackend:
                 description = _description(self._assert_owned(vmid, scenario_id, host_id).get("description", ""))
                 kali = description.get("deploy_mode") == pve_access.KALI_LAB_MODE
                 creation = _reservation_recovery_identity(held, scenario_id, host_id)[0]["creation_nonce"]
+                identity["creation_sha256"] = hashlib.sha256(creation.encode()).hexdigest()
                 if role == "worker":
                     if kali or lab_host_id is not None:
                         raise ProxmoxBackendError("fenced guest session role does not fit this VM")
@@ -3045,9 +3128,11 @@ class ProxmoxBackend:
                 if not unfinished and not _flag_operation_rows(database, "operation_id=?", (operation_id,)):
                     _write_flag_operation(
                         database, "INSERT INTO pve_flag_operations(operation_id, scenario_id, host_id, vmid, "
-                        "generation_id, state, updated_at, nonce_sha256, lab_host_id) VALUES(?,?,?,?,?,'running',?,?,?)",
+                        "generation_id, state, updated_at, nonce_sha256, lab_host_id, creation_sha256) "
+                        "VALUES(?,?,?,?,?,'running',?,?,?,?)",
                         (operation_id, scenario_id, host_id, vmid, generation_id,
-                         datetime.now(timezone.utc).isoformat(), nonce_sha256, lab_host_id))
+                         datetime.now(timezone.utc).isoformat(), nonce_sha256, lab_host_id,
+                         identity["creation_sha256"]))
                 _write_flag_operation(database, "UPDATE pve_flag_operations SET state='running', pid=NULL, "
                                       "updated_at=? WHERE operation_id=?",
                                       (datetime.now(timezone.utc).isoformat(), operation_id))
@@ -3060,9 +3145,13 @@ class ProxmoxBackend:
                         database, "UPDATE pve_flag_operations SET pid=? WHERE operation_id=?", (pid, operation_id)))
                 # Finished means: QGA saw the process exit by itself. A command the time limit ended, or one
                 # that a signal ended, may have left its work running inside the container.
-                if result.get("exitcode") not in _FLAG_KILLED and not result.get("signalled"):
+                finished = (result.get("finished") is True and not result.get("signalled")
+                            and isinstance(result.get("exitcode"), int) and not isinstance(result.get("exitcode"), bool)
+                            and result["exitcode"] not in _FLAG_KILLED)
+                if finished:
                     unfinished.pop()
-                return result
+                # The caller learns the same verdict that decides whether the lab stays blocked.
+                return {**result, "finished": finished}
 
             try:
                 yield SimpleNamespace(run=run, container_id=container_id)
@@ -3457,15 +3546,20 @@ class ProxmoxBackend:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = _data(self.client.request("GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/agent/exec-status", params={"pid": pid}, purpose="poll QGA process"))
-            if result.get("exited"):
+            if strict and isinstance(result, Mapping) and result.get("exited") not in (None, False, True, 0, 1):
+                raise ProxmoxBackendError("guest agent gave a malformed process status")
+            if (_qga_exited(result) if strict else result.get("exited")):
                 raw_out, raw_err = str(result.get("out-data", "") or ""), str(result.get("err-data", "") or "")
                 stdout, stderr = raw_out[:65536], raw_err[:16384]
                 # QGA, or the caps above, may have cut the output: say so instead of passing it off as complete.
                 truncated = bool(result.get("out-truncated") or result.get("err-truncated")
                                  or len(raw_out) > 65536 or len(raw_err) > 16384)
-                return {"exitcode": result.get("exitcode", 1), "stdout": redact_output(stdout),
+                code = result.get("exitcode", 1)
+                if strict and "signal" not in result and (isinstance(code, bool) or not isinstance(code, int)):
+                    raise ProxmoxBackendError("guest agent gave a malformed exit code")
+                return {"exitcode": code, "stdout": redact_output(stdout),
                         "stderr": redact_output(stderr, 16384), "truncated": truncated,
-                        "signalled": "signal" in result}
+                        "signalled": "signal" in result, "finished": "signal" not in result}
             time.sleep(min(self.settings.task_poll_interval, max(0, deadline - time.monotonic())))
         raise ProxmoxBackendError("guest process exceeded timeout")
 

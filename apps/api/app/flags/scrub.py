@@ -16,7 +16,13 @@ EXACT_FLAG = re.compile(r"^CR\{[0-9a-f]{32}\}$")
 MASK = "[FLAG REDACTED]"
 # Free-form diagnostics (a guest error, a PVE error body, a container log tail) can also name the place:
 # the fixed flag directory and file, the flag column and its row key in a statement.
-PLACEMENT = re.compile(r"/tmp/\.cr-exercise[^\s\"'`,;)]*|\.cr-exercise|exercise_note|\bid\s*=\s*9001\b|\(\s*9001\s*,")
+# Also by shape: any key/value pair that a placement is made of (in JSON or Python text), the names of the
+# synthetic tables, the profile ids and the fixed row key wherever they stand.
+PLACEMENT = re.compile(
+    r"/tmp/\.cr-exercise[^\s\"'`,;)]*|\.cr-exercise|exercise_note|\b9001\b|customer_records|app_accounts"
+    r"|[a-z-]+-synthetic-row-v\d+|container-tmp-file-v\d+|flag_placement"
+    r"|[\"'](?:host|table|column|row_key|path|profile|database|uid|target_host|target_data)[\"']\s*:\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|-?\d+|null|None)")
 PLACE_MASK = "[FLAG LOCATION REDACTED]"
 
 

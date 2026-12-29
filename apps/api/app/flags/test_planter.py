@@ -704,8 +704,9 @@ def test_deployment_snapshot_reads_compose_and_approval_from_one_version(scenari
             store.update(SCN, changed, note="edit", bump_version=True)
         return f"compose-of-read-{len(reads)}"
 
-    compose, approved = planter.deployment_snapshot(SCN, read_then_change)
+    compose, approved, ir = planter.deployment_snapshot(SCN, read_then_change)
     assert compose == "compose-of-read-2" and len(reads) == 2      # the pair was read again, as one version
+    assert ir == store.get(SCN)
     assert approved["compose_source_sha256"] == hashlib.sha256(b"compose-of-read-2").hexdigest()
     assert approved["ir_version"] == store.get(SCN)["ir_version"]
 
@@ -764,7 +765,54 @@ def test_diagnostic_text_never_keeps_a_flag_or_where_it_is():
     leak = (f"sh: can't create /tmp/.cr-exercise/flag.txt: denied; psql: INSERT INTO customer_records "
             f"(id, full_name, exercise_note) VALUES (9001, 'Exercise record', '{flag}') WHERE id = 9001")
     clean = scrub_text(leak)
-    for secret in (flag, ".cr-exercise", "flag.txt", "exercise_note", "9001"):
+    for secret in (flag, ".cr-exercise", "flag.txt", "exercise_note", "9001", "customer_records"):
         assert secret not in clean
-    assert "customer_records" in clean                         # ordinary text stays readable
+    assert "can't create" in clean and "denied" in clean       # ordinary text stays readable
+    data = scrub_text('error {"host": "web", "table": "app_accounts", "row_key": 9001, "profile": "x"} on web')
+    assert '"web"' not in data and "app_accounts" not in data and data.endswith("on web")
     assert ".cr-exercise" not in str(scrub({"a": [leak], leak: (leak,)}))
+
+
+
+def test_a_void_that_cannot_be_written_still_closes_scoring(scenario, monkeypatch):
+    """High 3: the lab's flag is gone, the "void" cannot be written to the database, and the re-check has
+    not run yet. Fail closed: nothing scores until "planted" is positively recorded again."""
+    transport = FakeTransport()
+    assert plant(context(transport))["state"] == "planted"
+    (flag,) = transport.guest.planted
+    transport.guest.files.clear()
+
+    real = rounds.set_state
+    monkeypatch.setattr(rounds, "set_state", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+    with pytest.raises(sqlite3.OperationalError):
+        planter.invalidate("lab-a", planter.E_RECHECK)
+    monkeypatch.setattr(rounds, "set_state", real)
+    assert rounds.get(rounds.for_lab("lab-a")["round_id"])["state"] == "planted"      # the database still says so
+    with pytest.raises(store_auth.FlagNotReady) as refused:
+        store_auth.submit_flag(1, SCN, flag)
+    assert refused.value.flag_state == "unknown"
+    assert store_auth.exercise_score(1, SCN)["flag_state"] == "unknown"
+    assert rounds.reveal(rounds.for_lab("lab-a")["round_id"], actor_id=9) is None
+
+    transport.guest.fault = "lost"                            # a re-check that does not prove the flag: still closed
+    assert planter.replant_lab("lab-a", transport=transport)["state"] == "failed"
+    with pytest.raises(store_auth.FlagNotReady):
+        store_auth.submit_flag(1, SCN, flag)
+    transport.guest.fault = None
+    assert planter.replant_lab("lab-a", transport=transport)["state"] == "planted"
+    assert store_auth.submit_flag(1, SCN, flag)["correct"] is True
+
+
+def test_a_write_that_a_signal_ended_or_whose_reply_contradicts_itself_is_not_planted(scenario):
+    """High 6 at the planter: the read-back would match, but the write did not end cleanly."""
+    class Signalled(FakeTransport):
+        def _run(self, service_id, argv, timeout=60, input_data=None):
+            answer = super()._run(service_id, argv, timeout, input_data)
+            return {**answer, **self.patch} if input_data is not None else answer
+
+    for index, patch in enumerate(({"signalled": True}, {"finished": False}, {"exitcode": "0"}, {"exitcode": None})):
+        transport = Signalled()
+        transport.patch = patch
+        result = plant(context(transport, lab_id=f"lab-sig-{index}"))
+        assert result["state"] == "unknown" and result["placement_verified"] is False, patch
+        assert result["error_code"] == planter.E_INTERRUPTED and transport.sessions[-1]["commands"] == 1

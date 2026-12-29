@@ -963,7 +963,7 @@ def _deployment_inputs(scenario_id: str) -> tuple[dict[str, Any], dict[str, Any]
         return str(holder["generated"].get("compose") or "")
 
     try:
-        _, approved = planter.deployment_snapshot(scenario_id, read)
+        _, approved, _ = planter.deployment_snapshot(scenario_id, read)
     except planter.SnapshotChanged:
         raise PlanError(["the scenario changed while it was being deployed; deploy again"]) from None
     return holder["generated"], approved
@@ -987,6 +987,17 @@ def _void_flag(lab_id: str | None, code: str) -> dict[str, Any] | None:
         return planter.summary(rounds.for_lab(lab_id))
     except Exception:
         return {"round_id": None, "state": "unknown", "placement_verified": False, "error_code": "state_not_recorded"}
+
+
+def flag_instance_removed(scenario_id: str, *, vmid: Any, host_id: Any, generation_id: Any) -> None:
+    """An operator recovery removed this instructor worker. Record the deployment as stopped, so status,
+    down and a new up see what is true: nothing of it is left."""
+    existing = _active_proxmox_deployment(scenario_id)
+    if (host_id != "worker" or existing is None or existing.get("vmid") != vmid
+            or existing.get("generation_id") != generation_id):
+        return                                # not the scenario's recorded instructor deployment
+    record(scenario_id, "down", "stopped", {"backend": "proxmox", "vmid": vmid, "host_id": host_id,
+                                            "generation_id": generation_id, "removed_by": "flag_operation_recovery"})
 
 
 def _end_flag_round(lab_id: str | None) -> None:
@@ -1497,6 +1508,11 @@ def do_health(scenario_id: str) -> dict[str, Any]:
 
 
 def do_down(scenario_id: str) -> dict[str, Any]:
+    """Tear the scenario's deployment down (see ``_do_down``). What is returned keeps no flag and no flag place."""
+    return scrub(_do_down(scenario_id))
+
+
+def _do_down(scenario_id: str) -> dict[str, Any]:
     scenario_id = validate_id(scenario_id)
     selected = deploy_backend()
     conflict = _backend_conflict(scenario_id, selected)

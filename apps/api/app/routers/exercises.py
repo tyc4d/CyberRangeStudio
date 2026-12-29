@@ -12,9 +12,10 @@ table, never from the Scenario IR.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from app import store, store_auth
@@ -23,6 +24,7 @@ from app.flags import profiles, rounds
 from app.planner.approval import topology_approval_state
 from app.planner.topology import connections_digest
 
+log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/instructor", tags=["exercises"])
 student_router = APIRouter(prefix="/api/student", tags=["exercises"])
 
@@ -196,6 +198,37 @@ def upsert_exercise(scenario_id: str, body: ExerciseBody, _: dict = Depends(requ
 
 # ---------- operator recovery (instructor only, audited) ----------
 
+def operator(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """The instructor behind an operator action. A refused attempt is written to the audit trail as well."""
+    from app.auth import bearer_token
+    user = store_auth.get_session_user(bearer_token(authorization) or "")
+    if user is None or user["role"] != "instructor":
+        try:
+            rounds.audit("operator_denied", actor_id=user["id"] if user else 0, result="denied")
+        except Exception:
+            pass                      # a refusal changes nothing; it must not turn into a server error
+        if user is None:
+            raise HTTPException(status_code=401, detail="not authenticated", headers={"WWW-Authenticate": "Bearer"})
+        raise HTTPException(status_code=403, detail="instructor role required")
+    return user
+
+
+def _audit_first(action: str, user: dict[str, Any], detail: str) -> None:
+    """Write the intent BEFORE the action. An action that cannot be recorded does not happen."""
+    try:
+        rounds.audit(action, actor_id=user["id"], result="intent", detail=detail)
+    except Exception:
+        raise HTTPException(status_code=503, detail={
+            "code": "audit_unavailable", "message": "the action was not started: it could not be recorded"})
+
+
+def _audit_outcome(action: str, user: dict[str, Any], result: str, detail: str, scenario_id: Any = None) -> None:
+    try:
+        rounds.audit(action, actor_id=user["id"], result=result, detail=detail, scenario_id=scenario_id)
+    except Exception:
+        log.error("operator action %s ended with %s but its outcome could not be recorded (%s)", action, result, detail)
+
+
 def _lab_backend() -> Any:
     from app import provisioning
     try:
@@ -206,25 +239,32 @@ def _lab_backend() -> Any:
 
 
 @router.get("/flag-operations")
-def unresolved_flag_operations(_: dict = Depends(require_user("instructor"))):
+def unresolved_flag_operations(user: dict = Depends(operator)):
     """Flag commands whose end is not proven. Each one keeps its lab from being reset or removed."""
     keep = ("operation_id", "scenario_id", "host_id", "vmid", "state", "updated_at")
-    return {"operations": [{key: operation.get(key) for key in keep}
-                           for operation in _lab_backend().unresolved_flag_operations()]}
+    operations = [{key: operation.get(key) for key in keep}
+                  for operation in _lab_backend().unresolved_flag_operations()]
+    _audit_outcome("list_flag_operations", user, f"listed:{len(operations)}", "")
+    return {"operations": operations}
 
 
 @router.post("/flag-operations/{operation_id}/recover")
-def recover_flag_operation(operation_id: str, body: RecoverBody | None = None,
-                           user: dict = Depends(require_user("instructor"))):
+def recover_flag_operation(operation_id: str, body: RecoverBody | None = None, user: dict = Depends(operator)):
     """Release one blocking flag operation, on proof only.
 
-    The backend first tries the proof again (the process exited, or no process with the operation's marker
-    is left in the same VM). With ``destroy`` it otherwise tears the lab down through the ordinary
-    teardown and releases only after the VM is proven absent. There is no release without one of these."""
+    The backend first tries the proof again. With ``destroy`` it otherwise tears the lab down, but only the
+    VM that is provably the operation's own (the reservation generation and creation nonce recorded when the
+    operation started), and releases only after that VM is proven absent. The intent is written to the
+    audit trail before anything is done; if that fails, nothing is done. After a removal the deployment, the
+    student lab and the flag round are closed too."""
     from app import provisioning
+    from app.deploy import manager
     body = body or RecoverBody()
+    detail = f"operation={operation_id[:64]} destroy={body.destroy} reason={body.reason}"
     backend = _lab_backend()
+    _audit_first("recover_flag_operation", user, detail)
     if not provisioning._BACKEND_LOCK.acquire(timeout=provisioning.EXEC_LOCK_WAIT):
+        _audit_outcome("recover_flag_operation", user, "refused:lab_busy", detail)
         raise HTTPException(status_code=503, detail={"code": "lab_busy", "message": "the lab service is busy"})
     try:
         try:
@@ -233,26 +273,43 @@ def recover_flag_operation(operation_id: str, body: RecoverBody | None = None,
             outcome = {"found": True, "released": False, "reason": f"backend_error:{type(exc).__name__}"}
     finally:
         provisioning._BACKEND_LOCK.release()
+    if outcome.get("removed"):
+        # The VM is gone. Everything that still called it running is closed, whatever else went wrong.
+        for close in (lambda: rounds.end_instance(outcome["vmid"], outcome.get("generation_id")),
+                      lambda: manager.flag_instance_removed(outcome["scenario_id"], vmid=outcome["vmid"],
+                                                            host_id=outcome.get("host_id"),
+                                                            generation_id=outcome.get("generation_id")),
+                      lambda: provisioning.instance_removed(outcome["vmid"])):
+            try:
+                close()
+            except Exception as exc:
+                log.error("after operator recovery of %s a record could not be closed: %s",
+                          operation_id[:64], type(exc).__name__)
     result = ("released:" + str(outcome.get("proof"))) if outcome.get("released") else (
         "refused:" + str(outcome.get("reason") or "not_found"))
-    rounds.audit("recover_flag_operation", actor_id=user["id"], scenario_id=outcome.get("scenario_id"),
-                 result=result, detail=f"operation={operation_id[:64]} destroy={body.destroy} reason={body.reason}")
+    if outcome.get("removed") and not outcome.get("released"):
+        result = "removed_not_released:" + str(outcome.get("reason"))
+    _audit_outcome("recover_flag_operation", user, result, detail, outcome.get("scenario_id"))
     if not outcome.get("found"):
         raise HTTPException(status_code=404, detail={"code": "no_operation", "message": "no such unresolved operation"})
     if not outcome.get("released"):
         raise HTTPException(status_code=409, detail={"code": "not_released", "reason": outcome.get("reason"),
-                                                     "message": "the operation was not released: no proof"})
-    return {"operation_id": operation_id, "released": True, "proof": outcome.get("proof")}
+                                                     "removed": bool(outcome.get("removed")),
+                                                     "message": "the operation was not released"})
+    return {"operation_id": operation_id, "released": True, "proof": outcome.get("proof"),
+            "removed": bool(outcome.get("removed"))}
 
 
 @router.post("/labs/{lab_id}/retry-cleanup")
-def retry_lab_cleanup(lab_id: str, user: dict = Depends(require_user("instructor"))):
+def retry_lab_cleanup(lab_id: str, user: dict = Depends(operator)):
     """Start the teardown of a lab again after its automatic attempts ran out. It is the same verified
     teardown: it still refuses a lab with an unresolved flag operation."""
     from app import provisioning
+    detail = f"lab={lab_id[:64]}"
+    _audit_first("retry_lab_cleanup", user, detail)
     outcome = provisioning.retry_cleanup(lab_id)
-    rounds.audit("retry_lab_cleanup", actor_id=user["id"], result="retried" if outcome["retried"] else "refused",
-                 detail=f"lab={lab_id[:64]} state={outcome.get('state')}")
+    _audit_outcome("retry_lab_cleanup", user, "retried" if outcome["retried"] else "refused",
+                   f"{detail} state={outcome.get('state')}")
     if not outcome["found"]:
         raise HTTPException(status_code=404, detail="lab not found")
     if not outcome["retried"]:

@@ -201,9 +201,14 @@ class _Session:
 
     def run(self, service_id: str, argv: list[str], timeout: int, input_data: str | None = None) -> dict[str, Any]:
         result = self._run(service_id, argv, timeout, input_data)
-        return {"returncode": int(result.get("exitcode", result.get("returncode", 1))),
+        code = result.get("exitcode", result.get("returncode", 1))
+        well_formed = isinstance(code, int) and not isinstance(code, bool)
+        return {"returncode": code if well_formed else 1,
                 "stdout": str(result.get("stdout", "")), "stderr": str(result.get("stderr", "")),
-                "truncated": bool(result.get("truncated")) or bool(result.get("signalled"))}
+                "truncated": bool(result.get("truncated")),
+                # Did the command end by itself, as the transport saw it? The Proxmox fence says so explicitly
+                # (the same verdict that keeps or lifts its block); elsewhere: a plain exit, no signal.
+                "finished": well_formed and not result.get("signalled") and result.get("finished", True) is True}
 
 
 @contextmanager
@@ -340,12 +345,17 @@ def plant_and_verify(lab_context: LabContext, approved_placement: dict[str, Any]
             written = session.run(service, write, WRITE_TIMEOUT, stdin)
             if written["returncode"] in _KILLED_BY_TIMEOUT:
                 return finish("unknown", E_TIMEOUT)
+            if not written["finished"]:
+                # A signal, or a reply that contradicts itself: the write may be half done or still going.
+                return finish("unknown", E_INTERRUPTED)
             if written["returncode"] != 0:
                 return finish("failed", E_WRITE)
             # A new command, so a database answers from committed state and not from this client's session.
             back = session.run(service, read, READ_TIMEOUT)
             if back["returncode"] in _KILLED_BY_TIMEOUT:
                 return finish("unknown", E_TIMEOUT)
+            if not back["finished"]:
+                return finish("unknown", E_INTERRUPTED)
             if back["returncode"] != 0 or back["stderr"]:
                 return finish("failed", E_READ)
             if back["truncated"]:
@@ -433,8 +443,12 @@ class SnapshotChanged(Exception):
     """The scenario changed while its deployment inputs were being read."""
 
 
-def deployment_snapshot(scenario_id: str, read_compose: Callable[[], str]) -> tuple[str, dict[str, Any] | None]:
-    """(Compose to deploy, flag approval) taken from ONE version of the scenario.
+def deployment_snapshot(scenario_id: str, read_compose: Callable[[], str]
+                        ) -> tuple[str, dict[str, Any] | None, Any]:
+    """(Compose to deploy, flag approval, the scenario itself) taken from ONE version of the scenario.
+
+    Whatever else the caller derives for this deployment (the ports a kali-lab publishes, for one) must come
+    from the returned scenario, not from a later read.
 
     ``read_compose`` is the caller's own, fully checked way to get the generated Compose (it verifies that
     the Compose is what the current plan generates). The scenario is read before and after it; only when
@@ -452,7 +466,7 @@ def deployment_snapshot(scenario_id: str, read_compose: Callable[[], str]) -> tu
             approved = prepare(scenario_id, after)
             if approved is not None:
                 approved = {**approved, "compose_source_sha256": hashlib.sha256(compose.encode("utf-8")).hexdigest()}
-            return compose, approved
+            return compose, approved, after
     raise SnapshotChanged(scenario_id)
 
 
@@ -527,9 +541,14 @@ def replant_lab(lab_id: str, *, transport: Any, vmid: Any = None, generation_id:
 
 
 def invalidate(lab_id: str | None, code: str = E_RESET) -> None:
-    """The lab is about to be rolled back or restarted: its flag is no longer known to be there."""
+    """The lab is about to be rolled back or restarted: its flag is no longer known to be there.
+
+    Scoring for the lab is closed in this process BEFORE the state is written, so a database error while
+    writing leaves it closed (and is raised to the caller). It opens again only when a later plant records
+    ``planted``."""
     if not lab_id:
         return
+    rounds.close_scoring(lab_id)
     try:
         row = rounds.for_lab_raw(lab_id)
         if row is not None and row["ended_at"] is None and row["state"] in {"planted", "planting", "unknown"}:

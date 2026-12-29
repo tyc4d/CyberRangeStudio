@@ -331,12 +331,13 @@ def _is_attacker_host(host: dict[str, Any]) -> bool:
     return "attacker" in str(host.get("role", "")).casefold()
 
 
-def _target_ports(scenario_id: str, compose: str) -> list[dict[str, Any]]:
+def _target_ports(scenario_id: str, compose: str, ir: Any = None) -> list[dict[str, Any]]:
     """Ports the Target VM publishes to Kali: only what the approved plan lets the attacker reach.
 
     Services the plan keeps internal are not published. All containers share the Target's one address, so a
-    second service on the same port gets the next free port from 20000."""
-    plan = (store.get(scenario_id) or {}).get("environment_plan") or {}
+    second service on the same port gets the next free port from 20000. ``ir`` is the scenario version the
+    Compose was taken with; a deployment passes it so that ports, Compose and approval are one version."""
+    plan = ((store.get(scenario_id) if ir is None else ir) or {}).get("environment_plan") or {}
     services = set((yaml.safe_load(compose) or {}).get("services") or {})
     hosts = [h for h in plan.get("hosts") or [] if isinstance(h, dict) and h.get("id")]
     attackers = {h["id"] for h in hosts if _is_attacker_host(h)}
@@ -408,17 +409,17 @@ def _refuse_unapproved(approved: dict[str, Any] | None) -> dict[str, Any] | None
     return approved
 
 
-def _deployment_inputs(scenario_id: str) -> tuple[str, dict[str, Any] | None]:
-    """(Compose to deploy, flag approval) from ONE version of the scenario.
+def _deployment_inputs(scenario_id: str) -> tuple[str, dict[str, Any] | None, Any]:
+    """(Compose to deploy, flag approval, that scenario version) from ONE version of the scenario.
 
     The Compose handed to ``up``, the plan its placement belongs to and the approval are read together; a
     scenario that changes while they are read is read again, and one that keeps changing builds no lab."""
     from app.flags import planter
     try:
-        compose, approved = planter.deployment_snapshot(scenario_id, lambda: _compose_for(scenario_id))
+        compose, approved, ir = planter.deployment_snapshot(scenario_id, lambda: _compose_for(scenario_id))
     except planter.SnapshotChanged:
         raise LabError("not_ready", "the lab environment changed while it was being prepared; try again", 409) from None
-    return compose, _refuse_unapproved(approved)
+    return compose, _refuse_unapproved(approved), ir
 
 
 def start_lab(student_id: int, scenario_id: str | None = None) -> dict[str, Any]:
@@ -435,10 +436,10 @@ def start_lab(student_id: int, scenario_id: str | None = None) -> dict[str, Any]
         raise LabError("service_unavailable", "the lab service is not available", 503)
     scenario_id = _assigned_scenario(student_id, scenario_id)
     # Fail fast when the environment is not prepared or the planted exercise is not approved.
-    compose, _ = _deployment_inputs(scenario_id)
+    compose, _, snapshot_ir = _deployment_inputs(scenario_id)
     deploy_mode = KALI_LAB if kali_labs_enabled() else "analysis"
     if deploy_mode == KALI_LAB:
-        _target_ports(scenario_id, compose)
+        _target_ports(scenario_id, compose, snapshot_ir)
     now = time.time()
     lab_id = secrets.token_hex(8)
     try:
@@ -728,9 +729,9 @@ def _provision(lab_id: str) -> None:
             # After the queue, right before the lab is built, in one read: the Compose that is deployed,
             # the ports published from it and what is approved for the flag all belong to one version of
             # the scenario. A planted exercise without a valid approval builds no lab.
-            compose, approved_flag = _deployment_inputs(scenario_id)
+            compose, approved_flag, snapshot_ir = _deployment_inputs(scenario_id)
             digest = hashlib.sha256(compose.encode("utf-8")).hexdigest()
-            ports = _target_ports(scenario_id, compose) if kali else None
+            ports = _target_ports(scenario_id, compose, snapshot_ir) if kali else None
             if ports:
                 _update(lab_id, target_ports_json=json.dumps(ports))
             # Default deploy mode (analysis): a zero-NIC worker. No access network, no SSH.
@@ -869,6 +870,7 @@ def _schedule_recheck(lab_id: str) -> None:
         _RECHECKS.add(lab_id)
     try:
         from app.flags import planter
+        # Scoring for this lab is closed in memory first; that holds also when the write below fails.
         planter.invalidate(lab_id, planter.E_RECHECK)
     except Exception as exc:
         log.warning("lab %s flag could not be voided for a re-check: %s", lab_id, type(exc).__name__)
@@ -890,6 +892,23 @@ def _recheck_flag(lab_id: str) -> None:
     finally:
         with _FUTURES_LOCK:
             _RECHECKS.discard(lab_id)
+
+
+def instance_removed(vmid: int) -> str | None:
+    """An operator recovery removed the VM (for a kali-lab: both VMs) of a live student lab. Bring the lab's
+    own record in line: stop it, or give its exhausted teardown a new start. The ordinary teardown then finds
+    nothing left and closes the lab. Returns the lab id, or None when no live lab used that VM."""
+    live = ",".join("?" * len(LIVE_STATES))
+    with _Txn() as c:
+        row = c.execute(f"SELECT * FROM student_labs WHERE (vmid=? OR target_vmid=?) AND state IN ({live})",
+                        (vmid, vmid, *LIVE_STATES)).fetchone()
+    if row is None:
+        return None
+    if row["state"] == "teardown_failed":
+        retry_cleanup(row["lab_id"])
+    else:
+        _request_stop(row["student_id"], "operator_recovery")
+    return row["lab_id"]
 
 
 def retry_cleanup(lab_id: str) -> dict[str, Any]:

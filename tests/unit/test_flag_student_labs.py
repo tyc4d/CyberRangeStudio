@@ -248,7 +248,9 @@ def test_starting_again_while_ready_proves_the_flag_again(farm):
             store_auth.submit_flag(alice, SCN, flag)
     settle()
     assert len(farm.fences) == 2                                # the first plant and exactly one re-check
-    assert store_auth.exercise_score(alice, SCN)["flag_state"] == "failed"
+    assert provisioning.list_live()[0]["flag"]["state"] == "failed"
+    # For the student it stays closed until "planted" is positively recorded again.
+    assert store_auth.exercise_score(alice, SCN)["flag_state"] == "unknown"
     with pytest.raises(store_auth.FlagNotReady):
         store_auth.submit_flag(alice, SCN, flag)
 
@@ -371,3 +373,41 @@ def test_a_lab_whose_cleanup_ran_out_of_attempts_can_be_retried_by_the_operator(
     settle()
     assert provisioning.list_live() == [] and farm.reservations() == [] and provisioning.capacity()["in_use"] == 0
     assert provisioning.retry_cleanup(lab["lab_id"])["retried"] is False          # nothing left to retry
+
+
+# ----------------------------------------------------------------------------- third review
+
+def test_a_re_check_whose_void_cannot_be_written_still_refuses_the_old_flag(farm, monkeypatch):
+    """High 3: the containers restarted, the student asks for the lab again, the write that voids the old
+    read-back fails with a database error, and the background re-check has not run yet."""
+    import sqlite3
+    from app.flags import rounds as flag_rounds
+    alice = student("alice")
+    lab = start(alice)
+    flag = flag_in(farm, lab["vmid"])
+    farm.guests[lab["vmid"]].files.clear()
+    real = flag_rounds.set_state
+    monkeypatch.setattr(flag_rounds, "set_state",
+                        lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+    with provisioning._BACKEND_LOCK:                            # the re-check waits
+        assert provisioning.start_lab(alice)["state"] == "ready"
+        with pytest.raises(store_auth.FlagNotReady):
+            store_auth.submit_flag(alice, SCN, flag)
+        assert store_auth.exercise_score(alice, SCN)["flag_state"] == "unknown"
+        monkeypatch.setattr(flag_rounds, "set_state", real)
+    settle()
+    assert store_auth.submit_flag(alice, SCN, flag_in(farm, lab["vmid"]))["correct"] is True      # proven again
+
+
+def test_kali_ports_come_from_the_scenario_version_of_the_snapshot(farm):
+    """High 1: the ports a kali-lab publishes are derived from the same scenario version as its Compose."""
+    snapshot = {"environment_plan": {
+        "hosts": [{"id": "attacker", "role": "attacker", "networks": ["external"]},
+                  {"id": "web", "role": "web", "networks": ["external"], "services": [{"name": "w", "port": 80}]}],
+        "connections": [{"from_host": "attacker", "to_host": "web", "port": 80, "protocol": "tcp"}]}}
+    later = store.get(SCN)                                      # the stored scenario says something else by now
+    later["environment_plan"]["connections"] = [{"from_host": "attacker", "to_host": "web", "port": 443,
+                                                 "protocol": "tcp"}]
+    store.update(SCN, later, note="edit")
+    assert [p["port"] for p in provisioning._target_ports(SCN, COMPOSE, snapshot)] == [80]
+    assert [p["port"] for p in provisioning._target_ports(SCN, COMPOSE)] == [443]

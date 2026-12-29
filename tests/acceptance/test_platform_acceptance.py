@@ -397,20 +397,47 @@ def test_operator_recovers_a_lab_that_an_unfinished_flag_command_blocks(platform
     refused = teach.post(url, json={})                        # the command still runs in the guest: no proof
     assert refused.status_code == 409 and lab_vms(farm) == vms
     released = ok(teach.post(url, json={"destroy": True, "reason": "guest does not answer"}))
-    assert released["proof"] == "vm_destroyed" and lab_vms(farm) == {}
-
-    ok(teach.post(f"/api/instructor/labs/{stuck['lab_id']}/retry-cleanup"))
+    assert (released["proof"], released["removed"]) == ("own_vm_destroyed", True) and lab_vms(farm) == {}
+    # The recovery itself closed the student's lab record and the flag round: nothing is left to do by hand.
     assert provisioning.wait_idle(20)
+    assert teach.post(f"/api/instructor/labs/{stuck['lab_id']}/retry-cleanup").status_code == 409
     assert ok(teach.get("/api/instructor/labs"))["labs"] == [] and ok(alice.get("/api/student/lab"))["state"] == "none"
     with _placement_lock(platform.settings.reservation_db) as db:
         assert _reservations(db) == [] and pve_access.kali_labs(db) == []
     assert ok(teach.get("/api/instructor/flag-operations"))["operations"] == []
+    assert all(r["ended"] for r in rounds.scenario_rounds(sid, include_superseded=True))
     assert [(e["action"], e["result"]) for e in rounds.audit_log()] == [
-        ("recover_flag_operation", "refused:no_proof"), ("recover_flag_operation", "released:vm_destroyed"),
-        ("retry_lab_cleanup", "retried")]
+        ("list_flag_operations", "listed:1"), ("operator_denied", "denied"), ("operator_denied", "denied"),
+        ("recover_flag_operation", "intent"), ("recover_flag_operation", "refused:no_proof"),
+        ("recover_flag_operation", "intent"), ("recover_flag_operation", "released:own_vm_destroyed"),
+        ("retry_lab_cleanup", "intent"), ("retry_lab_cleanup", "refused"),
+        ("list_flag_operations", "listed:0")]
     flags = [value for guest in farm.guests.values() for value in guest.planted]
     disk = b"\n".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and p.name != "flag-keys.json")
     assert all(flag.encode() not in disk for flag in flags)
+
+
+def test_operator_removal_of_a_running_lab_closes_the_lab_the_round_and_the_capacity(platform):
+    """Critical 2.3: the student has not stopped the lab. After the operator removed it, nothing lists it
+    as ready or active any more, without a second manual step."""
+    teach, alice, farm = platform.as_user("teach"), platform.as_user("alice"), platform.farm
+    sid, _ = prepare(teach)
+    ok(teach.post(f"/api/instructor/exercises/{sid}/assign", json={"usernames": ["alice"]}))
+    farm.hang = True
+    start_lab(alice)
+    (operation,) = ok(teach.get("/api/instructor/flag-operations"))["operations"]
+    released = ok(teach.post(f"/api/instructor/flag-operations/{operation['operation_id']}/recover",
+                             json={"destroy": True}))
+    assert released["removed"] is True and lab_vms(farm) == {}
+    assert provisioning.wait_idle(20)
+    assert ok(alice.get("/api/student/lab"))["state"] == "none"
+    assert ok(teach.get("/api/instructor/labs"))["labs"] == [] and provisioning.capacity()["in_use"] == 0
+    assert all(r["ended"] for r in rounds.scenario_rounds(sid, include_superseded=True))
+    assert alice.post("/api/student/flag", json={"value": "CR{" + "0" * 32 + "}"}).status_code == 409
+    with _placement_lock(platform.settings.reservation_db) as db:
+        assert _reservations(db) == [] and pve_access.kali_labs(db) == []
+    start_lab(alice)                                          # and the student can simply start again
+    assert ok(alice.get("/api/student/exercise"))["exercise"]["flag_state"] == "planted"
 
 
 # ---------- instructor controls ----------

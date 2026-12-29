@@ -578,7 +578,10 @@ def test_operator_recovery_routes_are_instructor_only_and_audited(course, monkey
             assert client.post(f"/api/instructor/flag-operations/{'a' * 32}/recover",
                                json={"destroy": True}).status_code in (401, 403)
             assert client.post("/api/instructor/labs/x/retry-cleanup").status_code in (401, 403)
-        assert backend.calls == [] and rounds.audit_log() == []
+        assert backend.calls == []
+        denied = rounds.audit_log()                           # refused attempts are on the record too
+        assert {(e["action"], e["result"]) for e in denied} == {("operator_denied", "denied")} and len(denied) == 6
+        assert {e["actor_id"] for e in denied} == {0, student_id("alice")}
 
         (listed,) = ok(course.teach.get("/api/instructor/flag-operations"))["operations"]
         assert set(listed) == {"operation_id", "scenario_id", "host_id", "vmid", "state", "updated_at"}   # no nonce
@@ -586,15 +589,99 @@ def test_operator_recovery_routes_are_instructor_only_and_audited(course, monkey
         refused = course.teach.post(url, json={})
         assert refused.status_code == 409 and refused.json()["detail"]["reason"] == "no_proof"
         assert ok(course.teach.post(url, json={"destroy": True, "reason": "guest agent is dead"})) == {
-            "operation_id": "a" * 32, "released": True, "proof": "vm_destroyed"}
+            "operation_id": "a" * 32, "released": True, "proof": "vm_destroyed", "removed": False}
         assert course.teach.post(f"/api/instructor/flag-operations/{'b' * 32}/recover", json={}).status_code == 404
         assert course.teach.post("/api/instructor/labs/nope/retry-cleanup").status_code == 404
     finally:
         provisioning.set_backend_factory(None)
     teach_id = store_auth.get_user_by_username("teach")["id"]
-    log = [(e["action"], e["actor_id"], e["result"]) for e in rounds.audit_log()]
-    assert log == [("recover_flag_operation", teach_id, "refused:no_proof"),
+    log = [(e["action"], e["actor_id"], e["result"]) for e in rounds.audit_log() if e["action"] != "operator_denied"]
+    assert log == [("list_flag_operations", teach_id, "listed:1"),
+                   ("recover_flag_operation", teach_id, "intent"),
+                   ("recover_flag_operation", teach_id, "refused:no_proof"),
+                   ("recover_flag_operation", teach_id, "intent"),
                    ("recover_flag_operation", teach_id, "released:vm_destroyed"),
+                   ("recover_flag_operation", teach_id, "intent"),
                    ("recover_flag_operation", teach_id, "refused:not_found"),
+                   ("retry_lab_cleanup", teach_id, "intent"),
                    ("retry_lab_cleanup", teach_id, "refused")]
-    assert "guest agent is dead" in rounds.audit_log()[1]["detail"]
+    assert any("guest agent is dead" in (e["detail"] or "") for e in rounds.audit_log())
+
+
+# ----------------------------------------------------------------------------- third review
+
+def test_nothing_is_destroyed_when_the_audit_intent_cannot_be_written(course, monkeypatch):
+    """Critical 2.3: the audit write fails. The destructive call is not made at all."""
+    from app import provisioning
+    calls = []
+
+    class Backend:
+        def recover_flag_operation(self, operation_id, *, destroy=False):
+            calls.append((operation_id, destroy))
+            return {"found": True, "released": True, "removed": True, "proof": "own_vm_destroyed", "vmid": 900100,
+                    "scenario_id": SID, "host_id": "worker", "generation_id": "g"}
+
+    provisioning.set_backend_factory(lambda: Backend())
+    real_audit = rounds.audit
+    try:
+        def broken(action, **fields):
+            if fields.get("result") == "intent":
+                raise sqlite3.OperationalError("database is locked")
+            return real_audit(action, **fields)
+
+        monkeypatch.setattr(rounds, "audit", broken)
+        url = f"/api/instructor/flag-operations/{'a' * 32}/recover"
+        refused = course.teach.post(url, json={"destroy": True})
+        assert refused.status_code == 503 and refused.json()["detail"]["code"] == "audit_unavailable"
+        assert course.teach.post("/api/instructor/labs/x/retry-cleanup").status_code == 503
+        assert calls == []                                    # the backend was never asked
+
+        monkeypatch.setattr(rounds, "audit", real_audit)
+        assert ok(course.teach.post(url, json={"destroy": True}))["removed"] is True
+        assert calls == [("a" * 32, True)]
+        # The outcome write failing afterwards does not undo or hide the action: the intent is on record.
+        def outcome_fails(action, **fields):
+            if fields.get("result") != "intent":
+                raise sqlite3.OperationalError("database is locked")
+            return real_audit(action, **fields)
+
+        monkeypatch.setattr(rounds, "audit", outcome_fails)
+        assert course.teach.post(url, json={"destroy": True}).status_code == 200
+    finally:
+        provisioning.set_backend_factory(None)
+    intents = [e for e in rounds.audit_log() if e["result"] == "intent"]
+    assert len(intents) == 2 and all("destroy=True" in e["detail"] for e in intents)
+
+
+def test_a_stored_export_is_judged_by_what_it_contains(api, monkeypatch, tmp_path):
+    """High 5: an instructor exported while the plan named the flag place. Then the exercise got a typed
+    flag and the plan lost its flag contract. The old ZIP still tells where the flag was: instructors only."""
+    import zipfile
+    from app.poc import export as poc_export
+    approve(api)
+    ok(api.teach.post(f"/api/instructor/exercises/{SID}/assign", json={"usernames": ["alice"]}))
+    old_zip, plain_zip = tmp_path / "old.zip", tmp_path / "plain.zip"
+    with zipfile.ZipFile(old_zip, "w") as bundle:             # what the export wrote back then
+        bundle.writestr("scenario/scenario.json", json.dumps(store.get(SID)))
+        bundle.writestr("README.md", "export")
+    with zipfile.ZipFile(plain_zip, "w") as bundle:
+        bundle.writestr("scenario/scenario.json", json.dumps({"id": SID, "name": "no plan"}))
+
+    ok(api.teach.put(f"/api/instructor/exercises/{SID}", json={"flag": "FLAG{typed}"}))       # typed now
+    ir = store.get(SID)
+    for key in ("objectives", "scoring_objective_id"):        # and the current plan has no flag contract
+        ir["environment_plan"].pop(key)
+    ir["environment_plan"]["approval"] = {"approved": False}
+    store.update(SID, ir, note="plan without contract")
+
+    download = f"/api/poc/{SID}/export/download"
+    monkeypatch.setattr(poc_export, "latest_bundle", lambda scenario_id: old_zip)
+    for client in (api.anonymous, api.alice):
+        answer = client.get(download)
+        assert answer.status_code == 403 and b"flag.txt" not in answer.content and b"PK" not in answer.content[:2]
+    kept = api.teach.get(download)
+    assert kept.status_code == 200 and b"PK" == kept.content[:2]
+    old_zip.write_bytes(b"not a zip at all")                  # unreadable: cannot be ruled out, so instructors only
+    assert api.anonymous.get(download).status_code == 403
+    monkeypatch.setattr(poc_export, "latest_bundle", lambda scenario_id: plain_zip)
+    assert api.anonymous.get(download).status_code == 200     # a bundle without any placement stays as it was

@@ -49,6 +49,9 @@ class FlagFarm(Farm):
         self.hung: set[int] = set()
         self.alive: set[str] = set()
         self.flag_pids: set[int] = set()
+        self.scan_says = "gone 57\n"
+        self.still_running: set[int] = set()
+        self.status_patch: dict[str, object] = {}
         self.before_write = None
         self.exit_codes: dict[int, int] = {}
 
@@ -78,6 +81,10 @@ class FlagFarm(Farm):
             self.hung.add(result["pid"])
             self.alive.add(data["command"][data["command"].index("-e") + 1].split("=", 1)[1])
         if path.endswith("/agent/exec-status"):
+            if int(params["pid"]) in self.still_running:
+                return {"exited": 0}
+            if int(params["pid"]) in self.flag_pids:
+                result.update(self.status_patch)
             if self.cut and int(params["pid"]) in self.flag_pids:
                 result["out-truncated"] = True
             if int(params["pid"]) in self.exit_codes:
@@ -98,7 +105,7 @@ class FlagFarm(Farm):
         if command[:3] == ["/bin/sh", "-c", proxmox._FLAG_PROCESS_SCAN]:
             if self.scan_fails:
                 return 1, ""
-            return 0, ("alive\n" if command[4] + command[5] in self.alive else "gone\n")
+            return 0, ("alive\n" if command[4] + command[5] in self.alive else self.scan_says)
         if self.is_flag_command(command):
             assert command[1] == "-k" and command[4:8] == ["/usr/bin/docker", "exec", "-i", "-e"], command[:8]
             assert command[8].startswith("CR_FLAG_OP=")
@@ -345,26 +352,63 @@ def test_a_command_ended_by_the_time_limit_or_by_a_signal_is_not_finished(lab, t
     assert backend.down_kali_lab(SCN, host_id=LAB)["ok"] is False and lab_is_untouched(backend, farm, result)
 
 
-def test_an_operation_is_released_only_by_proof_from_the_same_vm(lab, tmp_path, monkeypatch):
+def test_an_operation_is_released_only_by_positive_proof_from_its_own_vm(lab, tmp_path, monkeypatch):
     backend, farm, result, operation = hung_lab(lab, tmp_path, monkeypatch)
-    target = result["target_vmid"]
+    target, pid = result["target_vmid"], operation["pid"]
 
-    # The same pid reports an exit, but the VM behind the VMID is another one now: no release.
+    def blocked():
+        with _placement_lock(backend.settings.reservation_db) as db:
+            return backend.resolve_flag_operation(target, db) is not None
+
+    assert blocked()                                           # the status cannot be read at all
     farm.hung.clear()
-    original = farm.vms[target]["config"]["description"]
-    describe(farm, target, lab_nonce="f" * 32)
-    assert backend.resolve_flag_operation(target) is not None
-    farm.vms[target]["config"]["description"] = original
-
-    # The pid can never be asked again, but a scan of the same VM finds no process of that operation.
-    farm.hung.add(operation["pid"])
-    assert backend.resolve_flag_operation(target) is not None  # the scan still finds the marker: alive
     farm.alive.clear()
-    assert backend.resolve_flag_operation(target) is None
+    farm.still_running.add(pid)                               # QGA: not exited. An empty scan changes nothing.
+    assert blocked()
+    farm.still_running.clear()
+    farm.alive.add(operation["operation_id"])                 # exited, but a process still carries the marker
+    assert blocked()
+    farm.alive.clear()
+    for answer in ("gone\n", "gone 0\n", "unreadable\n", "", "gone 57\nalive\n"):       # no countable "gone"
+        farm.scan_says = answer
+        assert blocked(), answer
+    farm.scan_says = "gone 57\n"
+    farm.scan_fails = True
+    assert blocked()
+    farm.scan_fails = False
+    for patch in ({"exited": "1"}, {"exited": "0"}, {"exitcode": 124}, {"exitcode": "0"}, {"signal": 9}):
+        farm.status_patch = patch                             # a status that is not a clean, well-formed exit
+        assert blocked(), patch
+    farm.status_patch = {}
+    assert backend.resolve_flag_operation(target) is not None  # without the reservation lock nothing is judged
+
+    # Everything is in order, but the VM behind the VMID is another one: no release.
+    original = farm.vms[target]["config"]["description"]
+    for change in ({"lab_nonce": "f" * 32}, {"creation_nonce": "0" * 12}, {"lab_role": "attacker"}):
+        describe(farm, target, **change)
+        assert blocked(), change
+        farm.vms[target]["config"]["description"] = original
+
+    assert not blocked()
     rows = proxmox._flag_operation_rows(backend.settings.reservation_db, "operation_id=?", (operation["operation_id"],))
-    assert rows[0]["state"] == "done"
+    assert (rows[0]["state"], rows[0]["resolution"]) == ("done", "process_exited_and_no_marker")
     assert planter.replant_lab("lab-k", transport=backend)["state"] == "planted"
     assert backend.down_kali_lab(SCN, host_id=LAB)["ok"] is True and target not in farm.vms
+
+
+def test_a_command_whose_reply_was_lost_is_never_proven_finished_by_an_empty_scan(lab, tmp_path, monkeypatch):
+    """The POST went out and no pid came back: the command may still be on its way. Finding no marker now
+    proves nothing; when the command arrives later, the lab must still be blocked."""
+    backend, farm, result = lab
+    install_planted_scenario(tmp_path, monkeypatch, SCN)
+    farm.no_pid = True
+    assert planter.plant_lab(kali_context(backend, result), prepared(SCN))["state"] == "unknown"
+    target = result["target_vmid"]
+    with _placement_lock(backend.settings.reservation_db) as db:
+        assert backend.resolve_flag_operation(target, db) is not None      # scan says "gone 57": still blocked
+    assert backend.recover_flag_operation(_active_flag_operation(backend.settings.reservation_db, target)[
+        "operation_id"])["reason"] == "no_proof"
+    assert backend.down_kali_lab(SCN, host_id=LAB)["ok"] is False and lab_is_untouched(backend, farm, result)
 
 
 def test_operator_recovery_releases_on_proof_or_after_a_proven_teardown_and_never_otherwise(lab, tmp_path,
@@ -375,8 +419,7 @@ def test_operator_recovery_releases_on_proof_or_after_a_proven_teardown_and_neve
     assert [o["operation_id"] for o in backend.unresolved_flag_operations()] == [op_id]
 
     refused = backend.recover_flag_operation(op_id)           # no proof, no teardown asked: nothing happens
-    assert refused == {"found": True, "released": False, "operation_id": op_id, "vmid": target,
-                       "scenario_id": SCN, "reason": "no_proof"}
+    assert (refused["released"], refused["removed"], refused["reason"]) == (False, False, "no_proof")
     assert lab_is_untouched(backend, farm, result)
     assert backend.recover_flag_operation("0" * 32) == {"found": False, "released": False}
 
@@ -391,11 +434,11 @@ def test_operator_recovery_releases_on_proof_or_after_a_proven_teardown_and_neve
     stuck = backend.recover_flag_operation(op_id, destroy=True)
     assert (stuck["released"], stuck["reason"]) == (False, "removal_not_confirmed")
     assert _active_flag_operation(backend.settings.reservation_db, target) is not None and target in farm.vms
-    assert backend._flag_teardown_authorized == set()         # the permission never outlives the one call
+    assert backend._flag_teardown_authorized == {}            # the permission never outlives the one call
 
     monkeypatch.setattr(backend, "_shutdown_and_destroy_owned", real_destroy)
     done = backend.recover_flag_operation(op_id, destroy=True)
-    assert (done["released"], done["proof"]) == (True, "vm_destroyed")
+    assert (done["released"], done["removed"], done["proof"]) == (True, True, "own_vm_destroyed")
     assert target not in farm.vms and result["vmid"] not in farm.vms
     with _placement_lock(backend.settings.reservation_db) as db:           # capacity and the subnet are free again
         assert proxmox._reservations(db) == [] and pve_access.kali_labs(db) == []
@@ -516,11 +559,12 @@ def pve(monkeypatch, tmp_path):
     snapshot = f"/api2/json/nodes/pve4-bbf/qemu/{VMID}/snapshot"
     backend.client.request = lambda method, path, **_: {"data": (
         [{"name": "deployed"}] if path == snapshot else
-        {"exited": backend.exited} if path.endswith("exec-status") else
+        {"exited": 1, "exitcode": 0} if path.endswith("exec-status") and backend.exited else
+        {"exited": 0} if path.endswith("exec-status") else
         {"description": f"compose_sha256={digest}"})}
 
     def guest_exec(vmid, command, input_data=None, on_pid=None, **_):
-        quiet = {"exitcode": 0, "stderr": "", "truncated": False}
+        quiet = {"exitcode": 0, "stderr": "", "truncated": False, "finished": True, "signalled": False}
         if command[:1] == ["/usr/bin/sha256sum"]:
             return {**quiet, "stdout": f"{backend.held_compose or digest}  {command[1]}\n"}
         if command[:2] == ["/usr/bin/docker", "compose"] and command[-3:-1] == ["ps", "-q"]:
@@ -528,14 +572,19 @@ def pve(monkeypatch, tmp_path):
         if command[:2] == ["/usr/bin/docker", "inspect"]:
             return {**quiet, "stdout": f"cr-demo-{SCENARIO}|web|true\n"}
         if command[:3] == ["/bin/sh", "-c", proxmox._FLAG_PROCESS_SCAN]:
-            return {**quiet, "stdout": "alive\n" if backend.alive else "gone\n"}
+            return {**quiet, "stdout": "alive\n" if backend.alive else "gone 41\n"}
         if command[:1] != ["/usr/bin/timeout"]:
             return {"exitcode": 0}
         if backend.hang:
             backend.hang, backend.alive = False, True
+            if on_pid is not None:
+                on_pid(4242)
             raise ProxmoxBackendError("guest process exceeded timeout")
+        if on_pid is not None:
+            on_pid(4242)
         code, out, err = backend.guest.run("web", command[10:], input_data)
-        return {"exitcode": code, "stdout": out, "stderr": err, "truncated": False}
+        return {"exitcode": code, "stdout": out, "stderr": err, "truncated": False, "finished": True,
+                "signalled": False}
 
     ps = {"exitcode": 0, "stdout": json.dumps({"Service": "web", "State": "running", "Health": "healthy"})}
     for name, value in {
@@ -544,7 +593,8 @@ def pve(monkeypatch, tmp_path):
             "bridge_v1_report": {"checked": True, "ok": True},
             "_next_vmid": VMID, "_clone_worker": None, "_owned_write": None, "_wait_qga": None, "_wait_stopped": None,
             "_get": {"status": "running"}, "_training_reset_gate": None, "_guest_write": None,
-            "isolation_report": ISOLATED, "_compose_ps": ps, "_shutdown_and_destroy_owned": None}.items():
+            "isolation_report": ISOLATED, "_compose_ps": ps, "_shutdown_and_destroy_owned": None,
+            "_verify_worker_absent": None}.items():
         monkeypatch.setattr(backend, name, Mock(return_value=value))
     monkeypatch.setattr(backend, "_assert_owned", Mock(side_effect=lambda *a, **k: description()))
     monkeypatch.setattr(backend, "_guest_exec", Mock(side_effect=guest_exec))
@@ -699,8 +749,10 @@ def test_after_a_planting_timeout_reset_and_down_are_refused_until_the_command_i
     # Only the write that hung was ever sent; nothing retried it.
     assert len(flag_commands(pve)) == 1 and rounds.get(up_result["flag"]["round_id"])["state"] == "unknown"
 
-    # Only proof releases it: a scan of the same worker finds no process of that operation any more.
+    # Only proof releases it: QGA reports the process ended AND a scan finds no process of that operation.
     pve.alive = False
+    assert manager.do_reset(SCENARIO)["ok"] is False           # the scan alone is not enough
+    pve.exited = True
     reset = manager.do_reset(SCENARIO)
     assert reset["ok"] is True and reset["flag"]["state"] == "planted"
 
@@ -998,10 +1050,10 @@ def test_the_deploy_events_socket_follows_the_role_rules(pve, tmp_path, monkeypa
         with pytest.raises(WebSocketDisconnect):
             replay(SCENARIO, token)
         text = replay("plain", token)
-        assert "cr-exercise" not in text and "customer_records" not in text and '"stage"' in text
+        assert "cr-exercise" not in text and "cannot open" not in text and '"stage"' in text
     seen = replay(SCENARIO, tokens["teach"])
     assert '"failed"' in seen and FLAG not in seen and "cr-exercise" not in seen      # scrubbed for everyone
-    assert "customer_records" in replay("plain", tokens["teach"])                     # an instructor keeps the text
+    assert "cannot open" in replay("plain", tokens["teach"])                          # an instructor keeps the text
 
 
 def test_local_lab_first_refused_for_isolation_is_planted_once_isolation_is_confirmed(local):
@@ -1015,3 +1067,158 @@ def test_local_lab_first_refused_for_isolation_is_planted_once_isolation_is_conf
     again = manager.do_up(SCENARIO)
     assert again["already_running"] is True and again["flag"]["state"] == "planted"
     assert again["flag"]["round_id"] == first["flag"]["round_id"]
+
+
+
+# ----------------------------------------------------------------------------- third review
+
+def test_an_old_operation_never_removes_a_new_worker_that_reuses_its_vmid(pve, monkeypatch):
+    """Critical 2.1, the review's sequence on the zero-NIC instructor worker: the operation's own worker is
+    removed, the release cannot be written, a new worker comes up at the SAME VMID, and the operator tries
+    the old operation again. The new worker is not this operation's to remove."""
+    pve.hang = True
+    first = manager.do_up(SCENARIO)
+    assert first["flag"]["state"] == "unknown"
+    op_id = _active_flag_operation(pve.settings.reservation_db, VMID)["operation_id"]
+    pve.recover_down = Mock(return_value={"found": True, "ok": True, "state": "removed", "vmid": VMID})
+
+    real_release = pve._release_flag_operation
+    monkeypatch.setattr(pve, "_release_flag_operation",
+                        Mock(side_effect=__import__("sqlite3").OperationalError("disk I/O error")))
+    half = pve.recover_flag_operation(op_id, destroy=True)
+    assert (half["removed"], half["released"], half["reason"]) == (True, False, "release_not_recorded")
+    assert pve._shutdown_and_destroy_owned.call_count == 1
+    monkeypatch.setattr(pve, "_release_flag_operation", real_release)
+    manager.flag_instance_removed(SCENARIO, vmid=VMID, host_id="worker", generation_id=half["generation_id"])
+
+    # The real allocator does not hand this VMID out while the operation is unresolved (see the farm test
+    # below). Here it is forced, as in the review: a new worker, same VMID, new generation and nonce.
+    pve.guest.files.clear()
+    second = manager.do_up(SCENARIO)
+    new_generation = second["deployment_record"]["details"]["generation_id"]
+    assert second["ok"] is True and new_generation != half["generation_id"]
+
+    # Bringing the new worker up already settled the old operation, on proof: its own VM is gone, the VMID
+    # is reserved under another generation. It was released without touching anything.
+    old = proxmox._flag_operation_rows(pve.settings.reservation_db, "operation_id=?", (op_id,))[0]
+    assert (old["state"], old["resolution"]) == ("done", "own_vm_replaced")
+    again = pve.recover_flag_operation(op_id, destroy=True)   # the operator repeats the old recovery
+    assert again == {"found": False, "released": False}
+    assert pve._shutdown_and_destroy_owned.call_count == 1    # nothing more was removed
+    with _placement_lock(pve.settings.reservation_db) as db:
+        assert _reservation(db, VMID)["generation_id"] == new_generation      # the new worker and its reservation stay
+    assert pve.unresolved_flag_operations() == []
+
+
+def test_a_vmid_with_an_unresolved_operation_is_not_given_to_a_new_vm(lab, tmp_path, monkeypatch):
+    backend, farm, result, _ = hung_lab(lab, tmp_path, monkeypatch)
+    target = result["target_vmid"]
+    farm.vms.pop(target)                                      # even if the VMID looked free on the farm
+    assert backend._next_vmid() != target and backend._next_vmid(exclude={result["vmid"]}) != target
+
+
+@pytest.mark.parametrize("change", [{"lab_nonce": "f" * 32}, {"creation_nonce": "0" * 12}, {"lab_role": "attacker"}])
+def test_operator_teardown_refuses_a_lab_that_is_not_provably_the_operations_own(lab, tmp_path, monkeypatch, change):
+    """Critical 2.1 on a kali-lab: only the live nonce or role of the Target differs. Zero deletions."""
+    backend, farm, result, operation = hung_lab(lab, tmp_path, monkeypatch)
+    describe(farm, result["target_vmid"], **change)
+    refused = backend.recover_flag_operation(operation["operation_id"], destroy=True)
+    assert (refused["released"], refused["removed"], refused["reason"]) == (False, False, "not_the_operations_vm")
+    with _placement_lock(backend.settings.reservation_db) as db:
+        assert (result["vmid"] in farm.vms and result["target_vmid"] in farm.vms
+                and _reservation(db, result["vmid"]) and _reservation(db, result["target_vmid"])
+                and pve_access.kali_lab(db, SCN, LAB)["state"] == "active")
+    assert backend._flag_teardown_authorized == {}
+
+
+def test_the_destroy_permission_is_for_one_vm_instance_not_for_a_vmid(lab, tmp_path, monkeypatch):
+    backend, farm, result, operation = hung_lab(lab, tmp_path, monkeypatch)
+    target = result["target_vmid"]
+    backend._flag_teardown_authorized[target] = "0" * 64      # a permission for some other instance at this VMID
+    with pytest.raises(ProxmoxBackendError, match="flag operation"):
+        backend._shutdown_and_destroy_owned(target, SCN, TARGET_HOST, creation_nonce="whatever")
+    assert target in farm.vms
+
+
+@pytest.mark.parametrize("patch, state", [
+    ({"exited": "0"}, "unknown"), ({"exited": "1"}, "unknown"), ({"exited": "yes"}, "unknown"),
+    ({"exitcode": "0"}, "unknown"), ({"exitcode": True}, "unknown"), ({"signal": 9}, "unknown")])
+def test_a_flag_command_with_a_malformed_or_contradictory_end_state_is_never_planted(lab, tmp_path, monkeypatch,
+                                                                                    patch, state):
+    """High 6: `exited` as a string, an exit code that is no number, exit 0 together with a signal. The
+    result and the block agree: not planted, and the operation stays unresolved."""
+    backend, farm, result = lab
+    install_planted_scenario(tmp_path, monkeypatch, SCN)
+    monkeypatch.setattr(backend.settings, "task_timeout", 1, raising=False)
+    monkeypatch.setattr(proxmox, "FLAG_GUEST_KILL_GRACE", -65)           # do not wait a minute for a status that never ends
+    farm.status_patch = patch
+    outcome = planter.plant_lab(kali_context(backend, result), prepared(SCN))
+    assert outcome["state"] == state and outcome["placement_verified"] is False, patch
+    assert _active_flag_operation(backend.settings.reservation_db, result["target_vmid"])["state"] == "uncertain"
+
+
+def test_the_instructor_deployment_and_round_are_closed_after_an_operator_removal(pve):
+    """Critical 2.3 at the backend/manager level: after the worker was removed nothing lists it as active."""
+    pve.hang = True
+    first = manager.do_up(SCENARIO)
+    op_id = _active_flag_operation(pve.settings.reservation_db, VMID)["operation_id"]
+    done = pve.recover_flag_operation(op_id, destroy=True)
+    assert (done["released"], done["removed"]) == (True, True)
+    assert rounds.end_instance(done["vmid"], done["generation_id"]) == [first["deployment_record"]["details"]["flag_lab_id"]]
+    manager.flag_instance_removed(SCENARIO, vmid=done["vmid"], host_id=done["host_id"],
+                                  generation_id=done["generation_id"])
+    assert manager._active_proxmox_deployment(SCENARIO) is None
+    assert rounds.get(first["flag"]["round_id"])["ended_at"] is not None
+    pve.recover_down = Mock(return_value={"found": False, "ok": True, "state": "not_found"})
+    assert manager.do_down(SCENARIO)["ok"] is True            # "already stopped", no manual reconciliation
+    pve.guest.files.clear()
+    assert manager.do_up(SCENARIO)["flag"]["state"] == "planted"          # and a new deployment works
+
+
+def test_structured_location_text_in_backend_errors_is_not_kept(pve):
+    """High 4: the backend's error text carries the placement as data, not only the fixed path."""
+    leak = ('teardown failed: {"host": "web", "table": "customer_records", "column": "exercise_note", "row_key": 9001}'
+            " profile=postgres-synthetic-row-v1 path /tmp/.cr-exercise/flag.txt " + FLAG)
+    manager.do_up(SCENARIO)
+    pve.recover_down = Mock(return_value={"found": True, "ok": False, "state": "uncertain", "error": leak})
+    down = manager.do_down(SCENARIO)
+    kept = json.dumps([down, manager.records(SCENARIO)])
+    for secret in (FLAG, "customer_records", "exercise_note", '"web"', "cr-exercise", "synthetic-row",
+                   '\\"host\\"', "row_key"):
+        assert secret not in kept, secret
+    import re
+    assert not re.search(r"\b9001\b", kept)
+    assert down["ok"] is False and "teardown failed" in kept
+
+
+def test_an_operator_retry_while_the_old_operation_is_still_listed_does_not_touch_the_new_worker(pve, monkeypatch):
+    """The same sequence, but the operator's retry comes before anything else looked at the operation:
+    the recovery itself sees that the VM is not the operation's own and removes nothing."""
+    pve.hang = True
+    manager.do_up(SCENARIO)
+    op_id = _active_flag_operation(pve.settings.reservation_db, VMID)["operation_id"]
+    with _placement_lock(pve.settings.reservation_db) as db:          # the VMID now belongs to a newer reservation
+        db.execute("UPDATE pve_worker_reservations SET generation_id=? WHERE vmid=?", ("9" * 32, VMID))
+        db.commit()
+    again = pve.recover_flag_operation(op_id, destroy=True)
+    assert (again["released"], again["removed"], again["proof"]) == (True, False, "own_vm_replaced")
+    pve._shutdown_and_destroy_owned.assert_not_called()
+    with _placement_lock(pve.settings.reservation_db) as db:
+        assert _reservation(db, VMID)["generation_id"] == "9" * 32
+
+    # Same generation but another creation nonce in the live VM: not provably its own, and not provably
+    # replaced either. Nothing is removed and nothing is released.
+    pve.hang = True
+    pve.alive = False
+    pve.recover_down = Mock(return_value={"found": True, "ok": True, "state": "removed", "vmid": VMID})
+    manager.record(SCENARIO, "down", "stopped", {"backend": "proxmox"})
+    with _placement_lock(pve.settings.reservation_db) as db:
+        db.execute("DELETE FROM pve_worker_reservations")
+        db.commit()
+    pve.guest.files.clear()
+    manager.do_up(SCENARIO)
+    op_id = _active_flag_operation(pve.settings.reservation_db, VMID)["operation_id"]
+    pve.describe = {"creation_nonce": "0" * 12}
+    refused = pve.recover_flag_operation(op_id, destroy=True)
+    assert (refused["released"], refused["removed"], refused["reason"]) == (False, False, "not_the_operations_vm")
+    pve._shutdown_and_destroy_owned.assert_not_called()
