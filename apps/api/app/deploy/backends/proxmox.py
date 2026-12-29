@@ -2967,50 +2967,62 @@ class ProxmoxBackend:
             if not rows:
                 return {"found": False, "released": False}
             operation = rows[0]
-            vmid = operation["vmid"]
-            result: dict[str, Any] = {"found": True, "released": False, "operation_id": operation["operation_id"],
-                                      "vmid": vmid, "scenario_id": operation["scenario_id"],
-                                      "host_id": operation["host_id"], "generation_id": operation["generation_id"],
-                                      "lab_host_id": operation.get("lab_host_id"), "removed": False}
-            if operation["state"] == "done":
-                # Asked again about an operation that is already released (the caller may have been
-                # interrupted before it closed its own records). Nothing is done here; the answer says
-                # whether the operation's OWN VM is provably gone now, so the caller can finish closing.
-                gone = self._flag_instance(operation, reservation_db) in {"absent", "replaced"}
-                return {**result, "released": True, "already_released": True, "proof": operation.get("resolution"),
-                        "removed": gone}
+            outcome = self._recover_flag_operation_locked(operation, destroy, reservation_db)
+            # Whatever happened above and whichever branch answered: is the operation's OWN VM provably gone
+            # now? That, read here from the farm and the reservations, is what obliges the caller to close
+            # the records of that VM instance. It is recomputed on every call, never remembered.
+            outcome["removed"] = self._flag_instance(operation, reservation_db) in {"absent", "replaced"}
+            current = _flag_operation_rows(self.settings.reservation_db, "operation_id=?", (operation["operation_id"],))
+            outcome["released"] = bool(current) and current[0]["state"] == "done"
+            if outcome["released"]:
+                outcome.setdefault("proof", current[0].get("resolution"))
+                outcome.pop("reason", None) if outcome.get("reason") == "release_not_recorded" else None
+            return outcome
+
+    def _recover_flag_operation_locked(self, operation: Mapping[str, Any], destroy: bool,
+                                       reservation_db: sqlite3.Connection) -> dict[str, Any]:
+        vmid = operation["vmid"]
+        result: dict[str, Any] = {"found": True, "released": False, "operation_id": operation["operation_id"],
+                                  "vmid": vmid, "scenario_id": operation["scenario_id"],
+                                  "host_id": operation["host_id"], "generation_id": operation["generation_id"],
+                                  "lab_host_id": operation.get("lab_host_id"), "removed": False}
+        if operation["state"] == "done":
+            # Asked again about an operation that is already released (the caller may have been interrupted
+            # before it closed its own records). Nothing is done here.
+            return {**result, "already_released": True, "proof": operation.get("resolution")}
+        try:
             if self.resolve_flag_operation(vmid, reservation_db) is None:
-                done = _flag_operation_rows(self.settings.reservation_db, "operation_id=?", (operation["operation_id"],))
-                return {**result, "released": True, "proof": done[0]["resolution"] if done else None}
-            if not destroy:
-                return {**result, "reason": "no_proof"}
-            if self._flag_instance(operation, reservation_db) != "same":
-                # Not provably the operation's own VM: it is not this operation's to remove.
-                return {**result, "reason": "not_the_operations_vm"}
-            self._flag_teardown_authorized[vmid] = operation["creation_sha256"]
-            try:
-                if operation.get("lab_host_id"):
-                    removal = self._down_kali_locked(operation["scenario_id"], operation["lab_host_id"], reservation_db)
-                else:
-                    removal = self._down_locked(operation["scenario_id"], vmid=vmid,
-                                                host_id=operation["host_id"], reservation_db=reservation_db)
-                removed = isinstance(removal, Mapping) and removal.get("ok") is True
-                if removed:
-                    self._verify_worker_absent(vmid)          # the proof: that VM does not exist any more
-            except (PveError, ProxmoxBackendError, AccessError, sqlite3.Error):
-                removed = False
-            finally:
-                self._flag_teardown_authorized.pop(vmid, None)
-            if not removed:
-                return {**result, "reason": "removal_not_confirmed"}
-            result["removed"] = True
-            try:
-                self._release_flag_operation(operation["operation_id"], "own_vm_destroyed")
-            except sqlite3.Error:
-                # The VM is gone but the release could not be written. Trying again later finds the
-                # operation's own VM absent (or its VMID never reused) and releases without touching anything.
-                return {**result, "reason": "release_not_recorded"}
-            return {**result, "released": True, "proof": "own_vm_destroyed"}
+                return result
+        except sqlite3.Error:
+            return {**result, "reason": "release_not_recorded"}
+        if not destroy:
+            return {**result, "reason": "no_proof"}
+        if self._flag_instance(operation, reservation_db) != "same":
+            # Not provably the operation's own VM: it is not this operation's to remove.
+            return {**result, "reason": "not_the_operations_vm"}
+        self._flag_teardown_authorized[vmid] = operation["creation_sha256"]
+        try:
+            if operation.get("lab_host_id"):
+                removal = self._down_kali_locked(operation["scenario_id"], operation["lab_host_id"], reservation_db)
+            else:
+                removal = self._down_locked(operation["scenario_id"], vmid=vmid,
+                                            host_id=operation["host_id"], reservation_db=reservation_db)
+            removed = isinstance(removal, Mapping) and removal.get("ok") is True
+            if removed:
+                self._verify_worker_absent(vmid)          # the proof: that VM does not exist any more
+        except (PveError, ProxmoxBackendError, AccessError, sqlite3.Error):
+            removed = False
+        finally:
+            self._flag_teardown_authorized.pop(vmid, None)
+        if not removed:
+            return {**result, "reason": "removal_not_confirmed"}
+        try:
+            self._release_flag_operation(operation["operation_id"], "own_vm_destroyed")
+        except sqlite3.Error:
+            # The VM is gone but the release could not be written. The next call finds the operation's own
+            # VM absent and releases without touching anything.
+            return {**result, "reason": "release_not_recorded"}
+        return result
 
     @contextmanager
     def fenced_guest_session(self, scenario_id: str, *, vmid: int, host_id: str, generation_id: str, role: str,

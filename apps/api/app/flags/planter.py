@@ -311,7 +311,7 @@ def plant_and_verify(lab_context: LabContext, approved_placement: dict[str, Any]
              "compose_sha256": context.compose_sha256, "placement_digest": approved_placement["placement_digest"],
              "role": context.role, "host_id": context.host_id, "backend": context.backend}
     def refuse(state: str, code: str) -> dict[str, Any]:
-        rounds.mark_void(context.lab_id)                      # refused: whatever was proven before no longer counts
+        rounds.mark_void(context.lab_id, operation)           # refused: whatever was proven before no longer counts
         rounds.set_state(round_id, state, error_code=code, operation_id=operation)
         return rounds.view(rounds.get(round_id))
 
@@ -333,7 +333,7 @@ def plant_and_verify(lab_context: LabContext, approved_placement: dict[str, Any]
     try:
         # Before the lab is touched: any earlier verification is void, durably, also across a crash of this
         # process or a failed write below. If this cannot be written, nothing is started.
-        rounds.mark_void(context.lab_id)
+        rounds.mark_void(context.lab_id, operation)
         claimed = rounds.set_state(round_id, "planting", operation_id=operation, count_attempt=True)
         if not claimed or not claimed.get("applied"):
             return _current(round_id, round_row)
@@ -565,14 +565,16 @@ def invalidate(lab_id: str | None, code: str = E_RESET) -> None:
     lab is already non-scoring, now and after a restart, until a plant writes ``planted`` for it again."""
     if not lab_id:
         return
-    rounds.mark_void(lab_id)
+    token = secrets.token_hex(8)
+    # The marker carries this void's own token, so a plant that started earlier can neither remove it nor,
+    # once the row below is updated, record its result.
+    rounds.mark_void(lab_id, token)
     try:
         row = rounds.for_lab_raw(lab_id)
         if row is not None and row["ended_at"] is None:
-            # A new operation token: a plant that started earlier can no longer record its result.
             rounds.set_state(row["round_id"], "unknown" if row["state"] in {"planted", "planting", "unknown"}
                              else row["state"], error_code=code if row["state"] in {"planted", "planting", "unknown"}
-                             else row["error_code"], operation_id=secrets.token_hex(8))
+                             else row["error_code"], operation_id=token)
     except Exception as exc:
         log.warning("flag round of lab %s is void (durably) but its row was not updated: %s", lab_id,
                     type(exc).__name__)

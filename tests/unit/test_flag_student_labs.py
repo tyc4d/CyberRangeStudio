@@ -444,7 +444,7 @@ def test_a_re_check_does_not_start_when_the_void_cannot_be_written_at_all(farm, 
     alice = student("alice")
     lab = start(alice)
     fences = len(farm.fences)
-    monkeypatch.setattr(flag_rounds, "mark_void", lambda lab_id: (_ for _ in ()).throw(OSError("no space left")))
+    monkeypatch.setattr(flag_rounds, "mark_void", lambda *a: (_ for _ in ()).throw(OSError("no space left")))
     assert provisioning.start_lab(alice)["state"] == "ready"
     settle()
     assert len(farm.fences) == fences and farm.guests[lab["vmid"]].planted      # the lab was not touched

@@ -933,10 +933,24 @@ def instance_removed(lab_id: str, vmid: int) -> str | None:
     if row["state"] == "stopping":
         return row["lab_id"]              # its teardown is already on its way
     if row["state"] == "teardown_failed":
-        retry_cleanup(row["lab_id"])
+        # Its teardown gave up while the VM was blocked. Nothing of the lab is left now, so one more run,
+        # done here and not in the background, closes it; the caller sees the lab closed when this returns.
+        with _Txn() as c:
+            c.execute("UPDATE student_labs SET cleanup_attempts=0, boot=?, updated_at=? WHERE lab_id=?",
+                      (_BOOT, time.time(), lab_id))
+        _teardown(lab_id)
     else:
         _request_stop(row["student_id"], "operator_recovery")
     return row["lab_id"]
+
+
+def lab_still_holds(lab_id: str, vmid: int) -> bool:
+    """True while this lab's own record still counts the removed VM as its lab: ready, being built or with a
+    teardown that gave up. A lab that is stopping is on its way out by itself."""
+    with _Txn() as c:
+        row = c.execute("SELECT state FROM student_labs WHERE lab_id=? AND (vmid=? OR target_vmid=?)",
+                        (lab_id, vmid, vmid)).fetchone()
+    return row is not None and row["state"] in {"ready", "provisioning", "queued", "teardown_failed"}
 
 
 def retry_cleanup(lab_id: str) -> dict[str, Any]:

@@ -9,11 +9,15 @@ derived on demand from the round's key id and its server-owned identity.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -26,29 +30,61 @@ _BOOT = secrets.token_hex(8)
 
 
 def _void_marker(lab_id: str) -> Path:
-    # Beside the auth database, one empty file per lab; the name is a digest, so any lab id is a safe name.
+    # Beside the auth database, one small file per lab; the name is a digest, so any lab id is a safe name.
     return Path(store_auth._DB).parent / "flag-void" / hashlib.sha256(lab_id.encode()).hexdigest()
 
 
-def mark_void(lab_id: str) -> None:
-    """Durably declare the lab's read-back void, independent of the database. Raises OSError when even this
-    cannot be written: then the caller must not go on.
+_MARKER_GUARD = threading.Lock()
 
-    The marker is written BEFORE anything is done to the lab and before the round's row is changed, so a
-    database error or an API restart afterwards finds the lab already non-scoring. Only a ``planted`` that
-    was really written for the operation that holds the round removes it."""
-    marker = _void_marker(lab_id)
-    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
+
+@contextlib.contextmanager
+def _marker_lock():
+    """One lock for every read-modify-write of a void marker: this process's threads and, through a lock
+    file, other API processes. Writing a newer void and deleting an older one can never interleave."""
+    directory = Path(store_auth._DB).parent / "flag-void"
+    created = not directory.exists()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if created:
+        _fsync_directory(directory.parent)        # the new directory's own entry is durable as well
+    with _MARKER_GUARD:
+        descriptor = os.open(directory / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield directory
+        finally:
+            os.close(descriptor)                  # closing releases the lock
+
+
+def _fsync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
-    directory = os.open(marker.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+
+
+def mark_void(lab_id: str, token: str) -> None:
+    """Durably declare the lab's read-back void, independent of the database. Raises OSError when even this
+    cannot be written: then the caller must not go on.
+
+    The marker is written BEFORE anything is done to the lab and before the round's row is changed, so a
+    database error or an API restart afterwards finds the lab already non-scoring. It holds the token of
+    the operation that declared the void; a later void replaces the token. Only the operation whose token
+    the marker holds can remove it (``_clear_void``): the newest void always wins, whatever the order in
+    which calls finish."""
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{8,64}", token):
+        raise ValueError("a void needs the token of the operation that declares it")
+    with _marker_lock() as directory:
+        marker = _void_marker(lab_id)
+        temporary = directory / f".{marker.name}.{secrets.token_hex(8)}"
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(descriptor, token.encode())
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(temporary, marker)             # the whole token or the old one, never half of it
+        _fsync_directory(directory)
 
 
 def is_void(lab_id: str) -> bool:
@@ -59,8 +95,32 @@ def is_void(lab_id: str) -> bool:
         return True
 
 
-def _clear_void(lab_id: str) -> None:
-    _void_marker(lab_id).unlink(missing_ok=True)
+def _clear_void(lab_id: str, token: str | None) -> bool:
+    """Remove the lab's void marker if, and only if, it still holds this operation's token.
+
+    Compare and delete happen under the marker lock. A void that was declared after this operation
+    started carries another token and stays. True when no marker is left."""
+    with _marker_lock() as directory:
+        marker = _void_marker(lab_id)
+        try:
+            held = marker.read_text()
+        except FileNotFoundError:
+            return True
+        if token is None or not secrets.compare_digest(held, token):
+            return False
+        marker.unlink()
+        _fsync_directory(directory)
+        return True
+
+
+def _drop_void(lab_id: str) -> None:
+    """The round is ended and can never score again: its marker is not needed any more."""
+    try:
+        with _marker_lock() as directory:
+            _void_marker(lab_id).unlink(missing_ok=True)
+            _fsync_directory(directory)
+    except OSError:
+        pass                                      # a leftover marker only keeps an ended round non-scoring
 
 
 def _effective_state(row: sqlite3.Row | dict[str, Any]) -> str:
@@ -170,8 +230,10 @@ def set_state(round_id: str, state: str, *, error_code: str | None = None, opera
              expect_operation, expect_operation)).rowcount == 1
         row = c.execute("SELECT * FROM flag_rounds WHERE round_id=?", (round_id,)).fetchone()
     if applied and verified and expect_operation is not None:
-        # This very call wrote "planted" for the operation that holds the round: the lab is proven again.
-        _clear_void(row["lab_id"])
+        # This very call wrote "planted" for the operation that holds the round. The marker goes only if
+        # it is still this operation's own: a void declared meanwhile (its row update may have failed, so
+        # the row above could still be written) keeps the lab non-scoring.
+        _clear_void(row["lab_id"], expect_operation)
     result = view(row)
     return None if result is None else {**result, "applied": applied}
 
@@ -184,6 +246,9 @@ def end_lab(lab_id: str) -> None:
                   "state=CASE WHEN state='planting' THEN 'unknown' ELSE state END, "
                   "placement_verified=CASE WHEN state='planted' THEN placement_verified ELSE 0 END "
                   "WHERE lab_id=? AND ended_at IS NULL", (now, now, lab_id))
+        ended = c.execute("SELECT 1 FROM flag_rounds WHERE lab_id=? AND ended_at IS NOT NULL", (lab_id,)).fetchone()
+    if ended is not None:
+        _drop_void(lab_id)
 
 
 def end_instance(vmid: int, generation_id: str | None) -> list[dict[str, Any]]:
@@ -202,6 +267,16 @@ def end_instance(vmid: int, generation_id: str | None) -> list[dict[str, Any]]:
         if row["ended_at"] is None:
             end_lab(row["lab_id"])
     return rows
+
+
+def open_instance_rounds(vmid: int, generation_id: str | None) -> list[str]:
+    """Lab ids of the rounds of this VM instance that are not ended. Read fresh from the database."""
+    if not generation_id:
+        return []
+    with store_auth._LOCK, _connection() as c:
+        return [row["lab_id"] for row in c.execute(
+            "SELECT lab_id FROM flag_rounds WHERE vmid=? AND generation_id=? AND ended_at IS NULL",
+            (vmid, generation_id)).fetchall()]
 
 
 def get(round_id: str) -> dict[str, Any] | None:

@@ -273,48 +273,47 @@ def recover_flag_operation(operation_id: str, body: RecoverBody | None = None, u
             outcome = {"found": True, "released": False, "reason": f"backend_error:{type(exc).__name__}"}
     finally:
         provisioning._BACKEND_LOCK.release()
-    closed = True
+    remaining: list[str] = []
     if outcome.get("removed"):
-        # The operation's own VM is provably gone. Close everything that still calls it running: the flag
-        # rounds of that VM instance, the instructor deployment, the student lab. Each step is idempotent
-        # and bound to the instance's reservation generation, so this also finishes a recovery that was
-        # interrupted after the removal: asking again for the same operation runs it again.
-        closed = _close_removed_instance(outcome, operation_id)
+        # The operation's own VM is provably gone. What still has to be closed is not taken from this
+        # call's own steps but read from the records, every time: is the operation released, are the flag
+        # rounds of that VM instance ended, is the instructor deployment closed, is the student lab closed?
+        # Each closing step is idempotent and bound to the instance's reservation generation. So a recovery
+        # that was interrupted anywhere (also after a failed release write) is finished by asking again.
+        _close_removed_instance(outcome, operation_id)
+        remaining = _still_open(outcome)
     result = ("released:" + str(outcome.get("proof"))) if outcome.get("released") else (
         "refused:" + str(outcome.get("reason") or "not_found"))
-    if outcome.get("removed") and not outcome.get("released"):
-        result = "removed_not_released:" + str(outcome.get("reason"))
     if outcome.get("already_released"):
         result = "already_" + result
     if outcome.get("removed"):
-        result += ":records_closed" if closed else ":records_not_closed"
+        result += ":records_closed" if not remaining else ":still_open=" + ",".join(remaining)
     _audit_outcome("recover_flag_operation", user, result, detail, outcome.get("scenario_id"))
     if not outcome.get("found"):
-        raise HTTPException(status_code=404, detail={"code": "no_operation", "message": "no such unresolved operation"})
+        raise HTTPException(status_code=404, detail={"code": "no_operation", "message": "no such operation"})
+    if remaining:
+        # The VM is gone but something still says otherwise. Not a success: the same request finishes it.
+        raise HTTPException(status_code=503, detail={
+            "code": "recovery_not_finished", "removed": True, "remaining": remaining,
+            "message": "the lab was removed but its recovery is not finished; send the request again"})
     if not outcome.get("released"):
         raise HTTPException(status_code=409, detail={"code": "not_released", "reason": outcome.get("reason"),
-                                                     "removed": bool(outcome.get("removed")),
+                                                     "removed": False,
                                                      "message": "the operation was not released"})
-    if not closed:
-        # The VM is gone but a record still says otherwise. Asking again finishes it.
-        raise HTTPException(status_code=503, detail={
-            "code": "records_not_closed", "removed": True,
-            "message": "the lab was removed but its records are not closed yet; send the request again"})
     return {"operation_id": operation_id, "released": True, "proof": outcome.get("proof"),
             "removed": bool(outcome.get("removed"))}
 
 
-def _close_removed_instance(outcome: dict[str, Any], operation_id: str) -> bool:
-    """Close the rounds, the instructor deployment and the student lab of one removed VM instance.
-    True when every step ran; False leaves the rest for the next request."""
+def _close_removed_instance(outcome: dict[str, Any], operation_id: str) -> None:
+    """Close the rounds, the instructor deployment and the student lab of one removed VM instance. Every
+    step runs, whatever the others did; what is left afterwards is judged by ``_still_open``."""
     from app import provisioning
     from app.deploy import manager
-    done = True
     try:
         ended = rounds.end_instance(outcome["vmid"], outcome.get("generation_id"))
     except Exception as exc:
         log.error("recovery of %s: flag rounds not closed: %s", operation_id[:64], type(exc).__name__)
-        ended, done = [], False
+        ended = []
     steps = [lambda: manager.flag_instance_removed(outcome["scenario_id"], vmid=outcome["vmid"],
                                                    host_id=outcome.get("host_id"),
                                                    generation_id=outcome.get("generation_id"))]
@@ -325,8 +324,38 @@ def _close_removed_instance(outcome: dict[str, Any], operation_id: str) -> bool:
             step()
         except Exception as exc:
             log.error("recovery of %s: a record was not closed: %s", operation_id[:64], type(exc).__name__)
-            done = False
-    return done
+
+
+def _still_open(outcome: dict[str, Any]) -> list[str]:
+    """What the records still show as open for the removed VM instance, read again now. A part that cannot
+    be read counts as open."""
+    from app import provisioning
+    from app.deploy import manager
+    vmid, generation = outcome["vmid"], outcome.get("generation_id")
+    remaining = [] if outcome.get("released") else ["operation"]
+    try:
+        open_rounds = rounds.open_instance_rounds(vmid, generation)
+        if open_rounds:
+            remaining.append("round")
+        with store_auth._LOCK, store_auth._conn() as c:
+            labs = [row["lab_id"] for row in c.execute(
+                "SELECT lab_id FROM flag_rounds WHERE vmid=? AND generation_id IS ? AND owner_kind='student'",
+                (vmid, generation)).fetchall()]
+    except Exception:
+        remaining.append("round")
+        labs = []
+    try:
+        active = manager._active_proxmox_deployment(outcome["scenario_id"]) if outcome.get("host_id") == "worker" else None
+        if active is not None and active.get("vmid") == vmid and active.get("generation_id") == generation:
+            remaining.append("deployment")
+    except Exception:
+        remaining.append("deployment")
+    try:
+        if any(provisioning.lab_still_holds(lab_id, vmid) for lab_id in labs):
+            remaining.append("lab")
+    except Exception:
+        remaining.append("lab")
+    return remaining
 
 
 @router.post("/labs/{lab_id}/retry-cleanup")

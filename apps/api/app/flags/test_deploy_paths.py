@@ -1203,7 +1203,8 @@ def test_an_operator_retry_while_the_old_operation_is_still_listed_does_not_touc
         db.execute("UPDATE pve_worker_reservations SET generation_id=? WHERE vmid=?", ("9" * 32, VMID))
         db.commit()
     again = pve.recover_flag_operation(op_id, destroy=True)
-    assert (again["released"], again["removed"], again["proof"]) == (True, False, "own_vm_replaced")
+    # "removed" speaks of the operation's OWN VM (it is gone); nothing was removed by this call.
+    assert (again["released"], again["removed"], again["proof"]) == (True, True, "own_vm_replaced")
     pve._shutdown_and_destroy_owned.assert_not_called()
     with _placement_lock(pve.settings.reservation_db) as db:
         assert _reservation(db, VMID)["generation_id"] == "9" * 32
@@ -1315,3 +1316,112 @@ def test_free_text_that_names_the_flag_host_is_not_kept_for_this_scenario(pve):
     assert "on web" in pve_client.redact(f"HTTP 500: {sentence}")          # elsewhere "web" is an ordinary word
     with placement_context("some-other-scenario"):
         assert "on web" in pve_client.redact(sentence)
+
+
+# ----------------------------------------------------------------------------- fifth review
+
+@pytest.fixture
+def operator_api(pve, tmp_path, monkeypatch):
+    """The recovery route over the instructor fixture: (client, recover url builder)."""
+    from fastapi.testclient import TestClient
+    from app import main, net_guard, provisioning
+    monkeypatch.setattr(net_guard, "source_allowed", lambda host: True)
+    monkeypatch.setattr(provisioning, "_DB", tmp_path / "labs.db")
+    store_auth.create_user("teach", "pw", "instructor")
+    token = store_auth.create_session(store_auth.get_user_by_username("teach")["id"])["token"]
+    provisioning.set_backend_factory(lambda: pve)
+    yield TestClient(main.app, headers={"Authorization": f"Bearer {token}"})
+    provisioning.set_backend_factory(None)
+
+
+def everything_closed(first):
+    return (manager._active_proxmox_deployment(SCENARIO) is None
+            and rounds.get(first["flag"]["round_id"])["ended_at"] is not None)
+
+
+def test_vm_removed_then_release_write_fails_then_the_api_dies_and_the_retry_finishes_everything(pve, operator_api,
+                                                                                                monkeypatch):
+    """Critical 1, the three faults in a row: the worker is removed; the write that releases the operation
+    fails; the API dies before anything is closed. The retry of the same operation releases it ON PROOF
+    (its own VM is gone) in that very request, and must still close the deployment and the round."""
+    import sqlite3
+    pve.hang = True
+    first = manager.do_up(SCENARIO)
+    op_id = _active_flag_operation(pve.settings.reservation_db, VMID)["operation_id"]
+    real_release = pve._release_flag_operation
+    monkeypatch.setattr(pve, "_release_flag_operation", Mock(side_effect=sqlite3.OperationalError("disk I/O error")))
+    half = pve.recover_flag_operation(op_id, destroy=True)    # ... and here the API process dies
+    assert (half["removed"], half["released"], half["reason"]) == (True, False, "release_not_recorded")
+    assert not everything_closed(first) and pve.unresolved_flag_operations() != []
+    monkeypatch.setattr(pve, "_release_flag_operation", real_release)
+
+    answer = operator_api.post(f"/api/instructor/flag-operations/{op_id}/recover", json={"destroy": True})
+    assert answer.status_code == 200, answer.text
+    assert answer.json() == {"operation_id": op_id, "released": True, "proof": "own_vm_absent", "removed": True}
+    assert everything_closed(first) and pve.unresolved_flag_operations() == []
+    assert pve._shutdown_and_destroy_owned.call_count == 1
+    pve.recover_down = Mock(return_value={"found": False, "ok": True, "state": "not_found"})
+    assert manager.do_down(SCENARIO)["ok"] is True
+    assert operator_api.post(f"/api/instructor/flag-operations/{op_id}/recover", json={}).status_code == 200
+
+
+def test_the_answer_is_success_only_when_a_re_read_finds_everything_closed(pve, operator_api, monkeypatch):
+    """Every part that is still open is named, and the same request finishes it: a failed release write, a
+    deployment record that could not be written, a round that could not be ended."""
+    import sqlite3
+    pve.hang = True
+    first = manager.do_up(SCENARIO)
+    op_id = _active_flag_operation(pve.settings.reservation_db, VMID)["operation_id"]
+    url = f"/api/instructor/flag-operations/{op_id}/recover"
+    real_release, real_removed, real_end = pve._release_flag_operation, manager.flag_instance_removed, rounds.end_instance
+
+    monkeypatch.setattr(pve, "_release_flag_operation", Mock(side_effect=sqlite3.OperationalError("disk I/O error")))
+    monkeypatch.setattr(manager, "flag_instance_removed", Mock(side_effect=sqlite3.OperationalError("locked")))
+    monkeypatch.setattr(rounds, "end_instance", Mock(side_effect=sqlite3.OperationalError("locked")))
+    answer = operator_api.post(url, json={"destroy": True})
+    assert answer.status_code == 503 and answer.json()["detail"]["code"] == "recovery_not_finished"
+    assert answer.json()["detail"]["remaining"] == ["operation", "round", "deployment"]
+    assert pve._shutdown_and_destroy_owned.call_count == 1    # the VM itself is gone
+
+    monkeypatch.setattr(pve, "_release_flag_operation", real_release)
+    answer = operator_api.post(url, json={"destroy": True})   # the operation is released on proof now
+    assert answer.status_code == 503 and answer.json()["detail"]["remaining"] == ["round", "deployment"]
+
+    monkeypatch.setattr(rounds, "end_instance", real_end)
+    answer = operator_api.post(url, json={})
+    assert answer.status_code == 503 and answer.json()["detail"]["remaining"] == ["deployment"]
+    assert rounds.get(first["flag"]["round_id"])["ended_at"] is not None
+
+    monkeypatch.setattr(manager, "flag_instance_removed", real_removed)
+    answer = operator_api.post(url, json={})
+    assert answer.status_code == 200 and everything_closed(first)
+    assert pve._shutdown_and_destroy_owned.call_count == 1
+    results = [e["result"] for e in rounds.audit_log() if e["action"] == "recover_flag_operation"
+               and e["result"] != "intent"]
+    assert results == ["refused:release_not_recorded:still_open=operation,round,deployment",
+                       "released:own_vm_absent:still_open=round,deployment",
+                       "already_released:own_vm_absent:still_open=deployment",
+                       "already_released:own_vm_absent:records_closed"]
+
+
+def test_a_retry_after_the_three_faults_does_not_touch_a_new_worker_at_the_same_vmid(pve, operator_api, monkeypatch):
+    import sqlite3
+    pve.hang = True
+    first = manager.do_up(SCENARIO)
+    op_id = _active_flag_operation(pve.settings.reservation_db, VMID)["operation_id"]
+    real_release = pve._release_flag_operation
+    monkeypatch.setattr(pve, "_release_flag_operation", Mock(side_effect=sqlite3.OperationalError("disk I/O error")))
+    pve.recover_flag_operation(op_id, destroy=True)
+    monkeypatch.setattr(pve, "_release_flag_operation", real_release)
+    # Before anyone retried, the operator records the old deployment as stopped by hand and deploys again.
+    manager.record(SCENARIO, "down", "stopped", {"backend": "proxmox"})
+    pve.guest.files.clear()
+    second = manager.do_up(SCENARIO)                          # same VMID, new generation
+    assert second["flag"]["state"] == "planted"
+
+    answer = operator_api.post(f"/api/instructor/flag-operations/{op_id}/recover", json={"destroy": True})
+    assert answer.status_code == 200 and answer.json()["proof"] == "own_vm_replaced"
+    assert rounds.get(first["flag"]["round_id"])["ended_at"] is not None           # the old round is closed
+    assert manager._active_proxmox_deployment(SCENARIO) is not None                # the new deployment stays
+    assert rounds.get(second["flag"]["round_id"])["ended_at"] is None
+    assert pve._shutdown_and_destroy_owned.call_count == 1

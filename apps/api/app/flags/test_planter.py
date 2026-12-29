@@ -844,7 +844,7 @@ def test_no_void_no_start(scenario, monkeypatch):
     transport = FakeTransport()
     assert plant(context(transport))["state"] == "planted"
     sessions = len(transport.sessions)
-    monkeypatch.setattr(rounds, "mark_void", lambda lab_id: (_ for _ in ()).throw(OSError("read-only file system")))
+    monkeypatch.setattr(rounds, "mark_void", lambda *a: (_ for _ in ()).throw(OSError("read-only file system")))
     with pytest.raises(OSError):
         planter.invalidate("lab-a", planter.E_RECHECK)
     again = planter.replant_lab("lab-a", transport=transport)
@@ -854,8 +854,9 @@ def test_no_void_no_start(scenario, monkeypatch):
 
 def test_the_void_marker_is_private_and_unreadable_counts_as_void(scenario, tmp_path, monkeypatch):
     planter.invalidate("lab/../a b", planter.E_RECHECK)        # any lab id is a safe file name
-    (marker,) = (tmp_path / "flag-void").iterdir()
+    (marker,) = [path for path in (tmp_path / "flag-void").iterdir() if path.name != ".lock"]
     assert re.fullmatch(r"[0-9a-f]{64}", marker.name) and marker.stat().st_mode & 0o777 == 0o600
+    assert re.fullmatch(r"[0-9a-f]{16}", marker.read_text())  # the token of the void, nothing else
     assert rounds.is_void("lab/../a b") and not rounds.is_void("lab-other")
     monkeypatch.setattr(rounds, "_void_marker", lambda lab_id: (_ for _ in ()).throw(OSError("io")))
     assert rounds.is_void("lab-other")
@@ -874,3 +875,109 @@ def test_a_write_that_a_signal_ended_or_whose_reply_contradicts_itself_is_not_pl
         result = plant(context(transport, lab_id=f"lab-sig-{index}"))
         assert result["state"] == "unknown" and result["placement_verified"] is False, patch
         assert result["error_code"] == planter.E_INTERRUPTED and transport.sessions[-1]["commands"] == 1
+
+
+# ----------------------------------------------------------------------------- fifth review
+
+def test_an_earlier_successful_plant_cannot_clear_a_newer_void(scenario, monkeypatch):
+    """High 1, the review's interleaving: a plant has written "planted" and is about to remove the marker;
+    in that instant another call declares the lab void (its marker write succeeds, its row update fails).
+    The earlier plant must leave the newer marker. The old flag does not score, also after a restart."""
+    transport = FakeTransport()
+    assert plant(context(transport))["state"] == "planted"
+    (flag,) = transport.guest.planted
+    real_clear, real_raw = rounds._clear_void, rounds.for_lab_raw
+    interleaved = []
+
+    def void_arrives_first(lab_id, token):
+        if not interleaved:
+            interleaved.append(token)
+            transport.guest.files.clear()                     # (what the newer void is about: the flag is gone)
+            monkeypatch.setattr(rounds, "for_lab_raw", lambda _: (_ for _ in ()).throw(
+                sqlite3.OperationalError("database is locked")))
+            planter.invalidate(lab_id, planter.E_RECHECK)     # marker written, row update failed
+            monkeypatch.setattr(rounds, "for_lab_raw", real_raw)
+        return real_clear(lab_id, token)
+
+    monkeypatch.setattr(rounds, "_clear_void", void_arrives_first)
+    late = planter.replant_lab("lab-a", transport=transport)  # the earlier plant, finishing after the void
+    monkeypatch.setattr(rounds, "_clear_void", real_clear)
+    assert interleaved and rounds.is_void("lab-a")
+    assert late["state"] == "unknown" and late["placement_verified"] is False
+    row = rounds.get(late["round_id"])
+    assert (row["state"], row["placement_verified"]) == ("planted", 1)     # the row alone would say "planted"
+    for moment in ("same process", "after a restart"):
+        with pytest.raises(store_auth.FlagNotReady):
+            store_auth.submit_flag(1, SCN, flag)
+        assert store_auth.exercise_score(1, SCN)["flag_state"] == "unknown", moment
+        restart_api(monkeypatch)
+    assert planter.replant_lab("lab-a", transport=transport)["state"] == "planted" and not rounds.is_void("lab-a")
+    assert store_auth.submit_flag(1, SCN, flag)["correct"] is True
+
+
+def test_only_the_newest_void_token_can_be_cleared(scenario, tmp_path):
+    """Compare-and-delete: whatever order calls finish in, the newest void wins."""
+    older, newer = "a" * 16, "b" * 16
+    rounds.mark_void("lab-x", older)
+    assert rounds._clear_void("lab-x", newer) is False and rounds.is_void("lab-x")       # not this caller's void
+    rounds.mark_void("lab-x", newer)                          # a later void replaces the token
+    assert rounds._clear_void("lab-x", older) is False and rounds.is_void("lab-x")       # a stale success
+    assert rounds._clear_void("lab-x", None) is False and rounds.is_void("lab-x")
+    assert rounds._clear_void("lab-x", newer) is True and not rounds.is_void("lab-x")
+    assert rounds._clear_void("lab-x", newer) is True         # nothing left: fine
+    for bad in ("", "not hex!", None, "ab"):
+        with pytest.raises(ValueError):
+            rounds.mark_void("lab-x", bad)
+
+    # Many threads, each declaring a void and then trying to clear with its own token: at most the one
+    # whose token is the marker's at that moment succeeds; a marker is never lost to a stale clear.
+    import threading
+    tokens = [f"{index:016x}" for index in range(1, 25)]
+    barrier = threading.Barrier(len(tokens))
+    cleared = []
+
+    def worker(token):
+        barrier.wait()
+        rounds.mark_void("lab-y", token)
+        if rounds._clear_void("lab-y", token):
+            cleared.append(token)
+
+    threads = [threading.Thread(target=worker, args=(token,)) for token in tokens]
+    [thread.start() for thread in threads]
+    [thread.join() for thread in threads]
+    if rounds.is_void("lab-y"):
+        held = next(p for p in (tmp_path / "flag-void").iterdir()
+                    if p.name == hashlib.sha256(b"lab-y").hexdigest()).read_text()
+        assert held in tokens and held not in cleared         # the survivor is a void nobody cleared
+
+
+def test_a_plant_that_two_later_voids_overtook_changes_nothing(scenario):
+    class VoidedTwice(FakeTransport):
+        def _run(self, service_id, argv, timeout=60, input_data=None):
+            answer = super()._run(service_id, argv, timeout, input_data)
+            if input_data is None:
+                planter.invalidate("lab-a", planter.E_RESET)
+                planter.invalidate("lab-a", planter.E_RECHECK)
+            return answer
+
+    result = plant(context(VoidedTwice()))
+    assert (result["state"], result["error_code"]) == ("unknown", planter.E_RECHECK) and rounds.is_void("lab-a")
+
+
+def test_the_marker_goes_when_its_round_ends_and_a_new_directory_is_synced_to_its_parent(scenario, tmp_path,
+                                                                                         monkeypatch):
+    import shutil
+    shutil.rmtree(tmp_path / "flag-void", ignore_errors=True)
+    synced = []
+    real = rounds._fsync_directory
+    monkeypatch.setattr(rounds, "_fsync_directory", lambda directory: (synced.append(directory), real(directory))[1])
+    transport = FakeTransport()
+    transport.guest.fault = "lost"
+    assert plant(context(transport))["state"] == "failed"
+    assert synced[0] == tmp_path and tmp_path / "flag-void" in synced     # the new directory's entry, then its content
+    assert rounds.is_void("lab-a")
+    rounds.end_lab("lab-a")
+    assert not rounds.is_void("lab-a")
+    assert [p.name for p in (tmp_path / "flag-void").iterdir()] == [".lock"]
+    with pytest.raises(store_auth.FlagNotReady):              # an ended round does not score, marker or not
+        store_auth.submit_flag(1, SCN, "CR{" + "0" * 32 + "}")
