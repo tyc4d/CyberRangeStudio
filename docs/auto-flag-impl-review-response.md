@@ -157,3 +157,28 @@ viewed in a browser. `D`, `P`, `S`, `L`, `A` name the same test files as above.
 - The void marker is one small file per lab that is checked again; they are not cleaned up when a lab ends.
 - Unchanged and unverified as before: everything that talks to a real guest; no UI page for operator
   recovery; an operation with no pid on a VM that is not provably its own needs manual reconciliation.
+
+---
+
+# Response to the fifth review (section 「複審 9a69cca」)
+
+2026-12-30. Fakes only: no live Docker or PVE, no server. Full pytest **1532 passed, 4 skipped** (before:
+1525); `tsc --noEmit` exit 0; `i18n:check` exit 0; `vite build` ok. No web source changed; the UI was not
+viewed in a browser. `D` and `P` name the same test files as above.
+
+| Finding | What changed (function) | Proving test |
+| --- | --- | --- |
+| **Critical 1** — VM removed, release write fails, reconciliation interrupted: the retry said 200 and left the deployment active | Recovery is driven by what the records and the farm say now, not by which step answered. `ProxmoxBackend.recover_flag_operation` recomputes on every call, under the placement lock and after whatever branch ran: `removed` = the operation's own VM is provably gone (`_flag_instance` absent/replaced) and `released` = the operation row is `done`; so the branch in which the operation is released during the retry itself carries the closing obligation too. `routers/exercises.py::recover_flag_operation` then always runs `_close_removed_instance` and asks `_still_open`, which re-reads: operation released? rounds of that VM instance ended (`rounds.open_instance_rounds`)? instructor deployment of that generation closed? student lab closed (`provisioning.lab_still_holds`)? It answers 200 only when nothing is open; otherwise 503 `recovery_not_finished` with `remaining`, and the same request finishes it. A part that cannot be read counts as open. A given-up lab teardown is run to its end inside the request (`provisioning.instance_removed`). | `D::test_vm_removed_then_release_write_fails_then_the_api_dies_and_the_retry_finishes_everything` (the review's three faults: retry is 200 with deployment closed and round ended, one VM removal), `D::test_the_answer_is_success_only_when_a_re_read_finds_everything_closed` (503 naming `operation, round, deployment`, then fewer on each retry, 200 at the end; the audit trail records each), `D::test_a_retry_after_the_three_faults_does_not_touch_a_new_worker_at_the_same_vmid`, and the earlier `D::test_a_recovery_that_was_interrupted_after_the_removal_is_finished_by_asking_again` (the branch where the operation was already done). |
+| **High 1** — an earlier successful plant could clear a newer void marker | The marker now holds the token of the operation that declared the void (`rounds.mark_void(lab_id, token)`: written to a temporary file, fsynced, renamed, directory fsynced). A later void replaces the token. `rounds._clear_void(lab_id, token)` compares and deletes under one lock (`_marker_lock`: a process lock plus `flock` on `flag-void/.lock`) and removes the marker only if it still holds the caller's own token. `plant_and_verify` and `invalidate` use their operation token for both the marker and the round, so a stale success leaves the marker. | `P::test_an_earlier_successful_plant_cannot_clear_a_newer_void` (the review's interleaving: marker written, row update failed, the earlier plant finishes; the row says planted, the lab does not score, also after a restart, until a new plant), `P::test_only_the_newest_void_token_can_be_cleared` (incl. 24 threads), `P::test_a_plant_that_two_later_voids_overtook_changes_nothing`. |
+| Marker durability and cleanup | A newly created `flag-void` directory is fsynced into its parent (`_marker_lock` → `_fsync_directory`). `rounds.end_lab` removes the marker of an ended round (`_drop_void`). | `P::test_the_marker_goes_when_its_round_ends_and_a_new_directory_is_synced_to_its_parent`. |
+
+Not changed in this round, as the review accepts for a first acceptance with instructor accounts only and no
+student accounts: location masking stays as it is (follow-up before students are let in: codes only, or
+refuse to store free text when the placement context cannot be read).
+
+## Still open or unverified
+
+- Location masking, as above. `place_terms` still swallows a read error and then masks by fixed patterns only.
+- The marker lock is a `flock`; it works between API processes on one host and on a local file system.
+- Everything that talks to a real guest is unverified; no UI page for operator recovery; an operation with
+  no pid on a VM that is not provably its own needs manual reconciliation.
