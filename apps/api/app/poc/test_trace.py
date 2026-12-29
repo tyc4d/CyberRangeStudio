@@ -646,8 +646,7 @@ class AccessTests(TraceFixture):
             with self.assertRaises(WebSocketDisconnect) as closed:
                 socket.receive_json()                         # the next thing the socket gets is the close
             self.assertEqual(closed.exception.code, 1008)
-        self.assertEqual(events._subscribers, {})
-        self.assertEqual(events._sessions, {})
+        self.assertEqual((events._subscribers, events._sockets), ({}, {}))
 
     def test_a_session_that_ends_without_a_logout_also_stops_the_event_socket(self):
         """Expiry or deletion has no hook: the socket checks its session before each event it sends."""
@@ -681,10 +680,46 @@ class AccessTests(TraceFixture):
                 with self.assertRaises(WebSocketDisconnect) as closed:
                     socket.receive_json()                     # not the replay: the close
                 self.assertEqual(closed.exception.code, 1008)
-        self.assertEqual((events._subscribers, events._sessions, events._gates), ({}, {}, {}))
+        self.assertEqual((events._subscribers, events._sockets), ({}, {}))
 
-    def test_an_event_queued_before_a_revoke_is_not_sent_after_it(self):
-        """Sixth review A: check and send are one step under the gate that a revoke takes."""
+    def test_a_logout_ends_a_send_that_is_in_flight_and_nothing_arrives_after_it(self):
+        """Round 2 review P1: a send that is stuck must not complete after the logout has answered.
+
+        The send of run_started is held open. The logout must not wait for it and then let it
+        through: it marks the socket revoked, cancels the sender in the middle of that send, and
+        answers only once the sender has ended. The client then sees the close, never the event.
+        """
+        import asyncio
+        from starlette.websockets import WebSocket, WebSocketDisconnect
+        from app.deploy import events
+
+        headers = self.login("teach", "teach-pass")
+        token = headers["Authorization"].split()[1]
+        real_send, held = WebSocket.send_json, threading.Event()
+
+        async def slow_send(socket, data, mode="text"):
+            if isinstance(data, dict) and data.get("type") == "run_started":
+                held.set()
+                await asyncio.sleep(3)          # the send is in flight for longer than the test runs
+            await real_send(socket, data, mode)
+
+        with patch.object(WebSocket, "send_json", slow_send):
+            with self.client.websocket_connect("/api/deploy/s1/events", subprotocols=["cr-session", token]) as socket:
+                self.assertEqual(socket.receive_json()["type"], "replay")
+                self._publish()
+                self.assertTrue(held.wait(5))    # the sender is now inside the send of run_started
+                began = time.monotonic()
+                self.assertEqual(self.client.post("/api/auth/logout", headers=headers).status_code, 200)
+                self.assertLess(time.monotonic() - began, 2.5)    # it did not sit out the stuck send
+                # When the logout has answered, the socket is already ended on the server ...
+                self.assertEqual((events._subscribers, events._sockets), ({}, {}))
+                # ... and the client gets the close, not run_started and nothing after it.
+                with self.assertRaises(WebSocketDisconnect) as closed:
+                    socket.receive_json()
+                self.assertEqual(closed.exception.code, 1008)
+
+    def test_a_revoke_cuts_the_socket_off_before_it_waits(self):
+        """A revoked socket is off the subscriber list at once: an event published during the revoke never reaches it."""
         from starlette.websockets import WebSocketDisconnect
         from app.deploy import events
 
@@ -692,18 +727,12 @@ class AccessTests(TraceFixture):
         token = headers["Authorization"].split()[1]
         with self.client.websocket_connect("/api/deploy/s1/events", subprotocols=["cr-session", token]) as socket:
             socket.receive_json()
-            (loop, queue), = events._subscribers["s1"]
-            with events.gate(queue):                          # the socket cannot check or send for now
-                self._publish()                               # events are queued for it BEFORE the revoke ...
-                store_auth.delete_session(token)
-                revoking = threading.Thread(target=events.revoke_session, args=(token,))
-                revoking.start()                              # ... and the revoke waits for the gate
-                time.sleep(0.05)
-                self.assertTrue(revoking.is_alive())
-            revoking.join(5)
-            self.assertFalse(revoking.is_alive())
+            store_auth.delete_session(token)
+            self.assertEqual(events.revoke_session(token), 1)
+            self.assertEqual(events._subscribers, {})
+            self._publish()                                   # after the revoke: nobody is subscribed
             with self.assertRaises(WebSocketDisconnect) as closed:
-                socket.receive_json()                         # none of the queued events: the close
+                socket.receive_json()
             self.assertEqual(closed.exception.code, 1008)
 
     def test_an_idle_socket_is_closed_when_its_session_expires(self):
@@ -720,7 +749,7 @@ class AccessTests(TraceFixture):
                 with self.assertRaises(WebSocketDisconnect) as closed:
                     socket.receive_json()                     # no event was published
                 self.assertEqual(closed.exception.code, 1008)
-        self.assertEqual((events._subscribers, events._sessions), ({}, {}))
+        self.assertEqual((events._subscribers, events._sockets), ({}, {}))
 
     def test_one_logout_leaves_another_instructors_socket_open(self):
         store_auth.create_user("teach2", "teach2-pass", "instructor")

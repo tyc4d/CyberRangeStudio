@@ -238,6 +238,31 @@ class ValidationRunnerTests(unittest.TestCase):
         untouched, _, _ = self._fake_probe_report([{"id": "a1", "name": "QA", "target_host_ref": "db"}])
         self.assertEqual(untouched["chain_validation"], {"checked": False})
 
+    def test_report_records_the_topology_its_checks_ran_on(self):
+        """Round 2 review P1: a graph of a report must draw what the run saw, bound by endpoints, not by position."""
+        report = self._run_report()
+        topology = report["topology"]
+        self.assertEqual([h["id"] for h in topology["hosts"]], ["attacker", "web", "db"])
+        self.assertEqual([n["id"] for n in topology["networks"]], ["external", "internal"])
+        self.assertEqual((topology["connections"], topology["verify_blocked"]), (
+            [{"from_host": "attacker", "to_host": "web", "port": 8080, "protocol": "tcp",
+              "reason": "Scenario action(s) a1 require access to web."}],
+            [{"from_host": "attacker", "to_host": "db", "port": 5432, "protocol": "tcp",
+              "reason": "attacker must not connect directly to the database"}]))
+        self.assertNotIn("approval", topology)
+        # Every path check names its own endpoints, port and protocol: enough to find its line without an index.
+        by_id = {check["id"]: check for check in report["checks"]}
+        for check_id, path in (("connectivity-1", topology["connections"][0]), ("segmentation-1", topology["verify_blocked"][0])):
+            check = by_id[check_id]
+            self.assertEqual((check["source_host_ref"], check["host_ref"], check["port"], check["protocol"]),
+                             (path["from_host"], path["to_host"], path["port"], path["protocol"]))
+        # The record is a copy: a later change of the plan does not reach into the stored report.
+        IR["environment_plan"]["hosts"][1]["role"], kept = "changed", IR["environment_plan"]["hosts"][1]["role"]
+        try:
+            self.assertEqual(topology["hosts"][1]["role"], kept)
+        finally:
+            IR["environment_plan"]["hosts"][1]["role"] = kept
+
     def test_reading_a_report_creates_no_database(self):
         with tempfile.TemporaryDirectory() as temporary, patch.object(config, "DATA_DIR", Path(temporary)):
             self.assertIsNone(runner.get_latest_report("runner-test"))

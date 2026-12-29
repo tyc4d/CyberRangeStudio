@@ -145,79 +145,107 @@ def run(scenario_id: str, action: str, backend: str) -> Iterator[Callable[[dict[
         _current.reset(token)
 
 
-# Put on a subscriber's queue to tell its socket to close: the session it was opened with is gone.
+# Put on a subscriber's queue to wake an idle socket whose session is gone.
 REVOKED: dict[str, Any] = {"type": "session_revoked"}
-_sessions: dict[int, str] = {}   # id(queue) -> the session token the socket was opened with
-# One gate per socket. The socket holds it while it checks its session AND sends; a revoke takes it
-# to mark the socket revoked. So once a revoke has returned, that socket sends nothing more: an
-# event that was queued, or already checked, before the revoke cannot slip out after it.
-_gates: dict[int, threading.Lock] = {}
-_revoked: set[int] = set()
 # How often an idle socket checks that its session still stands (a session can expire with no event).
 SESSION_CHECK_SECONDS = 15.0
+# How long a revoke waits for a socket to confirm it has stopped. The socket is cut off from new
+# events and its sender is cancelled BEFORE this wait, so the wait is only for the confirmation.
+REVOKE_CONFIRM_SECONDS = 30.0
+
+
+class _Socket:
+    """What a revoke needs to end one socket for good."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, session: str | None) -> None:
+        self.loop, self.session = loop, session
+        self.revoked = False                 # set first by a revoke: every later send is refused
+        self.cancel: Callable[[], None] | None = None   # stops the sender, also in the middle of a send
+        self.stopped = threading.Event()     # set by the socket once its sender has ended
+
+
+_sockets: dict[int, _Socket] = {}   # id(queue) -> its socket record
 
 
 def subscribe(scenario_id: str, session: str | None = None) -> tuple[asyncio.Queue, list[dict[str, Any]]]:
     """Register the calling event loop and return its queue with the events so far. No event is lost or doubled.
 
-    ``session`` is the session token the socket was opened with, so the socket can be closed when
+    ``session`` is the session token the socket was opened with, so the socket can be ended when
     that session is revoked.
     """
     queue: asyncio.Queue = asyncio.Queue()
     with _lock:
-        _subscribers.setdefault(scenario_id, set()).add((asyncio.get_running_loop(), queue))
-        _gates[id(queue)] = threading.Lock()
-        if session:
-            _sessions[id(queue)] = session
+        loop = asyncio.get_running_loop()
+        _subscribers.setdefault(scenario_id, set()).add((loop, queue))
+        _sockets[id(queue)] = _Socket(loop, session)
         replay = [event for item in _runs.get(scenario_id, []) for event in item.events]
     return queue, sorted(replay, key=lambda event: event["seq"])
 
 
-def revoke_session(session: str) -> int:
-    """Tell every socket opened with this session to close. Returns how many were told.
-
-    Called when a session ends (logout). Thread-safe; never raises. A socket also checks its
-    session before each event it sends, which covers a session that expires or is deleted
-    without this call.
-    """
-    told = 0
-    if not session:
-        return told
-    with _lock:
-        targets = [(loop, queue) for entries in _subscribers.values() for loop, queue in entries
-                   if _sessions.get(id(queue)) == session]
-    for loop, queue in targets:
-        gate = _gates.get(id(queue))
-        # Wait for a send that is in flight, then shut the gate for good. (Bounded: a socket
-        # that never returns must not hang a logout; its own session check still stops it.)
-        held = gate.acquire(timeout=5) if gate else False
-        try:
-            _revoked.add(id(queue))
-        finally:
-            if held:
-                gate.release()
-        try:
-            loop.call_soon_threadsafe(queue.put_nowait, REVOKED)   # wake an idle socket so it closes now
-            told += 1
-        except RuntimeError:  # that client's event loop is closed
-            pass
-    return told
-
-
-def gate(queue: asyncio.Queue) -> threading.Lock:
-    """The socket's gate. Hold it across "is the session still good?" and the send that follows."""
-    return _gates.get(id(queue)) or threading.Lock()
+def on_revoke(queue: asyncio.Queue, cancel: Callable[[], None]) -> None:
+    """Give the socket's way to stop its sender. ``cancel`` is called on the socket's own event loop."""
+    record = _sockets.get(id(queue))
+    if record is not None:
+        record.cancel = cancel
 
 
 def is_revoked(queue: asyncio.Queue) -> bool:
-    return id(queue) in _revoked
+    record = _sockets.get(id(queue))
+    return record is None or record.revoked
+
+
+def stopped(queue: asyncio.Queue) -> None:
+    """The socket's sender has ended. Nothing more will be sent on it."""
+    record = _sockets.get(id(queue))
+    if record is not None:
+        record.stopped.set()
+
+
+def revoke_session(session: str) -> int:
+    """End every socket opened with this session. When this returns, none of them sends anything more.
+
+    Order, for each socket: (1) it is marked revoked and taken off the subscriber list, so no
+    later send is allowed and no new event reaches it; (2) its sender is cancelled on its own
+    event loop, which also interrupts a send that is in flight; (3) this call waits for the
+    socket to confirm that its sender has ended. There is no path on which the call returns
+    and a send then completes: a send can only complete on the socket's loop before the
+    cancel runs there, and the confirmation comes after the cancel.
+
+    Called when a session ends (logout). A socket also checks its session before the replay,
+    before each event and while idle, which covers a session that expires with no logout.
+    """
+    if not session:
+        return 0
+    with _lock:
+        targets = []
+        for scenario_id, entries in list(_subscribers.items()):
+            for entry in list(entries):
+                record = _sockets.get(id(entry[1]))
+                if record is not None and record.session == session:
+                    record.revoked = True
+                    entries.discard(entry)
+                    targets.append((entry[1], record))
+            if not entries:
+                _subscribers.pop(scenario_id, None)
+    for queue, record in targets:
+        def stop(queue: asyncio.Queue = queue, record: _Socket = record) -> None:
+            if record.cancel is not None:
+                record.cancel()
+            queue.put_nowait(REVOKED)   # wakes a sender that has not registered a cancel yet
+        try:
+            record.loop.call_soon_threadsafe(stop)
+        except RuntimeError:            # that socket's event loop is closed: nothing can be sent on it
+            record.stopped.set()
+    for _, record in targets:
+        record.stopped.wait(REVOKE_CONFIRM_SECONDS)
+    return len(targets)
 
 
 def unsubscribe(scenario_id: str, queue: asyncio.Queue) -> None:
     with _lock:
-        _sessions.pop(id(queue), None)
-        _gates.pop(id(queue), None)
-        _revoked.discard(id(queue))
+        record = _sockets.pop(id(queue), None)
+        if record is not None:
+            record.stopped.set()
         left = {entry for entry in _subscribers.get(scenario_id, set()) if entry[1] is not queue}
         if left:
             _subscribers[scenario_id] = left

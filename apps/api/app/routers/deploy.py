@@ -144,10 +144,10 @@ async def deployment_events(websocket: WebSocket, scenario_id: str,
 
     Access is the same as for the REST routes here: the source-address rule (applied to
     WebSockets by ``app.net_guard.WebSocketGuard``) and an instructor session. The session
-    is checked when the socket opens, before the replay, before every event (check and send
-    are one step under the socket's gate, which a revoke also takes), and at a fixed interval
-    while idle. After a logout, or once the session expires, the socket is closed and gets
-    nothing more.
+    is checked when the socket opens, before the replay, before every event, and at a fixed
+    interval while idle. A logout marks the socket revoked, cancels its sender (also in the
+    middle of a send) and waits until the sender has ended before it answers. After a logout,
+    or once the session expires, the socket is closed and gets nothing more.
     """
     session = user.get("session")  # absent only when a test replaced the role check
     try:
@@ -163,39 +163,44 @@ async def deployment_events(websocket: WebSocket, scenario_id: str,
     def live() -> bool:
         return not events.is_revoked(queue) and (session is None or instructor_session(session) is not None)
 
-    async def send_if_live(message: dict[str, Any]) -> bool:
-        """Check the session and send, as one step that a revoke cannot come between."""
-        with events.gate(queue):
+    async def send() -> None:
+        # The session is checked before the replay (it may have ended since the handshake), before
+        # every event, and at a fixed interval while idle. A revoke cancels this task, also in the
+        # middle of a send, so a send never completes after the revoke has been confirmed.
+        if live():
+            await websocket.send_json({"type": "replay", "events": replay})
+        while live():
+            event = None
+            with anyio.move_on_after(events.SESSION_CHECK_SECONDS):
+                event = await queue.get()
+            if event is None or event is events.REVOKED:
+                continue    # idle check, or woken by a revoke: the loop condition decides
             if not live():
-                return False
-            await websocket.send_json(message)
-            return True
-
-    async def send(scope: anyio.CancelScope) -> None:
-        try:
-            # The session is checked again before the replay: it may have ended since the handshake.
-            alive = await send_if_live({"type": "replay", "events": replay})
-            while alive:
-                event = None
-                with anyio.move_on_after(events.SESSION_CHECK_SECONDS):
-                    event = await queue.get()
-                if event is None:
-                    alive = live()          # idle: nothing to send, but the session may have expired
-                elif event is events.REVOKED:
-                    alive = False
-                else:
-                    alive = await send_if_live(event)
-            # The session ended. Nothing more is sent, and the socket does not stay subscribed.
-            await websocket.close(code=1008, reason="session ended")
-            scope.cancel()
-        except (WebSocketDisconnect, RuntimeError):
-            pass  # the client has gone; the receive loop below ends for the same reason
+                break
+            await websocket.send_json(event)
 
     try:
         async with anyio.create_task_group() as tasks:
-            tasks.start_soon(send, tasks.cancel_scope)
+            events.on_revoke(queue, tasks.cancel_scope.cancel)
+
+            async def sender() -> None:
+                try:
+                    await send()
+                except (WebSocketDisconnect, RuntimeError):
+                    return      # the client has gone; the receive loop ends for the same reason
+                tasks.cancel_scope.cancel()   # the session ended: stop receiving too
+
+            tasks.start_soon(sender)
             while (await websocket.receive())["type"] != "websocket.disconnect":
                 pass  # nothing is accepted from the client
             tasks.cancel_scope.cancel()
     finally:
+        # The sender has ended. Confirm that to a waiting revoke first, then close.
+        ended = not live()
+        events.stopped(queue)
         events.unsubscribe(scenario_id, queue)
+        if ended:
+            try:
+                await websocket.close(code=1008, reason="session ended")
+            except RuntimeError:
+                pass  # already closed

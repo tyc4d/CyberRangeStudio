@@ -45,6 +45,7 @@
           "host_ref": { "type": "string", "description": "environment-plan host this check ran against (the target)" },
           "source_host_ref": { "type": "string", "description": "environment-plan host the probe ran from, if any" },
           "port": { "type": "integer", "description": "target port, if the check used one" },
+          "protocol": { "type": "string", "description": "protocol of that port" },
           "target": { "$ref": "#/definitions/target", "description": "what host_ref deployed when the check ran" },
           "kind": { "type": "string", "description": "what the check is, so a reader can name it from host_ref, source_host_ref and port: service_up, os_identity, isolation_gate, dependency, version, connectivity, liveness, attack, path, segmentation, action" },
           "action_refs": { "type": "array", "items": { "type": "string" }, "description": "every Scenario IR action that shares this check; present only when more than one. Then action_ref is absent." },
@@ -53,6 +54,17 @@
           "prerequisites": { "type": "array", "items": { "type": "string" }, "description": "ids of connection checks that only show the path to the action's host was open" },
           "result_key": { "type": "string", "description": "why an action roll-up has its status: reproduced, substitute, shared, indirect, failed, prerequisite, none, not_deployed" }
         }
+      }
+    },
+    "topology": {
+      "type": "object",
+      "description": "The range as planned when this run was made: what the checks ran on. A graph of the report draws this, never a later plan.",
+      "properties": {
+        "hosts": { "type": "array", "items": { "type": "object" } },
+        "networks": { "type": "array", "items": { "type": "object" } },
+        "connections": { "type": "array", "items": { "type": "object" } },
+        "verify_blocked": { "type": "array", "items": { "type": "object" } },
+        "allow_rules": { "type": "integer" }
       }
     },
     "criteria_version": { "type": "integer", "description": "Rules the levels were judged by. 2: full_chain needs module 9's chain validation. Absent: an older report judged by earlier rules; its full_chain is not a current verdict." },

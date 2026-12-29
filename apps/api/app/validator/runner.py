@@ -1,6 +1,7 @@
 """Harmless, plan-scoped validation checks for a local Compose PoC."""
 from __future__ import annotations
 
+import copy
 import json
 import re
 import sqlite3
@@ -105,6 +106,23 @@ def _module9_chain_passes(scenario_id: str, ir: dict[str, Any]) -> tuple[bool, s
         return False, None
 
 
+_HOST_FIELDS = ("id", "role", "runtime", "component_mode", "image_hint", "networks", "services",
+                "substitute_for", "substitute_basis", "substitute_origin", "deployable")
+_PATH_FIELDS = ("from_host", "to_host", "port", "protocol", "reason")
+
+
+def _topology_snapshot(plan: dict[str, Any]) -> dict[str, Any]:
+    """The part of the plan a graph needs, copied into the report. No approval and no flag placement."""
+    pick = lambda item, fields: {key: copy.deepcopy(item[key]) for key in fields if isinstance(item, dict) and key in item}
+    return {
+        "hosts": [pick(host, _HOST_FIELDS) for host in plan.get("hosts", []) if isinstance(host, dict)],
+        "networks": [pick(net, ("id", "segment", "internal")) for net in plan.get("networks", []) if isinstance(net, dict)],
+        "connections": [pick(c, _PATH_FIELDS) for c in plan.get("connections", []) if isinstance(c, dict)],
+        "verify_blocked": [pick(c, _PATH_FIELDS) for c in plan.get("verify_blocked", []) if isinstance(c, dict)],
+        "allow_rules": sum(1 for rule in plan.get("access_rules", []) if isinstance(rule, dict) and rule.get("action") == "allow"),
+    }
+
+
 def _trace(check: dict[str, Any], evidence_path: str, host: Any = None, source: Any = None,
            port: Any = None, action_refs: list[str] | None = None) -> None:
     """Record what this check ran against: the target host, the probing host and the port.
@@ -122,6 +140,7 @@ def _trace(check: dict[str, Any], evidence_path: str, host: Any = None, source: 
         check["source_host_ref"] = source
     if isinstance(port, int) and not isinstance(port, bool):
         check["port"] = port
+        check["protocol"] = "tcp"   # the validator probes TCP only; a path with another protocol is not probed
 
 
 _REPORT_TRANSLATIONS = {
@@ -1160,6 +1179,10 @@ def run(scenario_id: str) -> dict[str, Any]:
         # Version of the rules these levels were judged by. 2: full_chain needs module 9's chain
         # validation. A stored report without this field was judged by the earlier rules.
         "criteria_version": CRITERIA_VERSION,
+        # The range as it was planned when this run was made: the hosts, segments, allowed
+        # connections and blocked paths these checks ran on. A graph of this report draws THIS,
+        # so a result is never shown on a host or a line of a later plan.
+        "topology": _topology_snapshot(plan),
         "full_chain_capped": full_chain_capped,
         "chain_validation": chain_validation,
         # Each step as it stood in the scenario when this run was made: host, what the host

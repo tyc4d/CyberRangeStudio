@@ -289,6 +289,7 @@ export interface ValidationCheck {
   /** Plan host the probe ran from. */
   source_host_ref?: string;
   port?: number;
+  protocol?: string;
   /** What host_ref deployed when the check ran. */
   target?: TraceTarget;
   /** What the check is, so the UI can name it from host_ref, source_host_ref and port. */
@@ -310,6 +311,8 @@ export interface ValidationReport {
   deployment_id?: string;
   run_at?: string;
   levels: { env_build: CheckStatus; behavior_repro: CheckStatus; full_chain: CheckStatus };
+  /** The range as planned when this run was made: hosts, segments, allowed connections, blocked paths. Absent in older reports. */
+  topology?: { hosts: EnvHost[]; networks: EnvNetwork[]; connections?: EnvConnection[]; verify_blocked?: { from_host: string; to_host: string; port?: number; protocol?: string; reason?: string }[]; allow_rules?: number };
   /** Rules the levels were judged by. Absent: an older report, whose full_chain did not need the PoC chain validation. */
   criteria_version?: number;
   /** The PoC chain check full_chain rests on, when one was needed. */
