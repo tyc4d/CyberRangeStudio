@@ -81,11 +81,11 @@ function RangeLine() {
 
   return (
     <section className="rangeline" data-testid="rangeline" ref={root}>
-      {/* The file's own label: which scenario is open, or that none is. */}
+      {/* The card's own label: which scenario is open, or that none is. */}
       {ir
         ? <span className="evi-tab" title={ir.id}>{t("home.caseTab")}<span className="mono">{ir.id}</span></span>
         : <span className="evi-tab idle">{t("shell.workflow")}</span>}
-      <div className="folder">
+      <div className="specimen">
         <h2>{ir ? ir.name || ir.id : t("home.heroEmpty")}</h2>
         <p>{ir ? t("home.heroIr") : t("home.heroNone")}</p>
         <div className="track">

@@ -9,7 +9,7 @@ import { Crosshair, Database, Globe, Lock, Monitor, Server, Shield } from "lucid
 import type { EnvHost, EnvNetwork, ScenarioIR } from "@contracts";
 import { api } from "../lib/api";
 import { useAction } from "../lib/hooks";
-import { BARRIER, TOPO_CANVAS, TOPO_GRID, TOPO_LINK, TOPO_WIRE } from "../lib/palette";
+import { TOPO_BARRIER, TOPO_CANVAS, TOPO_GRID, TOPO_LINK, TOPO_WIRE } from "../lib/palette";
 import type { PlanX } from "../lib/plan";
 import { layeredLayout } from "../lib/layout";
 import { useScenario } from "../lib/scenario";
@@ -208,7 +208,7 @@ function buildGraph(plan: PlanX, drawOnce: boolean): { nodes: Node[]; edges: Edg
       id: `b:${i}`, source: `host:${b.from_host}`, sourceHandle: "r", target: `host:${b.to_host}`, targetHandle: "l",
       label: `${t("tp.blocked")}${b.port ? ` ${b.protocol ?? "tcp"}/${b.port}` : ""}`,
       type: "planned", data: { tone: "barrier" }, zIndex: 1,
-      style: { stroke: BARRIER, strokeWidth: 1.5, strokeDasharray: "3 5" },
+      style: { stroke: TOPO_BARRIER, strokeWidth: 1.5, strokeDasharray: "3 5" },
     });
   });
   return { nodes, edges };
@@ -290,7 +290,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
         <>
           <div className="legend">
             <span><span className="line" style={{ borderTopColor: TOPO_LINK }} />{t("tp.lg.conn")}</span>
-            <span><span className="line" style={{ borderTop: `2px dashed ${BARRIER}` }} />{t("tp.lg.blocked")}</span>
+            <span><span className="line" style={{ borderTop: `2px dashed ${TOPO_BARRIER}` }} />{t("tp.lg.blocked")}</span>
             <span><span className="line" style={{ borderTop: `1px solid ${TOPO_WIRE}` }} />{t("tp.lg.member")}</span>
             <span><span className="tdot ok legend-dot" />{t("tp.lg.status")}</span>
             <span>{t("tp.lg.border")}</span>

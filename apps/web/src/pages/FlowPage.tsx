@@ -28,11 +28,11 @@ import {
 
 const KIND_LABEL: Record<RelationKind, string> = live(() => ({ temporal: t("fl.k.temporal"), dependency: t("fl.k.dependency") }));
 // Attack Flow edges. Colours mirror theme.css tokens (--route / --ok / --warn / --text-dim): SVG markers cannot read CSS variables.
-const FLOW_COLOR: Record<FlowEdgeKind, string> = { effect: ROUTE, true: "#8bb87a", false: "#d9a441", asset: LABEL };
+const FLOW_COLOR: Record<FlowEdgeKind, string> = { effect: ROUTE, true: "#0e7c66", false: "#b7791f", asset: LABEL };
 const FLOW_LABEL: Record<FlowEdgeKind, string> = live(() => ({ effect: t("fl.f.effect"), true: t("fl.f.true"), false: t("fl.f.false"), asset: t("fl.f.asset") }));
 /** A relation the model asserted without a quote found in the source. A warning hue of its own — not the grey of
  *  "order only", not the amber of a "不成立" branch, not the red of a loop — so it is told apart by colour, not dash spacing. */
-const UNCITED = "#d97b3f";
+const UNCITED = "#c2571a";
 const NODE_LABEL: Record<FlowNodeType, string> = live(() => ({ action: t("fl.n.action"), condition: t("fl.n.condition"), operator: t("fl.n.operator"), asset: t("fl.n.asset") }));
 /** What a new line means. temporal/dependency are the editor's own relations; flow is an Attack Flow edge. */
 type ConnectKind = RelationKind | "flow";
@@ -143,7 +143,7 @@ function ActionNode({ data, selected }: NodeProps<ActionNodeData>) {
         )}
         {/* Quote quality is its own line, separate from the claim status below: a step can be "原文" and still have a quote that did not match. */}
         {(data.cite.state === "some" || data.cite.state === "none") && (
-          <div className="node-target" title={CITATION[data.cite.state].hint} style={{ color: data.cite.state === "none" ? "var(--err-ink)" : "var(--warn)", paddingTop: 0 }}>
+          <div className="node-target" title={CITATION[data.cite.state].hint} style={{ color: data.cite.state === "none" ? "var(--err-ink)" : "var(--warn-ink)", paddingTop: 0 }}>
             <span aria-hidden>{data.cite.state === "none" ? "✗" : "～"}</span>
             <span>{CITATION[data.cite.state].label}（{data.cite.bad}/{data.cite.total}）</span>
           </div>
@@ -942,7 +942,7 @@ function Editor({ ir }: { ir: ScenarioIR }) {
             <Background variant={BackgroundVariant.Lines} color={GRID} gap={32} lineWidth={1} />
             <Controls showInteractive={false} position="bottom-left" fitViewOptions={fitOpts()}
               onFitView={() => { if (rf.current) fitAll(rf.current, paneRef.current); }} />
-            <MiniMap pannable position="bottom-right" nodeColor={EDGE} nodeStrokeWidth={0} maskColor="#17150fc7" style={{ width: 140, height: 90 }} ariaLabel={t("fl.minimap")} />
+            <MiniMap pannable position="bottom-right" nodeColor={EDGE} nodeStrokeWidth={0} maskColor="#e7ebf0b3" style={{ width: 140, height: 90 }} ariaLabel={t("fl.minimap")} />
           </ReactFlow>
           <CanvasLegend />
           <div className="canvas-status" data-fit-inset="bottom">

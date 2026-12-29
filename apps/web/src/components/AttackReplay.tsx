@@ -124,7 +124,7 @@ export function AttackReplay({ ir, report }: { ir: ScenarioIR; report: Validatio
           {/* nodes */}
           {nodes.map((n) => {
             const revealed = n.attacker || (n === primary ? phase >= 2 : n.col === 2 ? phase >= 4 : phase >= 2);
-            const colour = n.attacker ? "var(--accent)" : revealed ? STATE_VAR[n.state] : "var(--border)";
+            const colour = n.attacker ? "var(--route)" : revealed ? STATE_VAR[n.state] : "var(--border)";
             const w = 168, h = 46;
             return (
               <g key={n.id} className={`ar-node ${revealed ? "rev" : ""}`} transform={`translate(${n.x - w / 2},${n.y - h / 2})`} style={{ ["--c" as string]: colour }}>
