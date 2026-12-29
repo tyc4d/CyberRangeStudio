@@ -43,9 +43,24 @@ def classify_action(action: dict[str, Any], ir: dict[str, Any]) -> tuple[str, st
             return "not_reproducible", "No application fixture or explicit Log4j/JVM version is identified. Supply app, Log4j and JVM versions, configuration, and harmless validation step."
         return "needs_vm", "A pinned isolated vulnerable application fixture and harmless validator are not present in the catalogue/runtime."
     if _WINDOWS.search(combined):
+        from app.planner.catalogue import component_by_id as _component_by_id
+        win_vm = next((s for s in services
+                       if ((_component_by_id(s.get("catalogue_component")) or {}).get("runtime") == "vm"
+                           and (_component_by_id(s.get("catalogue_component")) or {}).get("os_family") == "windows"
+                           and (_component_by_id(s.get("catalogue_component")) or {}).get("deployable") is True
+                           and (_component_by_id(s.get("catalogue_component")) or {}).get("template_vmid"))), None)
+        win_exploit = (str(action.get("attack_technique") or "").upper().startswith(_EXPLOIT_TECHNIQUES)
+                       or bool(_EXPLOIT_WORDS.search(text)))
+        if win_vm and not win_exploit:
+            # A real Windows Server VM is deployable (isolated Proxmox template clone, guest agent). An OS-level
+            # step can be verified read-only. This proves OS behavior ONLY, never an exploit/AD/Horizon step.
+            return "reproducible", ("A deployable Windows Server VM (isolated Proxmox template clone with the "
+                                    "guest agent) lets a read-only OS readiness/identity check run for this "
+                                    "step. This verifies OS-level Windows behavior only, not any exploit, "
+                                    "Active Directory, Horizon, or vulnerability step.")
         if not versions and not target.get("os_version"):
             return "needs_vm", "Requires Windows VM; Windows release and validated image are missing. Supply the release and lawful image reference; no version is assumed."
-        return "needs_vm", "Requires Windows VM and native readiness/behavior checks; the local VM runtime and validated guest image are not configured."
+        return "needs_vm", "Requires Windows VM and native readiness/behavior checks; a Windows exploit step has no harmless validated fixture, or the target host is not backed by the deployable Windows template."
 
     # A deployable image makes the environment buildable. It makes an action reproducible only
     # when the action is about that software: using it, or exploiting a weakness it carries.

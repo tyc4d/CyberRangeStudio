@@ -506,6 +506,7 @@ def build_environment_plan(ir: dict[str, Any]) -> dict[str, Any]:
                 env_host["guest"] = {
                     "os_family": component.get("os_family"), "os_release": component.get("os_release"),
                     "image_ref": component.get("image_ref"), "image_digest": component.get("image_digest"),
+                    "template_vmid": component.get("template_vmid"),
                     "cpu": spec.get("cpu"), "memory_mib": spec.get("memory_mib"), "disk_gib": spec.get("disk_gib"),
                 }
                 if component.get("deployable") is False:

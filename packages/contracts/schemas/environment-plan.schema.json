@@ -15,7 +15,24 @@
           "id": { "type": "string" },
           "role": { "type": "string" },
           "image_hint": { "type": "string", "description": "catalogue component or base image id; not a literal docker image string (module 6 resolves)." },
-          "component_mode": { "type": "string", "enum": ["real", "substitute"], "description": "real = deploy the actual catalogue open-source image (e.g. nginx, postgres); substitute = deploy a benign demo stand-in. Absent: module 6 infers from image_hint (oss-* real, demo-* substitute)." },
+          "component_mode": { "type": "string", "enum": ["real", "substitute", "vm", "unsupported"], "description": "real = deploy the actual catalogue open-source image (e.g. nginx, postgres); substitute = deploy a benign demo stand-in; vm = a VM target (e.g. a Windows guest), deployed from the report's vms manifest, never as a Compose service. Absent: module 6 infers from image_hint (oss-* real, demo-* substitute)." },
+          "runtime": { "type": "string", "enum": ["container", "vm", "external_platform", "unsupported"], "description": "How the host is realized. A vm host is cloned by the VM backend, not fed to Compose." },
+          "guest": {
+            "type": "object",
+            "description": "VM guest spec for a runtime=vm host (module 6 uses this instead of a container image).",
+            "properties": {
+              "os_family": { "type": "string", "enum": ["windows", "linux", "bsd", "other"] },
+              "os_release": { "type": ["string", "null"] },
+              "image_ref": { "type": ["string", "null"] },
+              "image_digest": { "type": ["string", "null"] },
+              "template_vmid": { "type": ["integer", "null"], "description": "Immutable Proxmox template VMID cloned to create the guest (e.g. 80000 for Windows Server 2019); the image handle for the proxmox-windows-target backend." },
+              "cpu": { "type": ["integer", "null"] },
+              "memory_mib": { "type": ["integer", "null"] },
+              "disk_gib": { "type": ["integer", "null"] }
+            }
+          },
+          "deployable": { "type": "boolean", "description": "false = this host is deliberately not deployed (see not_deployed_reason)." },
+          "not_deployed_reason": { "type": "string" },
           "services": {
             "type": "array",
             "items": {

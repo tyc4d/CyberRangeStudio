@@ -21,7 +21,7 @@ from app.deploy.pve_client import (PveClient, PveError, PveSettings, PROTECTED_V
                                    redact, redact_output, template_fingerprint, template_identity_ok)
 from app.deploy.backends.probe_supervisor import PROBE_SUPERVISOR_PATH, PROBE_SUPERVISOR_SCRIPT
 from app.deploy.backends import pve_access
-from app.deploy.backends.pve_access import AccessError, AccessSettings, KaliLabSettings
+from app.deploy.backends.pve_access import AccessError, AccessSettings, KaliLabSettings, WindowsTargetSettings
 
 WORKER_MEMORY_MIB = 4096
 WORKER_VCPUS = 2
@@ -45,6 +45,8 @@ _NONCE_RE = re.compile(r"^[a-f0-9]{12}$")
 _OWNER_TOKEN_RE = re.compile(r"^[a-f0-9]{32}$")
 DEPLOY_MODES = ("analysis", "training", pve_access.KALI_LAB_MODE)
 _LAB_NETWORK_CHECKS = 20
+# A harmless Windows no-op used only to confirm the QEMU guest agent answers (never a privileged/destructive op).
+_WIN_QGA_PING = ["cmd.exe", "/c", "exit", "0"]
 
 
 class ProxmoxBackendError(RuntimeError):
@@ -259,9 +261,13 @@ def _reservation_recovery_identity(held: Mapping[str, Any], scenario_id: str,
     except (TypeError, ValueError, json.JSONDecodeError):
         identity, source_metadata = None, None
     nonce = identity.get("creation_nonce") if isinstance(identity, dict) else None
-    # A reservation is for a clone of 900000 unless its source metadata names the Kali template.
-    template_vmid = (pve_access.KALI_TEMPLATE_VMID if isinstance(source_metadata, dict)
-                     and source_metadata.get("template_vmid") == pve_access.KALI_TEMPLATE_VMID else 900000)
+    # A reservation is for a clone of 900000 unless its source metadata names the Kali or Windows template.
+    template_vmid = 900000
+    if isinstance(source_metadata, dict):
+        if source_metadata.get("template_vmid") == pve_access.KALI_TEMPLATE_VMID:
+            template_vmid = pve_access.KALI_TEMPLATE_VMID
+        elif source_metadata.get("template_vmid") == pve_access.WIN_TEMPLATE_VMID:
+            template_vmid = pve_access.WIN_TEMPLATE_VMID
     expected_name = (re.fullmatch(
         rf"cr-pending-{re.escape(_pve_vm_name_id(scenario_id[:16]))}-([a-f0-9]{{12}})", pending_name)
         if isinstance(pending_name, str) else None)
@@ -468,13 +474,16 @@ class ProxmoxBackend:
     """One disposable worker VM per scenario; no host Docker fallback exists here."""
 
     def __init__(self, settings: PveSettings | None = None, *, client: PveClient | None = None,
-                 access: AccessSettings | None = None, kali: KaliLabSettings | None = None):
+                 access: AccessSettings | None = None, kali: KaliLabSettings | None = None,
+                 windows: WindowsTargetSettings | None = None):
         self.settings = settings or PveSettings.from_env()
         self.client = client or PveClient(self.settings)
         # Training (student SSH) settings; None means "read from env on first training use".
         self._access = access
         # kali-lab settings; None means "read from env on first kali-lab use".
         self._kali = kali
+        # windows-target settings; None means "read from env on first windows-target use".
+        self._windows = windows
 
     @classmethod
     def from_env(cls) -> "ProxmoxBackend":
@@ -1195,6 +1204,8 @@ class ProxmoxBackend:
             if _description(config.get("description", "")).get("deploy_mode") == pve_access.KALI_LAB_MODE:
                 return self._kali_isolation_report(scenario_id, vmid=vmid, host_id=host_id,
                                                    config=config, reservation_db=reservation_db)
+            if _description(config.get("description", "")).get("deploy_mode") == pve_access.WIN_TARGET_MODE:
+                return self._windows_isolation_report(scenario_id, vmid=vmid, host_id=host_id, config=config)
             if "deploy_mode" in _description(config.get("description", "")):
                 # Only a worker this backend created in training mode carries the marker; it is
                 # judged by the stricter training topology, never by relaxing the analysis rules.
@@ -2110,6 +2121,338 @@ class ProxmoxBackend:
                                         for role, item in vms.items() if not item.get("ok"))
         return result
 
+    # ================================================================== windows-target mode (single Windows VM)
+    # Runs only via up_windows_target/down_windows_target/windows_health. Analysis/training/kali workers never
+    # reach it. A single Windows guest is a linked clone of the protected template 80000 (80000 is never
+    # modified or deleted), with one e1000 NIC on vmbr991 and the guest agent enabled before boot. AD and
+    # Horizon stay out of scope (B4 design 2/7).
+
+    def _windows_settings(self) -> WindowsTargetSettings:
+        windows = self._windows or WindowsTargetSettings.from_env()
+        try:
+            windows.validate()
+        except AccessError as exc:
+            raise ProxmoxBackendError(str(exc)) from None
+        self._windows = windows
+        # The client guard accepts the 80000 clone, the NIC+agent write and windows ownership only while this
+        # settings object is attached.
+        self.client.windows = windows
+        return windows
+
+    def _windows_farm_scan(self, windows: WindowsTargetSettings) -> None:
+        """Refuse any guest on the node that connects the isolated bridge to a second interface (a possible
+        exit node), whatever the Windows VM's own config is."""
+        for vmid, config in sorted(self._node_guests().items()):
+            nics = [pve_access.parse_net(str(value)) for key, value in config.items()
+                    if re.fullmatch(r"net\d+", str(key)) and value]
+            if len(nics) > 1 and any(net.get("bridge") == windows.bridge for net in nics):
+                raise ProxmoxBackendError(f"VM {vmid} connects {windows.bridge} to another network; "
+                                          "windows targets are refused until that is removed")
+
+    def windows_preflight(self, ready: Mapping[str, Any]) -> dict[str, Any]:
+        """Read-only checks on top of a passed preflight(): the isolated bridge, the protected Windows template
+        80000 (read only, to fingerprint it as the clone source), and pool room/memory for one 4096 MiB VM."""
+        report: dict[str, Any] = {"ok": False, "checks": {}, "errors": []}
+        errors: list[str] = []
+        try:
+            windows = self._windows_settings()
+            bridge = self._access_bridge_report(windows)
+            report["checks"]["access_bridge"] = bridge
+            errors.extend(bridge["errors"])
+            template = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{windows.template_vmid}/config",
+                                 params={"current": 1})
+            if not isinstance(template, Mapping):
+                errors.append(f"Windows template {windows.template_vmid} config could not be read")
+            else:
+                if str(template.get("template", "")) not in {"1", "True"}:
+                    errors.append(f"VMID {windows.template_vmid} is not a template")
+                report["checks"]["template_name"] = template.get("name")
+            checks = ready.get("checks", {})
+            if int(checks.get("pool_memory_available_mib", 0)) < pve_access.WIN_MEMORY_MIB:
+                errors.append("cr-range memory budget has no room for a 4096 MiB Windows VM")
+            report["errors"] = errors
+            report["ok"] = not errors
+            if report["ok"]:
+                report["template_source"] = {
+                    "template_vmid": windows.template_vmid,
+                    "source_sha256": template_fingerprint(template),
+                    "source_commit": f"pve-template-{windows.template_vmid}",
+                    "host_id": pve_access.WIN_TEMPLATE_NAME}
+        except (PveError, ProxmoxBackendError, AccessError) as exc:
+            report["errors"] = errors + [str(redact(str(exc)))]
+        return report
+
+    def up_windows_target(self, scenario_id: str, *, host_id: str = "windows") -> dict[str, Any]:
+        """Clone, isolate, boot and verify ONE Windows Server VM. Mock-only in this worker; the Lead runs the
+        live PVE verification."""
+        with _placement_lock(self.settings.reservation_db) as reservation_db:
+            return self._up_windows_locked(scenario_id, host_id=host_id, reservation_db=reservation_db)
+
+    def _up_windows_locked(self, scenario_id: str, *, host_id: str,
+                           reservation_db: sqlite3.Connection) -> dict[str, Any]:
+        scenario_id, host_id = _safe_id(scenario_id, "scenario id"), _safe_id(host_id, "host id")
+        windows = self._windows_settings()
+        if self.settings.mode != "live":
+            raise ProxmoxBackendError("windows-target mode requires live Proxmox mode")
+        held = _reservations(reservation_db)
+        conflict = None
+        if any(row["state"] != "active" for row in held):
+            conflict = "a durable worker reservation is not active; manual reconciliation is required"
+        elif any(row["scenario_id"] == scenario_id and row["host_id"] == host_id for row in held):
+            conflict = "this scenario host already holds a durable reservation"
+        elif len(held) + 1 > MAX_WORKER_VMS:
+            conflict = "the approved worker VM limit has no room for another VM"
+        if conflict:
+            return {"ok": False, "state": "reservation_conflict", "error": conflict}
+        ready = self.preflight()
+        if not ready["ok"]:
+            return {"ok": False, "state": "preflight_failed", "preflight": ready}
+        win_ready = self.windows_preflight(ready)
+        if not win_ready["ok"]:
+            return {"ok": False, "state": "preflight_failed", "error": "; ".join(win_ready["errors"]),
+                    "windows_preflight": win_ready}
+        taken = {row["vmid"] for row in held} | {lease["vmid"] for lease in pve_access.leases(reservation_db)}
+        try:
+            self._windows_farm_scan(windows)
+            vmid = self._next_vmid(exclude=taken)
+        except (PveError, ProxmoxBackendError, AccessError) as exc:
+            return {"ok": False, "state": "failed", "error": str(redact(str(exc)))}
+        result: dict[str, Any] = {"ok": False, "state": "creating", "deploy_mode": pve_access.WIN_TARGET_MODE,
+                                  "scenario_id": scenario_id, "vmid": vmid, "host_id": host_id}
+        try:
+            self._create_windows_vm(reservation_db, windows, scenario_id=scenario_id, host_id=host_id,
+                                    vmid=vmid, source=win_ready["template_source"])
+            self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/start", {},
+                              scenario_id, host_id, "start owned windows VM")
+            self._wait_windows_qga(vmid, scenario_id, host_id)
+            isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id,
+                                              reservation_db=reservation_db)
+            result["isolation"] = isolation
+            if not isolation.get("checked") or not isolation.get("isolated"):
+                raise ProxmoxBackendError("windows VM isolation verification failed; deployment rejected: "
+                                          + "; ".join(isolation.get("details", [])))
+            _persist_reservation(reservation_db, scenario_id=scenario_id, host_id=host_id,
+                                 vmid=vmid, state="active")
+            result.update(ok=True, state="running",
+                          generation_id=_reservation(reservation_db, vmid)["generation_id"])
+            return result
+        except (PveError, ProxmoxBackendError, AccessError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+            result.update(ok=False, state="failed", error=str(redact(str(exc))))
+            try:
+                result["cleanup"] = self._down_windows_locked(scenario_id, host_id, reservation_db)
+            except (PveError, ProxmoxBackendError, AccessError, sqlite3.Error) as cleanup_exc:
+                result["cleanup"] = {"ok": False, "error": str(redact(str(cleanup_exc)))}
+            return result
+
+    def _create_windows_vm(self, reservation_db: sqlite3.Connection, windows: WindowsTargetSettings, *,
+                           scenario_id: str, host_id: str, vmid: int, source: Mapping[str, Any]) -> None:
+        """Reserve, linked-clone 80000, take ownership of, and wire one stopped Windows VM (NIC+agent before start)."""
+        nonce = secrets.token_hex(6)
+        pending_name = f"cr-pending-{_pve_vm_name_id(scenario_id[:16])}-{nonce}"
+        identity = {"scenario_id": scenario_id, "host_id": host_id, "vmid": vmid}
+        _persist_reservation(reservation_db, **identity, state="clone_requested", provisional_name=pending_name,
+                             source_metadata=source, delete_intent="not_requested",
+                             recovery_identity=_recovery_identity(scenario_id, host_id, nonce,
+                                                                  windows.template_vmid))
+        journal = len(self.client.records)
+        try:
+            self._clone_worker(vmid, pending_name, template_vmid=windows.template_vmid,
+                               on_task=lambda upid: _persist_reservation(
+                                   reservation_db, **identity, state="cloning", clone_upid=upid))
+        except PveError:
+            sent = [entry for entry in self.client.records[journal:] if entry.get("method") == "POST"
+                    and str(entry.get("path", "")).endswith("/clone")]
+            if not sent or sent[-1].get("http_status") in {400, 401, 403}:
+                _clear_reservation(reservation_db, **identity)      # no clone task was ever created
+            raise
+        _persist_reservation(reservation_db, **identity, state="clone_complete")
+        scenario_name = _pve_vm_name_id(scenario_id[:20])
+        description = json.dumps(
+            {"created_by": OWNER, "scenario_id": scenario_id, "host_id": host_id, "role": "worker",
+             "created_at": datetime.now(timezone.utc).isoformat(), "template": windows.template_vmid,
+             "backend_instance": _BACKEND_INSTANCE, "creation_nonce": nonce,
+             "reservation_owner": _reservation_owner(reservation_db), "deploy_mode": pve_access.WIN_TARGET_MODE,
+             "lab_role": pve_access.WIN_ROLE},
+            sort_keys=True, separators=(",", ":"))
+        self.client.configure_creating_clone(
+            vmid, pending_name=pending_name, source_metadata=source, creation_nonce=nonce,
+            data={"name": f"cr-{scenario_name}-{pve_access.WIN_ROLE}",
+                  "cores": windows.cpu, "memory": windows.memory_mib, "description": description,
+                  "tags": f"cyberrange;cr-scn-{scenario_name};cr-role-worker;cr-inst-{_BACKEND_INSTANCE}"})
+        # Ownership, then the single isolated NIC + guest agent, BEFORE start. The read-back must be e1000 on
+        # vmbr991 with firewall=1 and nothing else: the isolation guard rejects a vmbr0 or any second NIC.
+        self._assert_owned(vmid, scenario_id, host_id)
+        self._await_operation(self.client.configure_windows_nic(
+            vmid, scenario_id=scenario_id, host_id=host_id, backend_instance=_BACKEND_INSTANCE))
+        config = self._assert_owned(vmid, scenario_id, host_id)
+        errors = pve_access.windows_nic_errors(config, windows)
+        if errors:
+            raise ProxmoxBackendError("windows network read-back failed: " + "; ".join(errors))
+
+    def _wait_windows_qga(self, vmid: int, scenario_id: str, host_id: str) -> None:
+        deadline = time.monotonic() + self.settings.task_timeout
+        while time.monotonic() < deadline:
+            try:
+                self._guest_exec(vmid, _WIN_QGA_PING, scenario_id=scenario_id, host_id=host_id, timeout=20)
+                return
+            except (PveError, ProxmoxBackendError):
+                time.sleep(self.settings.task_poll_interval)
+        raise ProxmoxBackendError("windows guest agent did not become ready before timeout")
+
+    def _windows_isolation_report(self, scenario_id: str, *, vmid: int, host_id: str,
+                                  config: Mapping[str, Any]) -> dict[str, Any]:
+        """Fail-closed isolation evidence for one Windows VM: PVE-config NIC proof (exactly one e1000 NIC on
+        vmbr991, never vmbr0) plus a node-wide farm scan that refuses any exit node on the lab bridge. QGA is
+        over virtio-serial, so no guest-side route check is needed for this single uplink-less VM."""
+        report: dict[str, Any] = {"isolated": False, "checked": False, "details": [],
+                                  "evidence": {"backend": "proxmox", "vmid": vmid,
+                                               "deploy_mode": pve_access.WIN_TARGET_MODE}}
+        details = report["details"]
+        try:
+            windows = self._windows_settings()
+            report["evidence"]["vm_nics"] = sorted(
+                key for key, value in config.items() if re.fullmatch(r"net\d+", str(key)) and value)
+            bridge = self._access_bridge_report(windows)
+            errors = list(bridge["errors"])
+            errors += pve_access.windows_nic_errors(config, windows)
+            try:
+                self._windows_farm_scan(windows)
+            except ProxmoxBackendError as exc:
+                errors.append(str(exc))
+            if errors or not bridge["ok"]:
+                report["checked"] = True
+                details.extend(errors or ["access bridge is not verified"])
+                return report
+            status = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/current")
+            report["evidence"]["vm_state"] = status.get("status", "unknown")
+            if status.get("status") != "running":
+                details.append("guest isolation could not be fully checked while VM is stopped")
+                return report
+            report["checked"] = True
+            report["isolated"] = True
+            return report
+        except (PveError, ProxmoxBackendError, AccessError, KeyError, TypeError, ValueError) as exc:
+            details.append(str(redact(str(exc))))
+            return report
+
+    def down_windows_target(self, scenario_id: str, *, host_id: str = "windows") -> dict[str, Any]:
+        """Verified, idempotent teardown of the Windows VM. Works from durable records alone, so it still runs
+        after windows-target mode is switched off. Proves the VM is gone from the whole node before success."""
+        scenario_id, host_id = _safe_id(scenario_id, "scenario id"), _safe_id(host_id, "host id")
+        with _placement_lock(self.settings.reservation_db) as reservation_db:
+            return self._down_windows_locked(scenario_id, host_id, reservation_db)
+
+    def _down_windows_locked(self, scenario_id: str, host_id: str,
+                             reservation_db: sqlite3.Connection) -> dict[str, Any]:
+        vmids: dict[str, set[int]] = {host_id: set()}
+        held = next((row for row in _reservations(reservation_db)
+                     if row["scenario_id"] == scenario_id and row["host_id"] == host_id), None)
+        if held is None:
+            vm: dict[str, Any] = {"ok": True, "state": "no_reservation"}
+        else:
+            vmids[host_id].add(held["vmid"])
+            down_error = None
+            if held["state"] == "active":
+                try:
+                    vm = self._down_locked(scenario_id, vmid=held["vmid"], host_id=host_id,
+                                           reservation_db=reservation_db)
+                except (PveError, ProxmoxBackendError, sqlite3.Error) as exc:
+                    down_error = str(redact(str(exc)))
+                    vm = {"ok": False, "state": "uncertain", "vmid": held["vmid"], "error": down_error}
+            else:
+                # Partial lifecycles (interrupted clone or delete) are removed only with exact task proof.
+                try:
+                    vm = self._recover_down_locked(scenario_id, host_id, reservation_db)
+                except (PveError, ProxmoxBackendError, sqlite3.Error) as exc:
+                    vm = {"ok": False, "state": "uncertain", "vmid": held["vmid"], "error": str(redact(str(exc)))}
+            if down_error and not vm.get("ok"):
+                vm["down_error"] = down_error
+        # A missing or cleared reservation proves nothing: check the farm itself before calling the VM removed.
+        if vm.get("ok") is True:
+            reaped = self._reap_lab_orphan(reservation_db, scenario_id, host_id)
+            if reaped is not None:
+                vm = reaped
+                vmids[host_id] |= {reaped["vmid"]} if reaped.get("ok") else set()
+        if vm.get("ok") is True:
+            try:
+                left = self._lab_vms_left(reservation_db, scenario_id, {host_id: vmids[host_id]})
+            except (PveError, ProxmoxBackendError, KeyError, TypeError, ValueError, AttributeError) as exc:
+                vm = {"ok": False, "state": "uncertain",
+                      "error": f"windows VM removal is not proven: {redact(str(exc))}"}
+            else:
+                vm = left.get(host_id, vm)
+        ok = vm.get("ok") is True
+        result = {"backend": "proxmox", "scenario_id": scenario_id, "host_id": host_id, "ok": ok, "vm": vm,
+                  "state": "removed" if ok else "uncertain"}
+        if not ok:
+            result["error"] = vm.get("down_error") or vm.get("error") or "not confirmed"
+        return result
+
+    def windows_health(self, scenario_id: str, *, vmid: int, host_id: str = "windows") -> dict[str, Any]:
+        """Safe, read-only QGA health of a windows-target VM: guest agent reachable, OS version and hostname.
+
+        Honesty (B4 design 5/6): a booted VM that answers QGA proves OS readiness ONLY. It does NOT prove any
+        exploit, AD/domain, Horizon, or vulnerability step; those stay NOT_TESTED / needs-VM / not-reproducible.
+        Never runs destructive or privileged actions."""
+        scenario_id, host_id = _safe_id(scenario_id, "scenario id"), _safe_id(host_id, "host id")
+        result: dict[str, Any] = {"backend": "proxmox", "deploy_mode": pve_access.WIN_TARGET_MODE,
+                                  "vmid": vmid, "host_id": host_id, "qga_reachable": False, "checks": [],
+                                  "evidence": {},
+                                  "note": "VM boot/QGA readiness is not exploit, AD, Horizon, or vulnerability success"}
+        try:
+            with _placement_lock(self.settings.reservation_db) as reservation_db:
+                held = _reservation(reservation_db, vmid)
+                if (held is None or held["scenario_id"] != scenario_id or held["host_id"] != host_id
+                        or held["state"] != "active"):
+                    result["error"] = "windows health requires its matching active durable reservation"
+                    return result
+                self._windows_settings()
+                self._assert_owned(vmid, scenario_id, host_id)
+                isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id,
+                                                  reservation_db=reservation_db)
+                result["isolation"] = isolation
+                if not isolation.get("checked") or not isolation.get("isolated"):
+                    result["error"] = "windows health requires verified isolation"
+                    return result
+                status = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/current")
+                result["evidence"]["vm_state"] = status.get("status", "unknown")
+                if status.get("status") != "running":
+                    result["checks"].append({"id": "vm-running", "status": "FAIL",
+                                             "observed": status.get("status", "unknown")})
+                    return result
+                result["checks"].append({"id": "vm-running", "status": "PASS", "observed": "running"})
+                ping = self._guest_exec(vmid, _WIN_QGA_PING, scenario_id=scenario_id, host_id=host_id, timeout=30)
+                result["qga_reachable"] = int(ping.get("exitcode", 1)) == 0
+                result["checks"].append({"id": "qga-reachable",
+                                         "status": "PASS" if result["qga_reachable"] else "FAIL",
+                                         "observed": f"exitcode={ping.get('exitcode')}"})
+                if result["qga_reachable"]:
+                    for check_id, command in (("os-version", ["cmd.exe", "/c", "ver"]),
+                                              ("hostname", ["cmd.exe", "/c", "hostname"])):
+                        out = self._guest_exec(vmid, command, scenario_id=scenario_id, host_id=host_id, timeout=30)
+                        ok = int(out.get("exitcode", 1)) == 0
+                        observed = (out.get("stdout") or "").strip()[:200]
+                        result["evidence"][check_id] = observed
+                        result["checks"].append({"id": check_id, "status": "PASS" if ok else "NOT_TESTED",
+                                                 "observed": observed if ok else "guest did not return output"})
+        except (PveError, ProxmoxBackendError, AccessError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+            result["error"] = str(redact(str(exc)))
+        return result
+
+    def windows_health_by_host(self, scenario_id: str, *, host_id: str = "windows") -> dict[str, Any]:
+        """Resolve the active windows-target VMID for (scenario, host) from the reservation DB, then run the
+        read-only QGA health. The VMID never comes from a caller/UI."""
+        scenario_id, host_id = _safe_id(scenario_id, "scenario id"), _safe_id(host_id, "host id")
+        with _placement_lock(self.settings.reservation_db) as reservation_db:
+            held = next((row for row in _reservations(reservation_db)
+                         if row["scenario_id"] == scenario_id and row["host_id"] == host_id
+                         and row["state"] == "active"), None)
+        if held is None:
+            return {"backend": "proxmox", "deploy_mode": pve_access.WIN_TARGET_MODE, "host_id": host_id,
+                    "qga_reachable": False, "checks": [],
+                    "error": "no active windows-target reservation for this host"}
+        return self.windows_health(scenario_id, vmid=held["vmid"], host_id=host_id)
+
     def _bastion_exec(self, command: list[str], purpose: str, timeout: float = 30) -> str:
         """Run one allowlisted bastion command via QGA; returns stdout or raises."""
         path = f"/api2/json/nodes/pve4-bbf/qemu/{pve_access.BASTION_VMID}/agent"
@@ -2514,8 +2857,11 @@ class ProxmoxBackend:
             raise ProxmoxBackendError("worker creation nonce changed before shutdown")
         compose_cleanup: dict[str, Any]
         try:
-            if _description(config.get("description", "")).get("lab_role") == pve_access.ROLE_ATTACKER:
+            lab_role = _description(config.get("description", "")).get("lab_role")
+            if lab_role == pve_access.ROLE_ATTACKER:
                 compose_cleanup = {"exitcode": 0, "stdout": "", "stderr": "", "skipped": "Kali VM runs no Compose project"}
+            elif lab_role == pve_access.WIN_ROLE:
+                compose_cleanup = {"exitcode": 0, "stdout": "", "stderr": "", "skipped": "Windows VM runs no Compose project"}
             else:
                 compose_cleanup = self._guest_exec(
                     vmid, _compose_command(scenario_id, "down", "--volumes", "--remove-orphans"),

@@ -70,6 +70,8 @@ export interface Host {
   role: string;
   os?: string;
   os_version?: string;
+  os_family?: "windows" | "linux" | "bsd" | "other" | "unknown";
+  runtime?: "container" | "vm" | "external_platform" | "unsupported";
   inventory_override?: InventoryOverride;
   /** Hostname or label the source gives this machine. */
   name?: string;
@@ -176,8 +178,8 @@ export interface Supplement {
 }
 
 export interface EnvHostService { name: string; port: number; protocol?: "tcp" | "udp"; }
-export interface VmGuest { os_family?: string; os_release?: string; image_ref?: string; image_digest?: string; cpu?: number; memory_mib?: number; disk_gib?: number; }
-export interface EnvHost { id: string; role: string; image_hint?: string; services?: EnvHostService[]; networks: string[]; runtime?: "container" | "vm"; component_mode?: "real" | "substitute" | "unsupported" | "vm"; guest?: VmGuest; }
+export interface VmGuest { os_family?: string; os_release?: string | null; image_ref?: string | null; image_digest?: string | null; template_vmid?: number | null; cpu?: number; memory_mib?: number; disk_gib?: number; }
+export interface EnvHost { id: string; role: string; image_hint?: string; services?: EnvHostService[]; networks: string[]; runtime?: "container" | "vm" | "external_platform" | "unsupported"; component_mode?: "real" | "substitute" | "unsupported" | "vm"; guest?: VmGuest; deployable?: boolean; not_deployed_reason?: string; }
 export interface EnvNetwork { id: string; segment?: string; internal?: boolean; }
 export interface EnvConnection { from_host: string; to_host: string; port?: number; protocol?: "tcp" | "udp"; reason?: string; }
 export interface EnvAccessRule { from?: string; to?: string; port?: number; action?: "allow" | "deny"; }

@@ -124,6 +124,47 @@ def deployment_reset(scenario_id: str, request: ResetRequest):
     return result
 
 
+class WindowsUpRequest(BaseModel):
+    test_approved: bool = False
+
+
+@router.post("/{scenario_id}/windows/{host_id}/up")
+def windows_up(scenario_id: str, host_id: str, request: WindowsUpRequest):
+    """Deploy ONE isolated Windows VM host (linked clone of the protected template) from the generated plan."""
+    scenario_id = _validate(scenario_id)
+    if request.test_approved is not True:
+        manager.record(scenario_id, "up", "rejected",
+                       {"reason": "explicit deployment test approval required", "deploy_mode": "windows-target"})
+        raise HTTPException(status_code=400, detail="explicit deployment test approval required: send test_approved=true")
+    _require_topology_approval(scenario_id)
+    try:
+        result = manager.do_up_windows_target(scenario_id, host_id)
+    except PlanError as exc:
+        raise HTTPException(status_code=400, detail=exc.errors) from exc
+    if not result["ok"]:
+        raise HTTPException(status_code=503, detail=result)
+    return result
+
+
+@router.post("/{scenario_id}/windows/{host_id}/down")
+def windows_down(scenario_id: str, host_id: str):
+    scenario_id = _validate(scenario_id)
+    try:
+        result = manager.do_down_windows_target(scenario_id, host_id)
+    except PlanError as exc:
+        raise HTTPException(status_code=400, detail=exc.errors) from exc
+    if not result["ok"]:
+        raise HTTPException(status_code=503, detail=result)
+    return result
+
+
+@router.get("/{scenario_id}/windows/{host_id}/health")
+def windows_health(scenario_id: str, host_id: str):
+    """Read-only QGA health of a Windows VM host: OS readiness only, never exploit/AD/Horizon success."""
+    scenario_id = _validate(scenario_id)
+    return manager.windows_vm_health(scenario_id, host_id)
+
+
 @router.get("/{scenario_id}/records")
 def deployment_records(scenario_id: str, limit: int = 100):
     scenario_id = _validate(scenario_id)

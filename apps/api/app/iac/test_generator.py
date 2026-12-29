@@ -55,6 +55,49 @@ EXPOSED_PLAN = {
 }
 
 
+WINDOWS_PLAN = {
+    "hosts": [
+        {"id": "dc01", "role": "windows server", "image_hint": "os-windows-server-2019-eval",
+         "runtime": "vm", "component_mode": "real",
+         "guest": {"os_family": "windows", "os_release": "2019", "image_ref": None, "image_digest": None,
+                   "template_vmid": 80000, "cpu": 4, "memory_mib": 4096, "disk_gib": 50},
+         "services": [{"name": "smb", "port": 445, "protocol": "tcp"}], "networks": ["inside"]},
+        {"id": "attacker", "role": "attacker", "image_hint": "oss-attacker", "component_mode": "real",
+         "networks": ["inside"]},
+    ],
+    "networks": [{"id": "inside", "internal": True}],
+    "connections": [],
+}
+
+
+class WindowsVmTests(unittest.TestCase):
+    def test_windows_host_becomes_a_deployable_vm_not_a_compose_service(self):
+        self.assertEqual(iter_errors("environment-plan", WINDOWS_PLAN), [])
+        normalized, report = inspect_plan(WINDOWS_PLAN, "win-e2e")
+        self.assertTrue(report["deployable"], report.get("blockers"))
+        self.assertFalse(any(b["code"] == "vm_host_not_deployable" for b in report["blockers"]))
+        vms = {vm["host_id"]: vm for vm in report["vms"]}
+        self.assertIn("dc01", vms)
+        self.assertTrue(vms["dc01"]["deployable"])
+        self.assertEqual(vms["dc01"]["deploy_backend"], "proxmox-windows-target")
+        self.assertEqual(vms["dc01"]["guest"]["template_vmid"], 80000)
+        self.assertEqual(vms["dc01"]["guest"]["os_family"], "windows")
+        # the VM is never compiled into Compose
+        compose = yaml.safe_load(compose_document(WINDOWS_PLAN, "win-e2e"))
+        self.assertNotIn("dc01", compose["services"])
+        self.assertIn("attacker", compose["services"])
+
+    def test_windows_host_without_a_template_is_not_deployable(self):
+        plan = {**WINDOWS_PLAN, "hosts": [
+            {**WINDOWS_PLAN["hosts"][0], "image_hint": "os-windows-server-2022-eval",
+             "guest": {**WINDOWS_PLAN["hosts"][0]["guest"], "template_vmid": None}},
+            WINDOWS_PLAN["hosts"][1]]}
+        _, report = inspect_plan(plan, "win-no-template")
+        self.assertFalse(report["deployable"])
+        self.assertTrue(any(b["code"] == "vm_host_not_deployable" for b in report["blockers"]))
+        self.assertFalse({vm["host_id"]: vm for vm in report["vms"]}["dc01"]["deployable"])
+
+
 class ExposureAndDependencyTests(unittest.TestCase):
     def setUp(self):
         _, self.report = inspect_plan(EXPOSED_PLAN, "exposure")

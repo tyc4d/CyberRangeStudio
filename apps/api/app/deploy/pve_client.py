@@ -33,15 +33,22 @@ class PveError(RuntimeError):
 
 
 KALI_TEMPLATE_VMID = 900001
+WIN_TEMPLATE_VMID = 80000
+WIN_TARGET_MODE = "windows-target"
+WIN_ROLE = "windows"
+WIN_VCPUS = 4
 
 
 def template_identity_ok(description: Mapping[str, Any]) -> bool:
-    """Workers are clones of 900000. The one exception is the attacker VM of a kali-lab (clone of 900001)."""
+    """Workers are clones of 900000. Exceptions: the attacker VM of a kali-lab (clone of 900001) and the
+    Windows target VM of windows-target mode (clone of the protected template 80000)."""
     template = description.get("template")
     if template == 900000:
         return description.get("lab_role") != "attacker"
-    return (template == KALI_TEMPLATE_VMID and description.get("deploy_mode") == "kali-lab"
-            and description.get("lab_role") == "attacker")
+    if template == KALI_TEMPLATE_VMID:
+        return (description.get("deploy_mode") == "kali-lab" and description.get("lab_role") == "attacker")
+    return (template == WIN_TEMPLATE_VMID and description.get("deploy_mode") == WIN_TARGET_MODE
+            and description.get("lab_role") == WIN_ROLE)
 
 
 def redact(value: Any) -> Any:
@@ -214,7 +221,8 @@ class PveClient:
                 return
             if _training_access(self) is not None and _training_get_allowed(path, params):
                 return
-            if ((_kali_access(self) is not None or getattr(self, "_node_census_active", False))
+            if ((_kali_access(self) is not None or _windows_access(self) is not None
+                    or getattr(self, "_node_census_active", False))
                     and _kali_get_allowed(path, params)):
                 return
             if path not in {
@@ -251,6 +259,24 @@ class PveClient:
             return
         kali = _kali_access(self)
         if kali is not None and _guard_kali_write(self, kali, method, path, data):
+            return
+        windows = _windows_access(self)
+        if windows is not None and _guard_windows_write(self, windows, method, path, data):
+            return
+        # The protected Windows template 80000 may be cloned FROM (never written to) only in windows-target mode.
+        win_clone = re.fullmatch(rf"/api2/json/nodes/pve4-bbf/qemu/{WIN_TEMPLATE_VMID}/clone", path)
+        if method == "POST" and win_clone:
+            if windows is None:
+                raise PveError("the Windows template may only be cloned in windows-target mode")
+            if set(data) - {"newid", "name", "pool", "full"}:
+                raise PveError("clone parameters are not allowlisted")
+            target = data.get("newid")
+            if not _worker_vmid(target) or int(target) in PROTECTED_VMIDS:
+                raise PveError("clone target VMID is outside the product worker range")
+            if data.get("pool") != "cr-range" or str(data.get("full")) != "0":
+                raise PveError("clone must be linked and remain in cr-range")
+            if not re.fullmatch(r"cr-pending-[a-z0-9_-]{1,52}", str(data.get("name", ""))):
+                raise PveError("clone name must be a unique validated provisional name")
             return
         clone = re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/(900000|900001)/clone", path)
         if method == "POST" and clone:
@@ -314,11 +340,14 @@ class PveClient:
         if suffix == "config":
             metadata = _parse_description(data.get("description", ""))
             scenario_id = metadata.get("scenario_id")
+            template = metadata.get("template")
+            name_suffix = ("kali" if template == KALI_TEMPLATE_VMID
+                           else WIN_ROLE if template == WIN_TEMPLATE_VMID else "worker")
+            expected_cores = WIN_VCPUS if template == WIN_TEMPLATE_VMID else 2
             if (not isinstance(scenario_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", scenario_id)
-                    or data.get("name") != f"cr-{scenario_id[:20].replace('_', '-')}-"
-                                           f"{'kali' if metadata.get('template') == KALI_TEMPLATE_VMID else 'worker'}"):
+                    or data.get("name") != f"cr-{scenario_id[:20].replace('_', '-')}-{name_suffix}"):
                 raise PveError("worker configuration requires a validated scenario name")
-            if data.get("cores", 2) != 2 or data.get("memory", 4096) != 4096:
+            if data.get("cores", expected_cores) != expected_cores or data.get("memory", 4096) != 4096:
                 raise PveError("worker CPU and memory must match approved limits")
             if "tags" in data and not set(str(data["tags"]).split(";")) >= {"cyberrange", "cr-role-worker"}:
                 raise PveError("worker ownership tags are incomplete")
@@ -326,6 +355,7 @@ class PveClient:
             if (metadata.get("created_by") != "cyberrange" or metadata.get("role") != "worker"
                     or not template_identity_ok(metadata)
                     or (metadata.get("deploy_mode") == "kali-lab" and kali is None)
+                    or (metadata.get("deploy_mode") == WIN_TARGET_MODE and windows is None)
                     or not metadata.get("scenario_id")
                     or not metadata.get("host_id") or not re.fullmatch(r"[a-f0-9]{12}", str(metadata.get("creation_nonce", "")))
                     or f"cr-scn-{scenario_id[:20].replace('_', '-')}" not in tags
@@ -502,6 +532,37 @@ class PveClient:
         finally:
             self._lab_nic_proof = None
 
+    # ------------------------------------------------------------------ windows-target mode only
+    def _verify_windows_vm(self, vmid: int, scenario_id: str, host_id: str, backend_instance: str) -> dict[str, Any]:
+        """Fresh proof that an owned VM is this exact windows-target guest. Analysis/training/kali VMs fail."""
+        if _windows_access(self) is None:
+            raise PveError("windows writes require enabled windows-target settings")
+        self._verify_owned_vmid(vmid, scenario_id, host_id, backend_instance)
+        config = _response_data(self.request("GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config"))
+        description = _parse_description(config.get("description", ""))
+        if description.get("deploy_mode") != WIN_TARGET_MODE or description.get("lab_role") != WIN_ROLE:
+            raise PveError("windows writes are only for a windows-target VM")
+        return config
+
+    def configure_windows_nic(self, vmid: int, *, scenario_id: str, host_id: str,
+                              backend_instance: str) -> Any:
+        """Attach the single isolated e1000 NIC and enable the guest agent on an owned windows-target VM that
+        has no NIC yet (never an analysis/training/kali worker)."""
+        from app.deploy.backends import pve_access
+        windows = _windows_access(self)
+        if windows is None:
+            raise PveError("windows NIC requires enabled windows-target settings")
+        config = self._verify_windows_vm(vmid, scenario_id, host_id, backend_instance)
+        if any(re.fullmatch(r"net\d+", str(key)) and value for key, value in config.items()):
+            raise PveError("windows VM already has a NIC")
+        self._win_nic_proof = vmid
+        try:
+            return self.request("PUT", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config",
+                                data={"net0": pve_access.windows_net0_value(windows), "agent": "1"},
+                                purpose="attach single isolated windows NIC and enable the guest agent")
+        finally:
+            self._win_nic_proof = None
+
     def request_owned_firewall(self, method: str, vmid: int, suffix: str, *, scenario_id: str,
                                host_id: str, backend_instance: str,
                                data: Mapping[str, Any]) -> Any:
@@ -592,11 +653,12 @@ class PveClient:
         inherited = _parse_description(config.get("description", ""))
         if config.get("name") != pending_name:
             raise PveError("provisional clone name changed; refusing operation")
-        if source_metadata.get("template_vmid") == KALI_TEMPLATE_VMID:
-            # The Kali template carries no build metadata; its inherited tags and description identify it.
+        if source_metadata.get("template_vmid") in (KALI_TEMPLATE_VMID, WIN_TEMPLATE_VMID):
+            # The Kali and Windows templates carry no CyberRange build metadata; their inherited tags and
+            # description identify them by fingerprint.
             if (not source_metadata.get("source_sha256")
                     or template_fingerprint(config) != source_metadata.get("source_sha256")):
-                raise PveError("provisional clone does not match the Kali template")
+                raise PveError("provisional clone does not match the approved template")
             return True
         for key in ("source_sha256", "source_commit", "host_id"):
             if not source_metadata.get(key) or inherited.get(key) != source_metadata.get(key):
@@ -733,6 +795,40 @@ def _guard_kali_write(client: Any, kali: Any, method: str, path: str, data: Mapp
             raise PveError("guest network file requires fresh kali-lab identity proof")
         if set(data) != {"file", "content"} or not pve_access.netplan_allowed(data.get("content"), kali):
             raise PveError("guest network file must be exactly one static lab address without a gateway")
+        return True
+    return False
+
+
+def _windows_access(client: Any) -> Any:
+    """Enabled, validated windows-target settings attached by the backend, else None."""
+    settings = getattr(client, "windows", None)
+    if settings is None:
+        return None
+    try:
+        settings.validate()
+    except Exception:
+        return None
+    return settings
+
+
+def _guard_windows_write(client: Any, windows: Any, method: str, path: str, data: Mapping[str, Any]) -> bool:
+    """Validate the one windows-target-only write fully (True), or fall through to the unchanged guard (False).
+
+    The only extra write windows-target needs is the single NIC + guest-agent PUT: exactly one firewalled
+    e1000 NIC on the isolated bridge, plus agent=1. Everything else (clone, name/cores/tags/description config,
+    start/shutdown/delete) goes through the unchanged strict guard."""
+    from app.deploy.backends import pve_access
+
+    match = re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/(900[1-9]\d{2})/config", path)
+    if not match:
+        return False
+    vmid = int(match.group(1))
+    if method == "PUT" and set(data) == {"net0", "agent"}:
+        if (getattr(client, "_win_nic_proof", None) != vmid
+                or data.get("net0") != pve_access.windows_net0_value(windows)
+                or str(data.get("agent")) != "1"):
+            raise PveError("windows NIC must be exactly one firewalled e1000 NIC on the isolated bridge "
+                           "with the guest agent enabled")
         return True
     return False
 

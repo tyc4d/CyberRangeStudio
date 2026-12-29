@@ -543,11 +543,40 @@ def run(scenario_id: str) -> dict[str, Any]:
         )
     docker_unavailable = ps["returncode"] == 127
 
+    # Read-only QGA health of each Proxmox windows-target VM, resolved once and shared by the service-up and
+    # os-identity checks. A booted VM that answers QGA proves OS readiness ONLY (B4 design 5/6): never an
+    # exploit, AD, Horizon, or vulnerability step.
+    windows_health_by_host: dict[str, dict[str, Any]] = {}
+    if selected_backend == "proxmox":
+        for host in vm_hosts:
+            guest = host.get("guest") or {}
+            if guest.get("os_family") == "windows":
+                windows_health_by_host[host["id"]] = manager.windows_vm_health(scenario_id, host["id"])
+
+    def _windows_check(health: dict[str, Any], check_id: str) -> dict[str, Any]:
+        return next((c for c in health.get("checks", []) if c.get("id") == check_id), {})
+
     service_checks: list[dict[str, Any]] = []
     checks: list[dict[str, Any]] = []
     for host in hosts:
         host_id = host["id"]
         if host.get("runtime") == "vm":
+            if selected_backend == "proxmox" and host_id in windows_health_by_host:
+                health = windows_health_by_host[host_id]
+                running_check = _windows_check(health, "vm-running")
+                if running_check.get("status") == "PASS":
+                    status, observed = "PASS", "hypervisor reports VM running; guest agent reachable"
+                elif health.get("error"):
+                    status, observed = "NOT_TESTED", f"windows VM status unavailable: {health['error']}"
+                else:
+                    status = "FAIL"
+                    observed = f"VM state={running_check.get('observed', 'unknown')}"
+                check = _check(f"service-up-{host_id}", f"{host_id} Windows VM 執行狀態", "service_up", status,
+                               "hypervisor reports VM running", observed)
+                check["evidence"] = evidence_path
+                service_checks.append(check)
+                checks.append(check)
+                continue
             state = (manager.vm_status(scenario_id, host_id) if selected_backend != "proxmox" else
                      {"state": "unavailable", "error": "PVE VM host adapter is not configured"})
             running = state.get("state") == "running"
@@ -597,9 +626,20 @@ def run(scenario_id: str) -> dict[str, Any]:
         host_id = host["id"]
         if host.get("runtime") == "vm":
             if selected_backend == "proxmox":
-                check = _check(f"os-{host_id}", f"{host_id} Windows 版本與主機名稱", "os_identity", "NOT_TESTED",
-                               "read-only Windows version and hostname",
-                               "PVE runtime VM identity adapter is not configured")
+                health = windows_health_by_host.get(host_id, {})
+                os_check = _windows_check(health, "os-version")
+                evidence = health.get("evidence", {})
+                if health.get("qga_reachable") and os_check.get("status") == "PASS":
+                    status = "PASS"
+                    observed = (f"version={evidence.get('os-version', '')}; "
+                                f"hostname={evidence.get('hostname', '')}")
+                else:
+                    status = "NOT_TESTED"
+                    observed = (health.get("error")
+                                or "Windows guest did not return version/hostname via QGA")
+                check = _check(f"os-{host_id}", f"{host_id} Windows 版本與主機名稱", "os_identity", status,
+                               "read-only Windows version and hostname (QGA; not exploit/AD/Horizon success)",
+                               observed)
                 check["evidence"] = evidence_path
                 checks.append(check)
                 continue

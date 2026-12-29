@@ -1028,6 +1028,97 @@ def guest_network_errors(addr: Mapping[str, Any], route4: Mapping[str, Any], rou
     return errors
 
 
+# ===================================================================== windows-target mode (single Windows VM)
+#
+#   validator / in-browser terminal --QGA (virtio-serial)--> Windows Server VM --net0(e1000)-- vmbr991 (no uplink)
+#
+# One Windows guest per host, a linked clone of the protected template 80000 (never modified or deleted). Its
+# only NIC is on the isolated lab bridge vmbr991, which has no uplink and no host address, so the guest has no
+# path off the node. Management (health, exec, terminal) uses the QEMU guest agent over virtio-serial, never the
+# network, so no guest IP or gateway is configured. AD and Horizon are OUT of scope (B4 design 2/7): they stay
+# "需 Windows VM / 需外部環境 / 無法重現" and are not provisioned here.
+
+WIN_TARGET_MODE = "windows-target"
+WIN_TEMPLATE_VMID = 80000
+WIN_TEMPLATE_NAME = "WindowsServer2019"
+WIN_ROLE = "windows"
+WIN_BRIDGE = KALI_BRIDGE            # vmbr991: the isolated lab bridge with no uplink and no host address
+WIN_VCPUS = 4
+WIN_MEMORY_MIB = 4096
+WIN_NIC_MODEL = "e1000"             # the live-proven Windows template boots with an e1000 adapter, not virtio
+
+
+@dataclass(frozen=True)
+class WindowsTargetSettings:
+    enabled: bool
+    template_vmid: int = WIN_TEMPLATE_VMID
+    bridge: str = WIN_BRIDGE
+    cpu: int = WIN_VCPUS
+    memory_mib: int = WIN_MEMORY_MIB
+    # The SSH training mode puts a LAN-connected bastion on the same bridge; the two never coexist.
+    training_enabled: bool = False
+
+    @classmethod
+    def from_env(cls) -> "WindowsTargetSettings":
+        try:
+            template = int(os.getenv("CR_PVE_WINDOWS_TEMPLATE_VMID", str(WIN_TEMPLATE_VMID)))
+        except ValueError:
+            template = -1       # refused by validate()
+        return cls(enabled=os.getenv("CR_PVE_WINDOWS_ENABLED", "").strip().lower() == "true",
+                   template_vmid=template,
+                   bridge=os.getenv("CR_PVE_ACCESS_BRIDGE") or WIN_BRIDGE,
+                   training_enabled=os.getenv("CR_PVE_TRAINING_ENABLED", "").strip().lower() == "true")
+
+    def validate(self) -> None:
+        if not self.enabled:
+            raise AccessError("windows-target deploy mode is disabled (CR_PVE_WINDOWS_ENABLED is not true)")
+        if self.training_enabled:
+            raise AccessError("windows-target mode cannot share the access bridge with the SSH training mode; "
+                              "unset CR_PVE_TRAINING_ENABLED")
+        if self.bridge != WIN_BRIDGE:
+            raise AccessError(f"CR_PVE_ACCESS_BRIDGE must be {WIN_BRIDGE} for windows-target mode")
+        if self.template_vmid != WIN_TEMPLATE_VMID:
+            raise AccessError(f"CR_PVE_WINDOWS_TEMPLATE_VMID must be {WIN_TEMPLATE_VMID}")
+        if self.cpu != WIN_VCPUS or self.memory_mib != WIN_MEMORY_MIB:
+            raise AccessError("windows-target CPU/memory are fixed at the approved 4 vCPU / 4096 MiB limits")
+
+
+def windows_vm_host_id(host_id: str) -> str:
+    """One VM per host; the durable reservation is keyed by this host id directly."""
+    return host_id
+
+
+def windows_net0_value(settings: WindowsTargetSettings) -> str:
+    """Exactly one e1000 NIC on the isolated lab bridge with the PVE firewall hook enabled. PVE adds the MAC."""
+    return f"{WIN_NIC_MODEL},bridge={settings.bridge},firewall=1"
+
+
+def windows_nic_errors(config: Mapping[str, Any], settings: WindowsTargetSettings) -> list[str]:
+    """Isolation guard for the Windows VM: exactly one e1000 NIC on vmbr991, firewall=1, and NEVER vmbr0.
+
+    Rejects a second NIC, a NIC on vmbr0, and any non-lab bridge, so the guest can never reach host
+    networking or the uplink. No gateway or DHCP may be configured."""
+    nics = {key: value for key, value in config.items() if re.fullmatch(r"net\d+", str(key)) and value}
+    if set(nics) != {"net0"}:
+        return [f"windows VM must have exactly one NIC (net0); found {sorted(nics) or 'none'}"]
+    errors: list[str] = []
+    net = parse_net(str(nics["net0"]))
+    if net.get("bridge") == "vmbr0":
+        errors.append("net0 must NOT be on vmbr0 (host/uplink bridge)")
+    if net.get("bridge") != WIN_BRIDGE or settings.bridge != WIN_BRIDGE:
+        errors.append(f"net0 must be on the isolated bridge {WIN_BRIDGE}")
+    if net.get("model") != WIN_NIC_MODEL or net.get("firewall") != "1":
+        errors.append(f"net0 must be an {WIN_NIC_MODEL} NIC with firewall=1")
+    if not re.fullmatch(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}", net.get("macaddr", "")):
+        errors.append("net0 has no valid MAC address")
+    if set(net) - {"model", "macaddr", "bridge", "firewall"}:
+        errors.append("net0 carries unexpected options")
+    for key, value in config.items():
+        if re.fullmatch(r"ipconfig\d+", str(key)) and value and re.search(r"gw6?=|dhcp|auto", str(value)):
+            errors.append(f"{key} must not configure a gateway or DHCP")
+    return errors
+
+
 def validate_target_ports(ports: Any, services: Mapping[str, Any]) -> list[dict[str, Any]]:
     """[{service, port, published, protocol}]: which container ports the Target publishes on its lab address."""
     if not isinstance(ports, list) or not 1 <= len(ports) <= MAX_TARGET_PORTS:

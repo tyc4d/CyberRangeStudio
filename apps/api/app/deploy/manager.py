@@ -261,6 +261,10 @@ def _active_proxmox_deployment(scenario_id: str) -> dict[str, Any] | None:
         details = entry.get("details") or {}
         if details.get("backend") != "proxmox":
             continue
+        if details.get("deploy_mode") == "windows-target":
+            # The single Windows VM has its own lifecycle (do_up/down_windows_target); it is not the
+            # Compose worker this resolver tracks, so it never blocks or satisfies an analysis deployment.
+            continue
         if entry.get("action") == "down" and entry.get("state") in {"stopped", "removed"}:
             return None
         if entry.get("action") == "up" and entry.get("state") == "running":
@@ -284,6 +288,8 @@ def _recorded_active_backend(scenario_id: str) -> str | None:
     resolved: dict[str, bool] = {}
     for entry in _lifecycle_records(scenario_id):
         details = entry.get("details") or {}
+        if details.get("deploy_mode") == "windows-target":
+            continue                                # the Windows VM is tracked separately
         backend = details.get("backend") or "local-docker"
         if backend in resolved:
             continue
@@ -1181,6 +1187,75 @@ def isolation_preflight(scenario_id: str) -> dict[str, Any]:
         result["risk"] = ("this Docker engine cannot create address-less internal bridges; lab containers could "
                           "reach host services bound on all interfaces")
     return result
+
+
+def _windows_vm_hosts(scenario_id: str) -> dict[str, dict[str, Any]]:
+    """Deployable windows-target VM hosts in the generated plan, keyed by host id."""
+    try:
+        report = get_generated(scenario_id)["report"]
+    except (FileNotFoundError, PlanError, KeyError, TypeError):
+        return {}
+    return {vm["host_id"]: vm for vm in report.get("vms", [])
+            if isinstance(vm, dict) and vm.get("deployable") and vm.get("deploy_backend") == "proxmox-windows-target"}
+
+
+def do_up_windows_target(scenario_id: str, host_id: str) -> dict[str, Any]:
+    """Explicit, Proxmox-only deploy of ONE isolated Windows VM host from the generated plan's vms manifest.
+
+    Separate from the Compose do_up path; the VM is a linked clone of template 80000 on the isolated bridge."""
+    scenario_id = validate_id(scenario_id)
+    if deploy_backend() != "proxmox":
+        raise PlanError(["windows-target deploy requires the Proxmox backend"])
+    vm_hosts = _windows_vm_hosts(scenario_id)
+    if host_id not in vm_hosts:
+        raise PlanError([f"host {host_id!r} is not a deployable windows-target VM in the generated plan"])
+    backend = _proxmox_backend()
+    try:
+        outcome = backend.up_windows_target(scenario_id, host_id=host_id)
+    except Exception as exc:
+        outcome = {"ok": False, "state": "failed", "error": f"Windows VM deployment failed: {type(exc).__name__}"}
+    success = outcome.get("ok") is True and outcome.get("state") == "running"
+    state = "running" if success else str(outcome.get("state") or "failed")
+    audit = record(scenario_id, "up", state, {
+        "backend": "proxmox", "deploy_mode": "windows-target", "vmid": outcome.get("vmid"), "host_id": host_id,
+        "generation_id": outcome.get("generation_id"), "isolation": outcome.get("isolation"), "result": outcome})
+    return {"scenario_id": scenario_id, "backend": "proxmox", "deploy_mode": "windows-target", "host_id": host_id,
+            "state": state, "ok": bool(success), "vmid": outcome.get("vmid"),
+            "isolation": outcome.get("isolation"), "error": None if success else outcome.get("error"),
+            "deployment_record": audit}
+
+
+def do_down_windows_target(scenario_id: str, host_id: str) -> dict[str, Any]:
+    """Verified teardown of the Windows VM host; proves the VM is gone before reporting removed."""
+    scenario_id = validate_id(scenario_id)
+    if deploy_backend() != "proxmox":
+        raise PlanError(["windows-target teardown requires the Proxmox backend"])
+    backend = _proxmox_backend()
+    try:
+        outcome = backend.down_windows_target(scenario_id, host_id=host_id)
+    except Exception as exc:
+        outcome = {"ok": False, "state": "uncertain", "error": f"Windows VM teardown failed: {type(exc).__name__}"}
+    state = "removed" if outcome.get("ok") else "uncertain"
+    audit = record(scenario_id, "down", state, {
+        "backend": "proxmox", "deploy_mode": "windows-target", "host_id": host_id, "result": outcome})
+    return {"scenario_id": scenario_id, "backend": "proxmox", "deploy_mode": "windows-target", "host_id": host_id,
+            "state": state, "ok": bool(outcome.get("ok")), "error": None if outcome.get("ok") else outcome.get("error"),
+            "deployment_record": audit}
+
+
+def windows_vm_health(scenario_id: str, host_id: str) -> dict[str, Any]:
+    """Read-only QGA health of a windows-target VM host, via the Proxmox backend. Fail-closed: any
+    configuration/transport problem returns an un-reachable result, never a false PASS."""
+    scenario_id = validate_id(scenario_id)
+    if deploy_backend() != "proxmox":
+        return {"qga_reachable": False, "checks": [],
+                "error": "windows-target health requires the Proxmox backend"}
+    try:
+        backend = _proxmox_backend()
+        return backend.windows_health_by_host(scenario_id, host_id=host_id)
+    except Exception as exc:
+        return {"qga_reachable": False, "checks": [],
+                "error": f"windows health unavailable: {type(exc).__name__}"}
 
 
 def host_isolation_report(scenario_id: str) -> dict[str, Any]:

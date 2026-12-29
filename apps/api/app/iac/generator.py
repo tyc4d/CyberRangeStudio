@@ -546,10 +546,20 @@ def inspect_plan(plan: Any, scenario_id: str) -> tuple[dict[str, Any], dict[str,
         catalogue_entry = component_by_id(catalogue_hint)
         if runtime == "vm" or (catalogue_entry and catalogue_entry.get("runtime") == "vm"):
             guest = host.get("guest") or {}
+            template_vmid = guest.get("template_vmid")
+            if template_vmid is None and catalogue_entry:
+                template_vmid = catalogue_entry.get("template_vmid")
+            # A Windows host backed by an approved Proxmox template (e.g. 80000) is deployed by the
+            # proxmox-windows-target backend, which linked-clones the template rather than pulling an image.
+            # The template VMID is the immutable image handle, so image_ref/image_digest are not required.
+            proxmox_windows = (guest.get("os_family") == "windows"
+                               and isinstance(template_vmid, int) and not isinstance(template_vmid, bool)
+                               and template_vmid > 0)
             vm_errors = []
             if guest.get("os_family") not in {"windows", "linux", "bsd", "other"}:
                 vm_errors.append("guest.os_family must be an explicit supported family")
-            for key in ("os_release", "image_ref", "image_digest"):
+            required_refs = ("os_release",) if proxmox_windows else ("os_release", "image_ref", "image_digest")
+            for key in required_refs:
                 if not isinstance(guest.get(key), str) or not guest.get(key).strip():
                     vm_errors.append(f"guest.{key} is required and must be validated")
             for key in ("cpu", "memory_mib", "disk_gib"):
@@ -564,22 +574,31 @@ def inspect_plan(plan: Any, scenario_id: str) -> tuple[dict[str, Any], dict[str,
             for svc in host.get("services", []):
                 if not isinstance(svc.get("port"), int) or not 1 <= svc["port"] <= 65535 or svc.get("protocol", "tcp") not in {"tcp", "udp"}:
                     vm_errors.append(f"invalid VM service port/protocol: {svc!r}")
+            vm_deployable = proxmox_windows and not vm_errors
             resolved = {"runtime_component": None, "component": catalogue_hint or "vm-guest",
                         "component_mode": "vm", "image": None, "version": guest.get("os_release"),
-                        "digest": guest.get("image_digest"), "catalogue": catalogue_entry, "substitute": False}
+                        "digest": guest.get("image_digest"), "catalogue": catalogue_entry, "substitute": False,
+                        "vm_deployable": vm_deployable}
+            if vm_deployable:
+                reason = ("deployed as an isolated Windows VM by the proxmox-windows-target backend: a linked "
+                          f"clone of the approved template {template_vmid}, one e1000 NIC on the isolated lab "
+                          "bridge, guest agent enabled; AD/Horizon and any exploit step are out of scope.")
+            else:
+                reason = ("; ".join(vm_errors) + "; " if vm_errors else "") + (
+                    "VM hosts are not part of the generated Compose deployment, and no approved VM backend "
+                    "(e.g. a Proxmox template) is configured for this guest, so it cannot be deployed.")
             vm_definitions.append({
                 "host_id": host_id, "runtime": "vm",
                 "guest": {"os_family": guest.get("os_family"), "os_release": guest.get("os_release"),
                           "image_ref": guest.get("image_ref"), "image_digest": guest.get("image_digest"),
+                          "template_vmid": template_vmid,
                           "cpu": guest.get("cpu"), "memory_mib": guest.get("memory_mib"), "disk_gib": guest.get("disk_gib")},
                 "networks": [{"id": n, "mode": "isolated"} for n in host.get("networks", [])],
                 "services": [{"protocol": s.get("protocol", "tcp"), "port": s.get("port")}
                              for s in host.get("services", [])],
-                "deployable": False,
-                "reason": ("; ".join(vm_errors) + "; " if vm_errors else "") + (
-                    "VM hosts are not part of the generated Compose deployment. A single Windows Server VM can be "
-                    "started by the libvirt backend (app.deploy.vm), but deploying a VM from an environment plan, "
-                    "and connecting it to container networks, is not implemented."),
+                "deploy_backend": "proxmox-windows-target" if vm_deployable else None,
+                "deployable": vm_deployable,
+                "reason": reason,
             })
         elif runtime and runtime != "container":
             resolved = {"runtime_component": None, "component": runtime, "component_mode": runtime,
@@ -594,7 +613,7 @@ def inspect_plan(plan: Any, scenario_id: str) -> tuple[dict[str, Any], dict[str,
             "component": resolved["component"],
             "component_mode": resolved["component_mode"],
             "runtime": runtime or ("vm" if resolved.get("component_mode") == "vm" else "container"),
-            "deployable": component is not None,
+            "deployable": component is not None or bool(resolved.get("vm_deployable")),
             "image": resolved["image"],
             "version": resolved["version"],
             "digest": resolved["digest"],
@@ -842,10 +861,14 @@ def inspect_plan(plan: Any, scenario_id: str) -> tuple[dict[str, Any], dict[str,
               "至少要有一台目標主機對應到 catalogue 內可部署的元件；請回依賴頁為主要服務選擇元件或教學替代。")
 
     for vm in vm_definitions:
+        if vm.get("deployable"):
+            # A VM backed by an approved backend (e.g. proxmox-windows-target cloning template 80000) is
+            # deployed from the `vms` manifest, not from Compose. It is not a blocker.
+            continue
         block(f"host {vm['host_id']} runtime=vm is not supported by the configured deployment backend: {vm['reason']}",
               "vm_host_not_deployable",
-              f"主機 {vm['host_id']} 需要虛擬機（例如 Windows），目前的情境部署只會建立容器，不會建立虛擬機。",
-              "這是目前的能力限制：含虛擬機主機的情境無法整體部署。可以把這台主機從情境中排除後部署其餘部分，"
+              f"主機 {vm['host_id']} 需要虛擬機（例如 Windows），目前沒有可部署這台虛擬機的後端。",
+              "這是目前的能力限制：這台虛擬機主機無法部署。可以把這台主機從情境中排除後部署其餘部分，"
               "並把相關行為標為未驗證。", host=vm["host_id"])
     # Anything refused above without a tailored explanation still gets a blocker entry.
     explained = {item["error"] for item in blockers}
@@ -917,6 +940,10 @@ def compose_document(plan: dict[str, Any], scenario_id: str) -> str:
         host_id = host["id"]
         resolved = normalized["components"][host_id]
         component = resolved["runtime_component"]
+        if resolved.get("component_mode") == "vm" or host.get("runtime") == "vm":
+            # VM hosts (e.g. a Windows target) are deployed from the report's `vms` manifest by the VM
+            # backend, never as a Compose service.
+            continue
         service: dict[str, Any] = {
             "container_name": f"cr-demo-{scenario_id}-{host_id}",
             "networks": list(dict.fromkeys(host["networks"])),
