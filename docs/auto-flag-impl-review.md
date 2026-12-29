@@ -580,3 +580,76 @@ sys.exit(pytest.main(["-q", "-p", "no:cacheprovider", "--tb=short",
     "tests/unit/test_student_labs.py", "apps/api/app/test_kali_student_lab.py"]))
 PY
 ```
+
+## 複審 84dd592
+
+**程式修正確認；runbook 目前 NO-GO，修正下列步驟後才沿用前審的單一講師 lab 有條件 GO。** 2026-12-30 核對 `c2ab0f5..84dd592`（實作 `2d93d6b`、文件 `84dd592`）、`docs/auto-flag-impl-review-response.md` 最後一節與 `docs/auto-flag-live-acceptance-runbook.md`。只用 `/tmp` 暫存資料、假農場及程序內 HTTP；未執行真實 Docker／PVE，也未改來源。`git diff --check c2ab0f5..84dd592` 無輸出。
+
+### 學員 lab 的 200 誤報：已修
+
+`apps/api/app/provisioning.py:951–960` 的 `lab_still_holds` 現在把 `queued/provisioning/ready/stopping/teardown_failed` 全算未結案，只有 `stopped/error` 算結束。`instance_removed` 對 ready 與清理失敗的 lab 在請求內執行 teardown，再由路由重讀（`provisioning.py:919–948`、`routers/exercises.py:307–358`）；殘留會回 503 `remaining=["lab"]`（`routers/exercises.py:276–304`）。自製假 ready 學員 lab 設為 `stopping` 並暫停背景清理，講師復原 HTTP 實得 **503 / remaining=[lab]**；把資料列結案為 `stopped` 後重試才 **200**。實作者亦新增各狀態回歸（`tests/unit/test_flag_student_labs.py:484–570`）。前審「`stopping` 仍回 200」反例已關閉。
+
+### Runbook 必改項（依風險排序）
+
+1. **高：復原 200 不一定代表 teardown。** Runbook 第 13 步寫「200 only when everything is closed」，且只在第 12 步 down 被未決作業擋住後呼叫 recover（`docs/auto-flag-live-acceptance-runbook.md:80–81`）。路由只有 `removed=true` 才對帳及檢查部署／回合／lab；若只證明客體程序結束，會回 **200、`removed=false`**，VM 仍在（`apps/api/app/routers/exercises.py:276–304`）。自製假 PVE 實測：`do_down.ok=false`，清除假客體 PID 與 marker 後 POST recover `{}` 得 **200 / proof=process_exited_and_no_marker / removed=false**，原 VM、active deployment、未結束回合全仍在。第 13 步須明分支：`removed=false` 只表示作業解鎖，**重新 POST down**，再查 VM 消失、預留清除、回合 ended、部署 stopped；`removed=true` 才核對 503 `remaining`、重試及最後對帳。任一分支不可單憑 200 收工。若 409 無證明，不可自動按 `destroy=true`；先核原作業的 VMID、generation、creation nonce 摘要與稽核意圖，僅刪可證本作業所有的 VM。
+2. **高：第 6 步把應實測的讀回證據當成狀態推論。** `runbook.md:74` 說寫／讀回退出狀態及精確相等布林「由 `planted`＋`placement_verified` 代表」；這只能證明應用程式**聲稱**成功，沒有獨立的真客體 PostgreSQL row 讀回證據。依前審 `複審 c2ab0f5` 與 `auto-flag-planting-review.md:147–154`，Lead 須用已核准的唯讀客體／資料庫查核，在程序記憶體比較，僅保存退出狀態、相等布林、目標容器及 row 身分摘要，**不得**在命令列、shell 歷史、SQL 日誌、證據檔保存旗值或讀回原文；若無安全查核方法，明記「只驗應用程式 read-back，未獨立驗 DB row」，不得寫成完全真機驗證。
+3. **中：前置條件與 preflight 證據需分清。** `runbook.md:34–37` 要求在第 1 步前於「本次新 worker」用非秘密值測 QGA、docker、psql、`/proc`，但 worker 到第 6 步 `up` 才建立。須改為已有**同版範本／映像**的去密能力證據，或在獲授權的另一個安全預檢階段測；無證據則停，不能把待驗能力打勾。第 5 步的 `GET preflight` 僅涵蓋後端當時可讀的橋、範本、pool、容量等（`deploy/manager.py:836–849`、`deploy/backends/proxmox.py:648–740`），不等於已驗本次新 VM 的全部所有權、節點出口與部署後隔離；第 6 步仍須記實際 up／隔離結果。`runbook.md:20–21` 正確指出 `approved-scope.md` 尚無此功能，必須先取得**產品負責人**授權並由 Lead 登錄，不能由 Lead 自行視為核准。
+4. **中：持久路徑和故障步驟需具體化。** `CR_PVE_RESERVATION_DB` 必須明確設絕對路徑，runbook 第 53 行與程式驗證一致（`deploy/pve_client.py:145–168`）；`.flagops` 確實在該路徑旁（`deploy/backends/proxmox.py:416–426`）。補寫該路徑、`.flagops`、`CR_DATA_DIR/auth.db`、`flag-keys.json`、`flag-void/` 要在同一台 API 重啟後**持續存在、可寫且仍指向同一路徑**，不可用臨時或不同副本；確認沒有其他 PVE writer／reaper。第 11 步若要做受控失敗，事前固定只碰本次 VM 的方法及其安全退出方式；若未執行，列「未驗」，勿稱故障路徑 PASS（`runbook.md:79,83–84`）。
+
+第 8 步的無 session 403 預期以**已建立 planted exercise** 為前提；middleware 對該情境守門，對無 exercise 的情境只做 JSON 投影（`apps/api/app/main.py:34–94`）。第 6 步須確定第 3 步真是 `flag_source=planted`，再引用第 8 步的 403；匿名下載舊 ZIP 仍依 ZIP 內容守門（`routers/poc.py:102–135`）。本輪限制仍是 PostgreSQL row、講師、單操作員、零網卡、無學員帳號；FILE、Kali、MySQL、MariaDB 與本機 Docker 不在 GO 內。
+
+### 學員使用前仍待完成
+
+- 修位置資訊落盤：`flags/scrub.py:37–78` 的上下文讀取錯會被吞掉，未識別自由句與單一結構欄位仍可留準確位置；改安全代碼或失敗時拒存。另核對匿名／學員對無 exercise 情境的計畫 JSON 投影、公開 topology approve 路由，以及一般學員啟動缺總核准閘；這些不阻擋本次講師專用驗收，不能沿用其 GO 給學員。
+- 實際學員路徑須另驗自己／他人／講師／舊旗計分、正確與錯誤提交、rate limit、重設同 round、stop/start 新 round、取得路徑與 Target 身分，並依使用 profile 真機驗 DB／FILE／Kali。無學生帳號的本次講師驗收須在三種真機計分欄標「未驗」。
+- 若一個已是 `stopping` 的學員背景 teardown 在**同一 API 程序**未派送或遺失，現在正確回 503，卻不會自行重跑：`instance_removed` 對 `stopping` 直接返回（`provisioning.py:933–934`），同 boot 的 sweep 不視為遺留且 `retry_cleanup` 只接受 `teardown_failed`（`provisioning.py:963–975,1115–1132`）。自製替身暫停 `_dispatch` 後，sweep 無重試、retry API 拒絕，容量持續占用。學員上線前需安全的同代重試／人工對帳程序，不能以手改資料列解除。
+
+### 離線測試
+
+在 worktree 根目錄執行以下精確命令：**427 passed，0 failed，0 skipped，2 warnings，137.24 秒，exit 0**。兩則警告為 `packages/contracts/cr_contracts/__init__.py:10` 的 `jsonschema.RefResolver` 棄用。自製暫存 SQLite／假 PVE／HTTP 測試不計入 427；未跑實作者全套 1540 項或前端建置。
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 CR_LAB_SWEEPER=false ../../.venv/bin/python -B - <<'PY'
+import os, sys, tempfile
+temp = tempfile.TemporaryDirectory(dir="/tmp")
+os.environ.update(CR_DATA_DIR=temp.name + "/data", TMPDIR=temp.name)
+tempfile.tempdir = temp.name
+def offline(event, args):
+    if event == "subprocess.Popen" and args[0] == "/bin/sh" and "test_the_real_file_scripts_" in os.getenv("PYTEST_CURRENT_TEST", "") and temp.name in args[1][2]:
+        return
+    if event in {"socket.connect", "socket.getaddrinfo", "subprocess.Popen", "os.system", "os.posix_spawn"}:
+        raise RuntimeError("offline review: " + event)
+sys.addaudithook(offline)
+import pytest
+sys.exit(pytest.main(["-q", "-p", "no:cacheprovider", "--tb=short",
+    "apps/api/app/flags", "apps/api/app/deploy/test_events.py",
+    "tests/unit/test_flag_scoring.py", "tests/unit/test_flag_student_labs.py",
+    "tests/acceptance/test_platform_acceptance.py",
+    "apps/api/app/planner/test_composition.py", "tests/unit/test_exercises.py",
+    "apps/api/app/deploy/backends/test_kali_lab.py",
+    "apps/api/app/deploy/backends/test_probe_operations.py",
+    "tests/unit/test_student_labs.py", "apps/api/app/test_kali_student_lab.py"]))
+PY
+```
+
+**既有規劃、題目、Kali 和 probe 生命週期回歸測試**　142 passed，2 warnings，22.39s，exit 0。
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 CR_LAB_SWEEPER=false ../../.venv/bin/python -B - <<'PY'
+import os, sys, tempfile
+temp = tempfile.TemporaryDirectory(dir="/tmp")
+os.environ.update(CR_DATA_DIR=temp.name + "/data", TMPDIR=temp.name)
+tempfile.tempdir = temp.name
+def offline(event, args):
+    if event in {"socket.connect", "socket.getaddrinfo", "subprocess.Popen", "os.system", "os.posix_spawn"}:
+        raise RuntimeError("offline review: " + event)
+sys.addaudithook(offline)
+import pytest
+sys.exit(pytest.main(["-q", "-p", "no:cacheprovider", "--tb=short",
+    "apps/api/app/planner/test_composition.py", "tests/unit/test_exercises.py",
+    "apps/api/app/deploy/backends/test_kali_lab.py",
+    "apps/api/app/deploy/backends/test_probe_operations.py"]))
+PY
+```
+
+額外補測以同一離線限制從 stdin 載入上述 fixture、TestClient、FlagFarm 和 Mock，資料均為暫存合成資料。各項觀察和觸發條件列在發現中，沒有留下腳本、ZIP、金鑰或真實旗值。正常測試通過不代表這些補測符合規格。未執行真實 DB client、客體 shell、PVE、Docker、瀏覽器或學員取得路徑。
