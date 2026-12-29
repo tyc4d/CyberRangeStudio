@@ -128,3 +128,32 @@ out of the first acceptance. Not in scope, as instructed: the approve route and 
 - Everything that talks to a guest is still unverified on real images and a real VM (see the lists above),
   now including the countable `/proc` scan.
 - Operator recovery still has no UI page.
+
+---
+
+# Response to the fourth review (section 「複審 40f11f0」)
+
+2026-12-30. Fakes only: no live Docker or PVE, no server. Full pytest **1525 passed, 4 skipped** (before:
+1515); `tsc --noEmit` exit 0; `i18n:check` exit 0; `vite build` ok. No web source changed; the UI was not
+viewed in a browser. `D`, `P`, `S`, `L`, `A` name the same test files as above.
+
+| Finding | What changed (function) | Proving test |
+| --- | --- | --- |
+| **Critical 1** — the scoring block lived in memory; a restart let the old flag score | The in-memory set is gone. `rounds.mark_void(lab_id)` writes a durable marker (one fsynced file under `flag-void/` beside the auth database, independent of the database). `planter.invalidate` writes it **first**; if it cannot be written it raises and the caller does not touch the lab (`provisioning._schedule_recheck` does not start the re-check; a reset is refused before the stop). The row update comes after; if that fails the lab is already non-scoring. `plant_and_verify` writes the marker before it opens a session, so every plant is "void" until proven. `rounds.eligibility`, `rounds._effective_state` (so every view) and `rounds.reveal` treat a `planted` row with a marker as `unknown`; an unreadable marker counts as void. | `P::test_a_void_survives_a_failed_row_update_and_an_api_restart` (row still says planted; refused in the same process and after `importlib.reload`), `L::test_a_stale_flag_does_not_score_after_a_failed_void_write_and_an_api_restart`, `P::test_no_void_no_start`, `L::test_a_re_check_does_not_start_when_the_void_cannot_be_written_at_all`, `P::test_the_void_marker_is_private_and_unreadable_counts_as_void`. |
+| **High 3** — a state write that changed nothing could open scoring | `rounds.set_state` reports `applied` (the UPDATE's row count) and removes the marker only when this call wrote `planted` **and** named the operation that holds the round (`expect_operation`). A plant whose claim (`planting`) was not applied does not start. | `P::test_a_result_that_did_not_change_the_row_never_opens_scoring` (stale token: nothing changes; "planted" without an operation: the marker stays; also after a restart), `P::test_an_older_operations_late_result_never_overwrites_a_newer_state`. |
+| **Critical 2** — an interrupted recovery could not be finished | `ProxmoxBackend.recover_flag_operation` answers for an already released operation too: `already_released`, its recorded proof, and `removed` = the operation's own VM is provably gone now (`_flag_instance` absent/replaced). `routers/exercises.py::recover_flag_operation` then runs `_close_removed_instance` again: `rounds.end_instance(vmid, generation)` (returns the instance's rounds, ended or not), `manager.flag_instance_removed` (generation-checked, writes the end once), `provisioning.instance_removed(lab_id, vmid)` (the lab is named by the removed instance's own lab id, never found by VMID). Every step is idempotent; if one fails the answer is 503 `records_not_closed` and the next request finishes. The audit intent is still written first. | `D::test_a_recovery_that_was_interrupted_after_the_removal_is_finished_by_asking_again` (backend removed the VM, route never ran; the request sent twice closes deployment and round; one VM removal, one "down" record; then a new worker at the same VMID is not stopped by asking about the old operation), `D::test_an_operation_released_on_proof_alone_closes_nothing_when_asked_again`, `L::test_closing_a_removed_instance_never_stops_a_newer_lab_at_the_same_vmid`. |
+| **High 4** — plain prose naming the flag host was stored | `flags/scrub.py::placement_context(scenario_id)` sets, for the operation at hand, the words that name that scenario's flag place (`place_terms`: placement host, table and objective host from the plan and from every lab round). `scrub_text` masks them in free text (strings with whitespace); a bare identifier in a structured field is left alone. Set in `manager.do_up` / `do_down` / `do_reset` / `record`, `events._publish`, `provisioning._update`, and around `_provision`, `_teardown_once`, `_recheck_flag`, so the PVE journal and PVE errors of those operations are covered. | `D::test_free_text_that_names_the_flag_host_is_not_kept_for_this_scenario` (the review's "flag is on web": record, teardown answer, progress, PVE error text; structured `service: web` kept; another scenario unaffected), `L::test_a_cleanup_error_in_plain_words_does_not_name_the_flag_host`. |
+
+## Still open or unverified after this round
+
+- **If neither the marker nor the row can be written, nothing is started and the old state stands.** The
+  platform then has not touched the lab, but it also has not learned whether the guest still holds the
+  flag. Two independent stores must fail for this.
+- **Free text is masked, not replaced by codes.** The Lead asked for codes and sanitised fields only; what is
+  stored for a planted scenario is the diagnostic sentence with the flag, the fixed location patterns and
+  the scenario's own placement words masked. A sentence that describes the place without any of those words
+  would still be stored. Records, journals and progress written outside an operation of that scenario (for
+  example the orphan reaper in the lab sweep) get the fixed patterns only.
+- The void marker is one small file per lab that is checked again; they are not cleaned up when a lab ends.
+- Unchanged and unverified as before: everything that talks to a real guest; no UI page for operator
+  recovery; an operation with no pid on a VM that is not provably its own needs manual reconciliation.

@@ -374,3 +374,80 @@ PY
 3. 修高 3、4、5、6 的驗收相關剩餘反例，至少讓重驗失效寫庫故障時無法交舊旗，異常 exec 回覆不得報 planted，後端診斷與歷史 ZIP 不會透出旗值或精確位置。高 1 的 Kali 埠快照另案修妥後才測 Kali。新增負面測試並重跑離線套件，完成獨立重審。
 4. 取得 GO 後，Lead 核對 `docs/approved-scope.md` 的授權（實作報告 `docs/auto-flag-planting-implementation.md:81` 仍記缺項），只用一台新建、可驗所有權、零網卡的拋棄式 worker，講師 session 及有效伺服器核准，PostgreSQL synthetic row，單一操作員，凍結計畫與控制平面。先通過 quota、pool、VMID、nonce、容量、隔離和實際映像檢查，且不得開額外網路、埠、掛載或權限。用不含秘密的值先驗 QGA stdin、容器 ID、SQL 記錄設定及終止復原，才進行有限真機驗收。
 5. 真機結果只可宣稱該路徑。依 `docs/auto-flag-planting-review.md:147–154` 保留去密的寫入、精確讀回、計分、受控失敗及 teardown 證據，確認只清除此新建資源且預留已釋放。學員實際取得、Kali、FILE、MySQL、MariaDB、reset 和本機 Docker 各自另驗。
+
+## 複審 40f11f0
+
+**NO-GO。暫緩一個受控、講師先行、僅 PostgreSQL 資料列的真機驗收。** 本輪已擋住前審的同 VMID 誤刪、提早解除、歷史 ZIP 與異常回覆反例。仍有兩個可重現的故障路徑。重驗失效寫庫失敗後重啟 API，舊旗重新可計分。復原已刪 VM，但在回合與部署結案前中斷 API，重試只得到 404，留下仍顯示 active 的部署與未結束的回合。兩者都不能靠限定一台工作機消除。
+
+2026-12-30，`agent/auto-flag` 的 `40f11f097c92da8ec4a21a2c0953dc417931489e`。核對 `10ae57a..40f11f0`（`a5690eb`、`40f11f0`）、`docs/auto-flag-impl-review-response.md:99–130`、設計第 5 節及 `docs/auto-flag-planting-review.md:147–154`。以下後端行號依此 HEAD，路徑相對 `apps/api/app/`。
+
+### 依嚴重程度排序的發現
+
+**嚴重 1　計分失效狀態只在記憶體中，重啟後舊旗可得分。** `flags/planter.py:543–558` 先呼叫 `rounds.close_scoring`，即使寫庫失敗也會在當前程序擋住提交。`flags/rounds.py:23–44,203–216` 的集合只存在於 API 程序，重啟後清空。自製學員假 lab 先精確讀回並保留 `ready`，再清掉客體旗，令 `rounds.set_state` 在 ready 重驗失效時丟出 SQLite 錯並延後背景工作。當前程序交舊旗回 `FlagNotReady`，資料庫回合仍為 `planted`。用 `importlib.reload(rounds)` 模擬程序重啟，`scoring_closed=False`，同一舊旗立即回 `correct=True`。模擬重啟本身未改回合資料列。計分仍依登入學員自己的 ready 回合，故仍落在 `store_auth.py:573–603` 的正常評分路徑。這是實作者明列的限制，**屬安全漏洞，不接受作為本次驗收殘餘風險**。
+
+**嚴重 2　復原刪機與其他紀錄結案不是可重試的一筆操作。** `deploy/backends/proxmox.py:2954–3007` 先完成 VM 刪除與 flag operation 的 `done` 寫入。`routers/exercises.py:263–300` 才在釋放 `_BACKEND_LOCK` 後，逐項結束回合、部署、學員 lab。每項例外只記 log 然後繼續（`276–287`）。若程序在後端成功與結案之間中斷，作業已不在未決清單，路由沒有重試入口。自製零網卡 PostgreSQL 替身先以真實 `manager.do_up` 建立未知狀態的回合，再直接呼叫真實 backend `recover_flag_operation(destroy=True)`，模擬 HTTP 處理器尚未執行結案時中斷。後端回 `released=True, removed=True` 且 VM 消失。講師重試同一 HTTP 復原回 **404 / no_operation**，`manager._active_proxmox_deployment` 仍非空、回合 `ended_at` 仍為 NULL，`manager.do_down` 失敗。正常未中斷的路由會結案，自製測試也確認了。需保存可重試的結案意圖或對已完成作業提供冪等對帳，並以同代 VM 身分更新三種紀錄。學員對帳目前只按 VMID 查 live lab（`provisioning.py:897–911`），處理器又先釋鎖，重用 VMID 時亦應驗證 generation。
+
+**高 3　狀態更新未命中時也能打開記憶體計分阻擋。** `flags/rounds.py:120–143` 的 SQL 有 `expect_operation` 條件，但沒有檢查影響列數。之後只看舊資料列仍是 `planted`，便把 lab 從 `_SCORING_CLOSED` 移除。補測在上述失效寫庫故障後，直接以錯誤的 `expect_operation` 呼叫一次 `set_state(..., "planted")`。SQL 沒更新，集合卻從 closed 變 open，舊旗在**同一程序**回 `correct=True`。此補測是刻意插入的較舊結果，尚未證明正常排程必然產生該順序。它直接推翻「只有本次成功記錄 planted 才解除阻擋」的條件，應按 SQL 更新成功及本次 operation token 決定是否放行。
+
+**高 4　結構化位置已遮罩，純文字仍可留下目標主機。** `flags/scrub.py:13–40` 現在遮住欄名、資料表、row key、profile 及 JSON/Python 形式的 `host` 等欄位，`deploy/manager.py` 的 down 結果亦經 scrub。重跑前審的假後端錯誤，旗值、檔案路徑、欄位及表名都未進部署紀錄或 HTTP 503。可是 `scrub_text("flag is on web")` 原樣返回，將該字串交 `manager.record` 也原樣存入，因為 `web` 是純文字主機 ID。這未經學生路由外洩，planted 情境的學生與匿名部署 API 均回 403。但「所有存下的自由格式位置文字均遮罩」尚未成立。應使不受信任的診斷只存安全代碼，或在存入前按已知 placement 上下文淨化。單一 host ID 出現在普通拓樸描述本身仍屬既有資料，本反例特指明確說出旗位置的錯誤句子。
+
+### 前審各項結案情形
+
+| 前審項目 | 本輪核對結果 |
+| --- | --- |
+| 嚴重 1，最後身分、客體 Compose 及同容器寫讀 | **原問題結案。** `deploy/backends/proxmox.py:3010–3154,3513–3564` 保留每命令的 pinned 身分、客體 Compose 摘要與固定容器 ID，`deploy/pve_client.py:426–444,614–635` 把身分帶至最後一次 ownership GET。補測換 creation nonce、Compose digest 或角色均零旗命令。GET 與 POST 之間仍有一次控制平面往返，僅在單一操作員、無帶外變更的拋棄式 lab 可接受。 |
+| 嚴重 2.1，舊作業刪新 VM | **原誤刪結案。** `proxmox.py:2674–2690,2764–2775,2825–2872,2954–3007` 把 generation 與 creation nonce digest 固定在作業，Kali 另核 lab nonce 與 Target 角色，只有 `same` 才能刪，未決 VMID 不再由 allocator 分配。重跑前審失敗寫庫序列，原 VM 消失、作業未決時新 backend `up` 得到另一 VMID。原機消失後重試只回 `own_vm_absent`，無刪新機。只改現場 nonce 或角色的假案例回 `not_the_operations_vm`。結案跨層故障另見嚴重 2。 |
+| 嚴重 2.2，無終止證據就解除 | **原提早放行結案。** `proxmox.py:398–409,2885–2948` 同時要求記錄的 PID 正常退出、可計數且無標記的掃描、前後同一實例。無 PID 不能靠空掃描或時間解除。補測 no PID 且現場 nonce 改變，講師要求刪除回 409、VM 留存、作業未決。原操作若 VM 已證明消失可按 `own_vm_absent` 結案。 |
+| 嚴重 2.3，講師入口、稽核與結案 | **正常路徑修正，故障結案未完成。** `routers/exercises.py:201–300` 先寫稽核意圖，失敗回 503、零刪除。自製假案例確認正常要求刪除後 VM 消失、部署停止、回合結束。前述中斷可永久留舊紀錄，詳見嚴重 2。講師清單及清理重試仍有入口（`241–317`）。 |
+| 高 1–2，快照、核准與無契約的 planted 題 | **結案。** `flags/planter.py:408–439,446–468` 綁位置摘要、連線與版本。`provisioning.py:334–361,412–442,729–740` 連 Kali 埠都取同一快照，題目失去有效核准則不建新學員 VM。舊無位置核准與講師 typed／marker 不自動換旗的規則未變。 |
+| 高 3，reset 與比對後寫入 | **reset 及 CAS 主路徑結案，計分故障未結案。** backend lock 內先失效再回滾（`deploy/manager.py:1596–1608`），一般 late plant 的 CAS 不會覆蓋較新狀態（`flags/rounds.py:132–139`）。重驗故障及未命中 CAS 的記憶體解除見嚴重 1、高 3。 |
+| 高 4，秘密傳遞和保存 | **正常路徑與結構化錯誤結案，純文字位置未結案。** `flags/planter.py:126–179` 只在 stdin 傳旗；PVE journal 只留命令及輸入摘要（`deploy/pve_client.py:49–100,870–883`）。假 SQL 寫讀同容器、兩條命令、argv 無旗。正誤 planted 提交仍只存摘要、長度與判定（`store_auth.py:555–604`）。講師 reveal 仍限未結束、未取代的回合，無快取且稽核無旗值（`flags/rounds.py:273–291`、`routers/exercises.py:148–161`）。真正 SQL 記錄設定未經真機驗證。 |
+| 高 5，ZIP、事件及學生位置 | **前審 ZIP 反例結案。** `routers/poc.py:102–136` 檢查 ZIP 內容，含 `flag_placement` 或無法讀取時只給講師。重新跑 PostgreSQL 舊 ZIP 序列，切 typed 並移除目前計畫契約後，匿名及學員均 403。JSON 投影與 WebSocket 新連線守門仍在（`main.py:48–94`、`routers/deploy.py:145–180`）。補測原先已連的匿名 socket，事件仍有四項進度，`detail` 均 null，未見旗或位置。 |
+| 高 6–7，異常回覆及講師原旗 | **結案。** `proxmox.py:3548–3564,3146–3154` 與 `flags/planter.py:202–211,345–369` 對字串 `exited` 或 signal 回 `unknown`，保留未決作業，不報 planted。補測字串 `"0"` 與 signal 9 均如此。原有 typed／marker 不被替換（`store_auth.py:453–489`）。 |
+| 中 1–3 | **本次限制下可接受。** FILE 的固定 UID 與腳本檢查仍在（`flags/profiles.py:29–44,73–88`），同 UID 並行路徑風險未以真機排除，首次驗收不含 FILE。本機重入可再種（`flags/planter.py:504–536`），本機 Docker 亦不在範圍。學生畫面定期重讀狀態（`apps/web/src/pages/StudentPage.tsx:268–293`），本輪未開瀏覽器或手機測試。 |
+
+### 明列限制與驗收範圍
+
+- **無 PID 且實例身分不可證明時，API 無法解除作業。** `proxmox.py:2825–2942,2954–3007` 對身分 `unknown` 維持阻擋，較盲目解除安全。自製假案例在現場 nonce 變動後，復原回 409，容量持續占用。可在單一拋棄式 lab 接受此失敗安全狀態，前提是 Lead 事先有人工查證、隔離與清理該**原實例**的程序，不能刪作業列或強行重用 VMID。此條件不解除上述 NO-GO。
+- **記憶體計分阻擋在重啟時消失。** 已重現舊旗得分，必須改成持久且可與回合更新一起驗證的狀態；不能列為可接受殘餘風險。
+- **依形狀遮罩不認純文字 host ID。** 已重現「flag is on web」可存紀錄。對學生及匿名 JSON 守門仍通過，但一旦要求任何紀錄都不保存旗位置，須改用安全診斷碼或上下文清理。不能把現有 regex 宣稱為完整遮罩。
+- 一次 ownership GET 至 POST 的競態在單人、凍結控制平面的 lab 可接受。FILE 排除首次驗收。既有開放的 topology approve 路由、一般學員啟動的總拓樸核准閘與無題情境的普通主機清單，屬另案。此次講師需登入並確認伺服器核准紀錄，不以匿名 approve 回 200 作種旗授權。舊匿名 WebSocket 只收無 `detail` 進度的狀況另案，若將來出現可識別位置的進度欄位必須重審。
+
+本輪 diff 未修改 Compose 生成器、D6 或學員 API 的 VMID 選擇。靜態核對未見新增掛載、埠、特權或移除 `read_only`。後端仍拒絕受保護 VMID，操作前驗 pool 與 ownership（`deploy/backends/proxmox.py:2692–2705,3010–3098,3513–3534`）。新風險集中在結案與計分的持久性。
+
+### 離線測試
+
+以下在本 worktree 根目錄原樣執行，**402 passed，0 failed，0 skipped，2 warnings，166.33 秒，exit 0**。警告為 `packages/contracts/cr_contracts/__init__.py:10` 的 `jsonschema.RefResolver` 棄用。另用相同離線稽核鉤、暫存 SQLite、`TestClient` 和假 PVE farm 直接運行上述注入與控制順序案例，不算入 402 項。只允許既有檔案腳本測試在暫存目錄啟動本機 shell。未啟動 Agent、真實 Docker、Proxmox、資料庫或外部連線，亦未重跑實作者整套 1515 項和前端建置。
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 CR_LAB_SWEEPER=false ../../.venv/bin/python -B - <<'PY'
+import os, sys, tempfile
+temp = tempfile.TemporaryDirectory(dir="/tmp")
+os.environ.update(CR_DATA_DIR=temp.name + "/data", TMPDIR=temp.name)
+tempfile.tempdir = temp.name
+def offline(event, args):
+    if event == "subprocess.Popen" and args[0] == "/bin/sh" and "test_the_real_file_scripts_" in os.getenv("PYTEST_CURRENT_TEST", "") and temp.name in args[1][2]:
+        return
+    if event in {"socket.connect", "socket.getaddrinfo", "subprocess.Popen", "os.system", "os.posix_spawn"}:
+        raise RuntimeError("offline review: " + event)
+sys.addaudithook(offline)
+import pytest
+sys.exit(pytest.main(["-q", "-p", "no:cacheprovider", "--tb=short",
+    "apps/api/app/flags", "apps/api/app/deploy/test_events.py",
+    "tests/unit/test_flag_scoring.py", "tests/unit/test_flag_student_labs.py",
+    "tests/acceptance/test_platform_acceptance.py",
+    "apps/api/app/planner/test_composition.py", "tests/unit/test_exercises.py",
+    "apps/api/app/deploy/backends/test_kali_lab.py",
+    "apps/api/app/deploy/backends/test_probe_operations.py",
+    "tests/unit/test_student_labs.py", "apps/api/app/test_kali_student_lab.py"]))
+PY
+```
+
+`git diff --check 10ae57a..40f11f0` 無輸出。此次只附加本審查報告，未改來源。
+
+### Lead 重新評估 GO 的必要條件
+
+1. 把重驗失效、reset 及其他 void 的拒絕計分狀態持久化。寫庫失敗或 API 重啟後，該 round 不得仍可提交，直到同一代 lab 再次完成精確讀回且更新成功。只在本次 CAS 真正更新回合並驗證 operation token 時重新開放計分。以本文的重啟及錯誤 token 替身作回歸。
+2. 將操作員刪 VM、釋放作業與關閉部署、回合、學員 lab 做成可重試的持久對帳流程。注入 API 在 backend 刪除後、各項結案前中斷，重啟重試須完成結案，不得錯停同 VMID 的新一代學員 lab。保留先寫稽核意圖與精確身分；任何情況都不得以未決作業解除作為刪其他 VM 的權限。
+3. 自由格式 PVE／客體／後端診斷不得把明文旗或準確位置寫入紀錄、journal、事件與 API 錯誤。用安全代碼或完整上下文遮罩補本文純文字反例，並保持舊 ZIP 依內容守門、學生 JSON 位置投影和全部 planted 嘗試只存摘要／長度／判定。重跑離線套件及新增故障回歸，再獨立重審。
+4. 取得 GO 後由 Lead 核對 `docs/approved-scope.md` 授權，才在單一新建且可證明所有權的拋棄式零網卡工作機走講師入口及 PostgreSQL synthetic row。凍結計畫、核准與控制平面，確認 quota、pool、受保護 VMID、nonce、隔離、實際映像及容量，不能增設埠、掛載或權限。先以非秘密值驗 QGA stdin、容器 pin、SQL 記錄設定和 `/proc` 掃描；人工對帳程序需可用。依 `docs/auto-flag-planting-review.md:147–154` 留去密證據並核實只清理本次資源。FILE、Kali、其他資料庫與學員取得路徑各自另驗。
