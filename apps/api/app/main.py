@@ -78,6 +78,7 @@ def _safe_include(module_path: str, attr: str = "router") -> str:
 ROUTER_STATUS = {
     "ingest": _safe_include("app.routers.ingest"),       # module 1-2  (CTI backend)
     "scenario": _safe_include("app.routers.scenario"),   # module 3    (scenario)
+    "scenario_reader": _safe_include("app.routers.scenario", "reader"),  # the role-filtered scenario read
     "planning": _safe_include("app.routers.planning"),   # module 4-5  (scenario)
     "iac": _safe_include("app.routers.iac"),             # module 6    (infra)
     "deploy": _safe_include("app.routers.deploy"),       # module 7    (infra)

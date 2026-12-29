@@ -220,6 +220,27 @@ class ChainTests(ArtifactFixture):
         self.assertTrue(result["transfers"][0]["verified"])
         self.assertEqual(iter_errors_shape("ChainValidation", result), [])
 
+    def test_a_hashed_log_that_contradicts_itself_cannot_support_a_chain_pass(self):
+        """Third review: what the trace calls unverifiable must not pass the chain either."""
+        for case in ("host", "stages", "ownership"):
+            with self.subTest(case=case):
+                runs = [self.run_result("a1"), self.run_result("a2")]
+                self.state_pair(*runs)
+                self.assertTrue(self.validate(runs)["passes"])
+                log = self.logs[id(runs[1])]
+                if case == "host":      # ownership was verified for "web"; the sealed target says "db"
+                    log["snapshot"] = {"host_ref": "db", "target": {"kind": "original"}}
+                elif case == "stages":  # sealed as not delivered; the row says delivered
+                    log["stages"] = {**runs[1]["stages"], "delivered": False}
+                else:                   # sealed as not owned; the row says owned
+                    log["target_ownership_verified"] = False
+                self.seal(runs[1])      # the file hash is valid again
+                result = self.validate(runs)
+                self.assertFalse(result["passes"])
+                self.assertFalse(result["objective_reached"])
+                self.assertNotEqual(result["per_action"][1]["status"], "PASS")
+                self.assertEqual(verify_execution(runs[1]), "PARTIAL")
+
     def test_broken_chain_predecessor_fail_blocks_dependent_pass(self):
         result = self.validate([self.run_result("a1", "FAIL"), self.run_result("a2")])
         self.assertFalse(result["passes"])

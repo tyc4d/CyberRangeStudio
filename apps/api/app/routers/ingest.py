@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 from cr_contracts import iter_errors
+from app.auth import STAFF_ONLY
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
@@ -27,7 +28,8 @@ from app.cti.parser import SourceParseError, parse_source
 _MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 
-router = APIRouter(prefix="/api/ingest", tags=["ingest"])
+# Instructor only: these routes read and write the source report and its quotes.
+router = APIRouter(prefix="/api/ingest", tags=["ingest"], dependencies=STAFF_ONLY)
 
 
 class AnalyzeRequest(BaseModel):

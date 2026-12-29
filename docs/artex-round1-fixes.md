@@ -129,3 +129,32 @@ Tests that drive these routes over HTTP use `app.testing.allow_instructor()` for
 
 Also done: one reload control per dialog, the port shown once (with the service), and the attacker label not
 repeated in the replay.
+
+---
+
+# Third review (on cb27d61) — fixes
+
+Review section: "複審 cb27d61" in `docs/artex-round1-review.md`.
+
+| Sev | Finding | Fix | Test |
+|---|---|---|---|
+| P0 | Anyone could read the source quotes through `GET /api/scenario/{id}` | All routes under `/api/scenario`, `/api/planning`, `/api/ingest`, `/api/iac` and the Attack Flow routes need an instructor session and are not cached (`app.auth.STAFF_ONLY`, the same list `/api/poc` and `/api/validate` use). One exception, decided in the route: `GET /api/scenario/{id}` answers an assigned student with the student view (`id`, `name`, `view`), an unassigned student with 403, and no session with 401. | `AccessTests.test_every_scenario_work_route_refuses_anonymous_callers_and_students` reads the route list from the app (so a new route is covered when it is added) and checks anonymous, bad token, unassigned student and assigned student on every route; `test_scenario_read_is_filtered_by_role` |
+| P1 | The plan said host `web`, the run went to `db` | One rule, `traceability.run_host`: the run host is the step's own host, and a chosen service must live on that same host. A service that a host lists but that names another host fits neither. The plan picks no service in that case, `_compose_service_ref` returns nothing, and the runner refuses a request whose target is not the scenario's own answer (`blocked_by: target_mismatch`) before the ownership guard is reached. | `test_a_scenario_that_disagrees_about_a_service_host_is_refused_not_resolved` |
+| P1 | A hashed log that contradicts itself still passed the chain | The check moved into `chain.evidence.execution_log`, the one function every verdict uses. A log whose sealed target, stages or ownership flag disagree with each other or with the row is no log: the step is not PASS, a hand-over is not verified, the chain does not pass, and the trace calls it unverifiable. | `test_a_hashed_log_that_contradicts_itself_cannot_support_a_chain_pass` (host, stages, ownership) |
+| P1 | The chain header showed an old batch's PASS | The trace carries the chain verdict of its own read (`chain`). The page uses the chain answer only while it equals that in every part (whole chain, order, each hand-over, each step). Otherwise it shows no header, no rows and no whole-chain metric, and asks to validate again. | `test_the_trace_carries_the_chain_verdict_of_its_own_read`; browser case `oldchainpass` |
+| P2 | A cold GET created `deployments.db` | The deployment-record reader answers "nothing" when the file does not exist. | `test_a_cold_read_creates_no_file_at_all` (no mock on that reader; the directory stays empty) |
+| P2 | The export ZIP had no `no-store` | The `FileResponse` carries the header itself. | `test_the_export_file_itself_is_not_cached` (a real 200 file answer) |
+| P2 | Per-substitute differences were gone from the Report | The difference the report recorded for a substitute is shown in that substitute's row. A difference recorded for several substitutes is shown once under the table, then the common limit once. | browser check |
+
+Delete and merge items of this review: the per-row "see the rule below" sentence is removed; the four counts
+are a summary with one "See the step checks" control; the substitute card on the IaC page no longer has a
+Report variant, so the limit sentence has one place per page.
+
+Callers changed because of the access rule:
+
+- Tests run as an instructor through one fixture in `conftest.py`; tests about access are marked
+  `real_access` and get the real checks.
+- `scripts/e2e_demo.sh` signs in with `CR_USER` / `CR_PASS`. The two in-process probes in
+  `tools/infra-validation` call `app.testing.allow_instructor()`. These three were not run here (they need
+  Docker).
+- `/api/deploy` is not changed in this round. Its answers carry no quotes or evidence.

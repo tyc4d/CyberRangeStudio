@@ -40,6 +40,9 @@ def show(label, value):
 store.create({"schema_version": "1.0", "id": sid, "name": "infra-eng repeat-up probe",
               "provenance": {"input_kind": "text", "input_sha256": "0" * 64},
               "actions": [], "relations": [], "environment_plan": plan})
+# The scenario routes are instructor only. This in-process probe runs them as an instructor.
+from app.testing import allow_instructor
+allow_instructor()
 with TestClient(app) as client:
     try:
         status = client.get(f"/api/deploy/{sid}/status").json()

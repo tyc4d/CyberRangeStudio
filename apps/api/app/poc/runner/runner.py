@@ -22,7 +22,7 @@ from .adapters import get_adapter
 from .guard import TargetBlocked, assert_target_owned
 from .models import AdapterInput, ExecutionRequest
 from .payloads import KNOWN_POC_PROOFS, verifies_effect
-from app.traceability import step_snapshot
+from app.traceability import run_host, step_snapshot
 
 _MAX_TIMEOUT = 300
 _SECRET_RE = re.compile(r"(?i)(authorization\s*[:=]\s*|password\s*[:=]\s*|token\s*[:=]\s*)([^\s,;]+)")
@@ -86,6 +86,24 @@ def _run_context(request: ExecutionRequest, run_id: str,
     if type(deployment_id) is int and deployment_id > 0:
         context["deployment_record_id"] = deployment_id
     return context
+
+
+def _target_mismatch(request: ExecutionRequest) -> str | None:
+    """Why this request's target is not the scenario's own answer for the step, or None.
+
+    Only a step the stored scenario knows is checked; anything else is left to the ownership guard.
+    """
+    ir = scenario_store.get(request.scenario_id)
+    action = next((a for a in (ir or {}).get("actions") or []
+                   if isinstance(a, dict) and str(a.get("id")) == request.action_id), None)
+    plan_hosts = ((ir or {}).get("environment_plan") or {}).get("hosts") if isinstance(ir, dict) else None
+    if action is None or not plan_hosts:
+        return None  # no stored step or no plan to compare with: the ownership guard decides
+    expected = run_host(ir, action, request.ir_service_ref)
+    if expected != request.service_ref:
+        return (f"run target {request.service_ref!r} is not the host the scenario resolves for this step "
+                f"({expected!r}); the step's host and its service do not agree")
+    return None
 
 
 def _record_result(request: ExecutionRequest, result: ExecutionResult, context: dict[str, Any],
@@ -305,6 +323,17 @@ class SandboxRunner:
         confidence = 0.0
         output = ""
         cleanup_note: str | None = None
+
+        # The host this request names must be the host the scenario itself resolves for the
+        # step and its service. A request that says otherwise is refused before any target is
+        # inspected: the plan, the snapshot and the run can then never name different hosts.
+        mismatch = _target_mismatch(request)
+        if mismatch:
+            result = ExecutionResult(request.action_id, poc, "BLOCKED", stages, logs_path, confidence,
+                                     False, payload_hash, started, _now(), failure_reason=mismatch)
+            return _record_result(request, result, _run_context(request, run_id, None), None,
+                                  "BLOCKED: the run target does not match the scenario; payload was not executed.",
+                                  blocked_by="target_mismatch")
 
         # This guard is deliberately the first operation with deployment context. A
         # blocked target never reaches adapter construction or the execution call.

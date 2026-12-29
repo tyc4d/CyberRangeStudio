@@ -130,7 +130,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
         <>
           <Verdict report={report} />
           <VersionBasisCard ir={ir} context="iac" />
-          <SubstituteCard ir={ir} context="iac" />
+          <SubstituteCard ir={ir} />
           <div className="card flush">
             <div className="card-head">
               {files.length > 1 ? (

@@ -107,14 +107,3 @@ def test_only_the_exploit_action_is_reproduced():
     for other in ("a1", "a2", "a4"):
         assert other in report["fidelity"]["not_tested"]
     assert report["levels"]["full_chain"] != "PASS", report["levels"]
-
-
-def setup_module(module):
-    # The validation routes are instructor only.
-    from app.testing import allow_instructor
-    allow_instructor()
-
-
-def teardown_module(module):
-    from app.testing import restore_instructor
-    restore_instructor()

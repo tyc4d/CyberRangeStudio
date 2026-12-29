@@ -215,17 +215,20 @@ def discover(scenario_id: str) -> dict[str, Any]:  # m9-discovery
 
 
 def _compose_service_ref(ir: dict[str, Any], item: dict[str, Any]) -> str:
-    """The plan host (compose service) the action's target is deployed as.
+    """The plan host (compose service) a run of this plan item is sent to.
 
-    The runner/guard target a deployed compose service, which the IaC generator keys by the
-    environment-plan host id, NOT the IR service id (#8). The IR host is mapped with the
-    planner's own id folding. When that gives no single plan host the answer is empty and
-    the ownership guard refuses the run; no host is guessed.
+    One rule for plan, runner and trace: ``traceability.run_host``. It is the action's own
+    host, and a chosen service must live on that same host. When the scenario disagrees with
+    itself, or no single plan host answers, the result is empty and the run is refused; no
+    host is guessed (#8).
     """
-    from app.traceability import plan_host_id
+    from app.traceability import run_host
 
-    svc = _service_by_id(ir, item.get("service_ref"))
-    return plan_host_id(ir, (svc or {}).get("host_ref") or item.get("target_host_ref")) or ""
+    action = next((a for a in ir.get("actions") or []
+                   if isinstance(a, dict) and str(a.get("id")) == str(item.get("action_id"))), None)
+    if action is None:
+        return ""
+    return run_host(ir, action, item.get("service_ref")) or ""
 
 
 def _topo_order(ids: list[str], preds: dict[str, list[str]]) -> list[str]:

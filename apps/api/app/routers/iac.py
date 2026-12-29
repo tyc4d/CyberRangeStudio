@@ -1,9 +1,11 @@
 """Module 6: validate environment plans and generate local Docker Compose."""
+from app.auth import STAFF_ONLY
 from fastapi import APIRouter, HTTPException
 
 from app.iac.generator import PlanError, generate, get_generated, validate_id
 
-router = APIRouter(prefix="/api/iac", tags=["iac"])
+# Instructor only: generated range files describe the whole environment.
+router = APIRouter(prefix="/api/iac", tags=["iac"], dependencies=STAFF_ONLY)
 
 
 @router.post("/{scenario_id}/generate")

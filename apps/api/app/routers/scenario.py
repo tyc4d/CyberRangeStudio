@@ -7,15 +7,19 @@ from typing import Any
 
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 
-from app import store
+from app import store, store_auth
+from app.auth import STAFF_ONLY, no_store, require_signed_in
 from app.cti.citations import GRADER_VERSION, grade_evidence_against_units
 from app.cti.missing import refresh_missing_items
 from app.cti.parser import parse_source
 from app.scenario.graph import mark_entity_field_edits, mark_user_change, reconcile_graph_sources, validate_ir
 
-router = APIRouter(prefix="/api/scenario", tags=["scenario"])
+# Instructor only: the scenario with its source quotes, its source report and its edits.
+router = APIRouter(prefix="/api/scenario", tags=["scenario"], dependencies=STAFF_ONLY)
+# The one read a student may make. What a role sees is decided in the route itself.
+reader = APIRouter(prefix="/api/scenario", tags=["scenario"], dependencies=[Depends(no_store)])
 
 # Demo backfill: give the existing CISA AA22-320A scenario its bundled PDF so the
 # viewer works for scenarios imported before file capture. Idempotent, never fatal.
@@ -57,8 +61,23 @@ def list_scenarios():
     return store.list_all()
 
 
-@router.get("/{scenario_id}")
-def get_scenario(scenario_id: str):
+def student_view(ir: dict[str, Any]) -> dict[str, Any]:
+    """What an assigned student may know of a scenario: which one it is. Nothing else.
+
+    No source quotes, evidence, attack steps, hosts, services, plan or flag placement.
+    A student's working view comes from /api/student, which has its own rules.
+    """
+    return {"id": ir.get("id"), "name": ir.get("name"), "view": "student"}
+
+
+@reader.get("/{scenario_id}")
+def get_scenario(scenario_id: str, user: dict = Depends(require_signed_in)):
+    """The scenario, by role: an instructor gets all of it; an assigned student gets the student view."""
+    if user["role"] != "instructor":
+        assigned = any(a.get("scenario_id") == scenario_id for a in store_auth.list_assignments(user["id"]))
+        if not assigned:
+            raise HTTPException(status_code=403, detail="this scenario is not assigned to you")
+        return student_view(_get_or_404(scenario_id))
     ir = copy.deepcopy(_get_or_404(scenario_id))
     source = store.get_source(scenario_id)
     units = []

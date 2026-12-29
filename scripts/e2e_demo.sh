@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end demo: CTI report -> analysis -> dependencies -> topology -> IaC -> deploy -> validate -> teardown.
-# Requires the API running on $API (default 8077) with a real OPENAI_API_KEY, and local Docker.
+# Requires the API running on $API (default 8077) with a real OPENAI_API_KEY, local Docker, and an
+# instructor account in CR_USER / CR_PASS (the scenario routes are instructor only).
 # Honest by design: it reproduces the ENVIRONMENT and benign connectivity, not real exploits.
 set -u
 API="${API:-http://localhost:8077}"
@@ -11,6 +12,14 @@ mkdir -p "$OUT"
 jqp() { python3 -c "import sys,json;d=json.load(sys.stdin);print($1)"; }
 
 say() { printf '\n=== %s ===\n' "$1"; }
+
+# The scenario routes are instructor only. Sign in once; every later curl carries the session.
+: "${CR_USER:?set CR_USER to an instructor account}" "${CR_PASS:?set CR_PASS to its password}"
+TOKEN=$(command curl -s -X POST "$API/api/auth/login" -H 'Content-Type: application/json' \
+  -d "$(python3 -c 'import json,os;print(json.dumps({"username":os.environ["CR_USER"],"password":os.environ["CR_PASS"]}))')" \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))')
+[ -n "$TOKEN" ] || { echo "login failed for $CR_USER" >&2; exit 1; }
+curl() { command curl -H "Authorization: Bearer $TOKEN" "$@"; }
 
 say "1. analyze"
 CONTENT=$(python3 -c "import json;print(json.dumps(open('$REPORT').read()))")

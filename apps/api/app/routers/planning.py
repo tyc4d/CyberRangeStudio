@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Literal
 
+from app.auth import STAFF_ONLY
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from cr_contracts import iter_errors
@@ -18,7 +19,8 @@ from app import store_auth
 from app.flags.profiles import placement_digest, scoring_objective
 from app.planner.topology import attach_environment_plan, connections_digest
 
-router = APIRouter(prefix="/api/planning", tags=["planning"])
+# Instructor only: plans carry hosts, services and (for instructors) the flag placement.
+router = APIRouter(prefix="/api/planning", tags=["planning"], dependencies=STAFF_ONLY)
 log = logging.getLogger(__name__)
 
 

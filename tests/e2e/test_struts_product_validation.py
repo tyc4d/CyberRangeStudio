@@ -93,14 +93,3 @@ def test_struts_s2045_action_is_reproduced_through_product_flow():
     assert action["status"] == "PASS", action["observed"]
     assert report["levels"]["behavior_repro"] == "PASS", report["levels"]
     assert "a1" in report["fidelity"]["reproduced"]
-
-
-def setup_module(module):
-    # The validation routes are instructor only.
-    from app.testing import allow_instructor
-    allow_instructor()
-
-
-def teardown_module(module):
-    from app.testing import restore_instructor
-    restore_instructor()

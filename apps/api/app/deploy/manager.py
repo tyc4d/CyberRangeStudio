@@ -91,6 +91,8 @@ def records(scenario_id: str, limit: int = 100) -> list[dict[str, Any]]:
 def _lifecycle_records(scenario_id: str) -> list[dict[str, Any]]:
     """Read every up/down event so UI audit pagination cannot hide active ownership."""
     scenario_id = validate_id(scenario_id)
+    if not (config.DATA_DIR / "deployments.db").exists():
+        return []  # nothing was ever deployed; a read creates no database
     with _db() as db:
         rows = db.execute(
             "SELECT * FROM deployment_records WHERE scenario_id=? AND action IN ('up','down') ORDER BY id DESC",

@@ -95,14 +95,3 @@ def test_not_deployed_host_is_reported_not_tested():
 
     # full_chain cannot be PASS when behaviors are unverified.
     assert report["levels"]["full_chain"] != "PASS", report["levels"]
-
-
-def setup_module(module):
-    # The validation routes are instructor only.
-    from app.testing import allow_instructor
-    allow_instructor()
-
-
-def teardown_module(module):
-    from app.testing import restore_instructor
-    restore_instructor()

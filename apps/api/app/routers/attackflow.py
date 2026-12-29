@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import json
 from cr_contracts import iter_errors
+from app.auth import STAFF_ONLY
 from fastapi import APIRouter, HTTPException, Request
 
 from app import store
 from app.cti.attackflow import export_attackflow, import_attackflow
 
-router = APIRouter(tags=["attackflow"])
+# Instructor only: an Attack Flow file is the scenario with its quotes.
+router = APIRouter(tags=["attackflow"], dependencies=STAFF_ONLY)
 
 
 @router.post("/api/ingest/attackflow/import")

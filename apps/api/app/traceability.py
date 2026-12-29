@@ -106,7 +106,9 @@ def fitting_services(ir: dict[str, Any], action: dict[str, Any]) -> list[dict[st
     """Scenario services a step can concern: on the step's own host, enabled in the lab and placed.
 
     A step with no host has none. A service the lab does not run, or one that could not be
-    placed, is never offered.
+    placed, is never offered. A service is on a host only when the scenario says so without
+    contradiction: if the service names its own host, that host must be the step's host. A
+    service that a host lists but that says it lives on ANOTHER host fits neither.
     """
     host_ref = action.get("target_host_ref")
     if not isinstance(host_ref, str) or not host_ref:
@@ -115,8 +117,24 @@ def fitting_services(ir: dict[str, Any], action: dict[str, Any]) -> list[dict[st
     listed = {str(ref) for ref in ((host or {}).get("service_refs") or [])}
     return [s for s in ir.get("services") or []
             if isinstance(s, dict) and s.get("id")
-            and (s.get("host_ref") == host_ref or str(s.get("id")) in listed)
+            and (s.get("host_ref") == host_ref or (s.get("host_ref") in (None, "") and str(s.get("id")) in listed))
             and s.get("lab_enabled") is not False and s.get("placement") != "conflict"]
+
+
+def run_host(ir: dict[str, Any], action: dict[str, Any], service_ref: str | None = None) -> str | None:
+    """The one plan host a run of this step may be sent to, or None.
+
+    The plan, the runner and the trace all ask here. The host is the step's own host, mapped
+    with the planner's id folding. If a service was chosen for the step it must be one that
+    fits that same host; a service that points elsewhere is a conflict and the answer is None.
+    Nothing is picked from one side of a disagreement.
+    """
+    host_id = plan_host_id(ir, action.get("target_host_ref"))
+    if host_id is None:
+        return None
+    if service_ref and not any(s.get("id") == service_ref for s in fitting_services(ir, action)):
+        return None
+    return host_id
 
 
 def choose_service(ir: dict[str, Any], action: dict[str, Any]) -> dict[str, Any] | None:

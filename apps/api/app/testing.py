@@ -3,19 +3,23 @@ from __future__ import annotations
 
 
 def allow_instructor() -> None:
-    """Let a test module drive the instructor-only scenario routes over HTTP.
+    """Let a test drive the instructor-only scenario routes over HTTP.
 
-    It replaces the role check with a fixed instructor for the module's tests. No user or
-    session is written to any auth store. Pair it with ``restore_instructor`` in teardown.
+    It replaces the shared instructor check with a fixed instructor. No user or session is
+    written to any auth store. The repository's conftest.py applies it to every test that is
+    not marked ``real_access``, and pairs it with ``restore_instructor``.
     """
-    from app.auth import require_instructor
+    from app.auth import require_instructor, require_signed_in
     from app.main import app
 
-    app.dependency_overrides[require_instructor] = lambda: {"id": 0, "username": "test", "role": "instructor"}
+    staff = {"id": 0, "username": "test", "role": "instructor"}
+    app.dependency_overrides[require_instructor] = lambda: staff
+    app.dependency_overrides[require_signed_in] = lambda: staff
 
 
 def restore_instructor() -> None:
-    from app.auth import require_instructor
+    from app.auth import require_instructor, require_signed_in
     from app.main import app
 
     app.dependency_overrides.pop(require_instructor, None)
+    app.dependency_overrides.pop(require_signed_in, None)

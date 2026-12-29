@@ -12,20 +12,14 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from app.auth import require_instructor
+from app.auth import STAFF_ONLY
 from app.iac.generator import PlanError
 from app.poc import service
 from app.poc.export import ExportError
 from app.poc.runner import runner as poc_runner
 
-def _no_store(response: Response) -> None:
-    response.headers["Cache-Control"] = "no-store"
-
-
-# Every route here is instructor only and never cached: plans, run status, reports, traces
-# and bundles all carry source quotes, output or evidence.
-router = APIRouter(prefix="/api/poc", tags=["poc"],
-                   dependencies=[Depends(require_instructor), Depends(_no_store)])
+# Instructor only and never cached: these answers carry source quotes, output or evidence.
+router = APIRouter(prefix="/api/poc", tags=["poc"], dependencies=STAFF_ONLY)
 
 
 class ExecuteRequest(BaseModel):
@@ -143,5 +137,7 @@ def poc_export_download(scenario_id: str):
     path = latest_bundle(scenario_id)
     if not path:
         raise HTTPException(status_code=404, detail="no export bundle for scenario")
+    # A FileResponse replaces the injected response, so it carries the header itself.
     return FileResponse(str(path), media_type="application/zip",
-                        filename=f"cyberrange-export-{scenario_id}.zip")
+                        filename=f"cyberrange-export-{scenario_id}.zip",
+                        headers={"Cache-Control": "no-store"})

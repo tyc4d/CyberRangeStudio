@@ -176,9 +176,29 @@ def execution_log(result: Any) -> dict[str, Any] | None:
                 continue
             if not evidence_is_bound(evidence, log):
                 return None
-        return log
+        # A hash proves the file is unchanged, not that its fields agree. A log that
+        # contradicts itself or its result row is no log: it verifies nothing, for a step,
+        # for a hand-over or for the chain.
+        return log if log_is_consistent(result, log) else None
     except (ValueError, TypeError, KeyError, UnicodeDecodeError):
         return None
+
+
+def log_is_consistent(result: Any, log: dict[str, Any]) -> bool:
+    """The fields sealed in a run log must agree with each other and with the result row.
+
+    The host whose ownership was verified must be the host the log's snapshot names, and
+    the stages and ownership flag sealed in the log must be the ones the row carries.
+    Logs written before these fields existed have nothing to contradict and pass.
+    """
+    ownership, snapshot = log.get("ownership"), log.get("snapshot")
+    if (isinstance(ownership, dict) and isinstance(snapshot, dict) and snapshot.get("host_ref") is not None
+            and ownership.get("service_ref") != snapshot.get("host_ref")):
+        return False
+    if isinstance(log.get("stages"), dict) and log["stages"] != (_get(result, "stages", {}) or {}):
+        return False
+    sealed = log.get("target_ownership_verified")
+    return sealed is None or sealed == _get(result, "target_ownership_verified")
 
 
 def evidence_is_bound(evidence: Any, log: dict[str, Any]) -> bool:

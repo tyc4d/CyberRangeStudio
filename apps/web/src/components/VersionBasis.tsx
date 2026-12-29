@@ -91,7 +91,8 @@ export function substituteRows(ir: ScenarioIR): SubstituteRow[] {
   });
 }
 
-export function SubstituteCard({ ir, context }: { ir: ScenarioIR; context: "iac" | "report" }) {
+/** Today's plan. The Report page shows the substitutes its report recorded instead, not this card. */
+export function SubstituteCard({ ir }: { ir: ScenarioIR }) {
   const rows = substituteRows(ir);
   if (!rows.length) return null;
   return (
@@ -115,7 +116,7 @@ export function SubstituteCard({ ir, context }: { ir: ScenarioIR; context: "iac"
       </div>
       <div className="muted" style={{ fontSize: 13, padding: "10px 14px", display: "flex", flexDirection: "column", gap: 4 }}>
         {[...new Set(rows.map((r) => r.basis))].filter((b) => SUBSTITUTE_BASIS[b]).map((b) => <div key={b}><strong>{SUBSTITUTE_BASIS[b].label}</strong> {SUBSTITUTE_BASIS[b].explain}</div>)}
-        <div>{context === "report" ? t("sub.noteReport") : t("sub.noteIac")}</div>
+        <div>{t("sub.noteIac")}</div>
       </div>
     </div>
   );

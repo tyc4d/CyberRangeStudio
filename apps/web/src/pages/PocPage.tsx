@@ -127,7 +127,7 @@ function PlanTable({ plan, actionName, steps, onTrace, selected, onToggle, onAll
                 </td>
                 <td className="mono" data-label={t("poc.col.cve")}>{it.cve ?? "—"}</td>
                 <td data-label={t("poc.col.target")}><PlannedTarget step={steps.get(it.action_id)} item={it} /></td>
-                <td style={{ fontSize: 14 }} data-label={t("poc.col.evidence")}>{ownReason(it) ?? (EXPECT[it.strategy] ? t("poc.expect.shared") : "—")}</td>
+                <td style={{ fontSize: 14 }} data-label={t("poc.col.evidence")}>{ownReason(it) ?? ""}</td>
                 <td>{steps.has(it.action_id) && <TraceButton name={name} onClick={() => onTrace(it.action_id)} />}</td>
               </tr>
             );
@@ -371,18 +371,23 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
 
 /* ---------- 3. Attack chain validation ---------- */
 
-/** The chain result, one row per step, in the scenario's own order. A row's verdict, host and trace all come from
- *  ONE read (the trace, which carries the chain's verdict per step for its job). The chain response is used only
- *  when it gives the same verdicts as that read; if not, the two are different batches and no row is drawn.
- *  No line is drawn between rows; a row names the steps it needs. */
-function ChainRows({ ir, chain, plan, actionName, steps, onTrace, onReload }: {
-  ir: ScenarioIR; chain: ChainValidation; plan: ValidationPlan | null; actionName: Map<string, string>;
-  steps: Map<string, StepTrace>; onTrace: (id: string) => void; onReload: () => void;
+/** The chain result, one row per step, in the scenario's own order. Verdicts, hosts, hand-overs and traces all come
+ *  from ONE read: the trace, which carries the chain verdict of its own job. No line is drawn between rows; a row
+ *  names the steps it needs. */
+/** True only when the chain answer and the trace are the same verdict in every part: whole-chain result, order,
+ *  each hand-over and each step. Two batches can agree step by step and still differ in a hand-over. */
+function sameChain(chain: ChainValidation, trace: ScenarioTrace): boolean {
+  const steps = new Map(trace.steps.map((x) => [x.action_id, x.status]));
+  const key = (c: Pick<ChainValidation, "passes" | "objective_reached" | "order_ok" | "transfers">) =>
+    JSON.stringify([c.passes, c.objective_reached, c.order_ok, (c.transfers ?? []).map((x) => [x.from_action, x.to_action, x.carried, x.verified, x.evidence_ref ?? null])]);
+  return key(chain) === key(trace.chain) && chain.per_action.length === steps.size && chain.per_action.every((p) => steps.get(p.action_id) === p.status);
+}
+
+function ChainRows({ ir, chain, plan, actionName, steps, onTrace }: {
+  ir: ScenarioIR; chain: ScenarioTrace["chain"]; plan: ValidationPlan | null; actionName: Map<string, string>;
+  steps: Map<string, StepTrace>; onTrace: (id: string) => void;
 }) {
   const needs = new Map((plan?.items ?? []).map((it) => [it.action_id, it.required_predecessors]));
-  const sameBatch = chain.per_action.length === steps.size && chain.per_action.every((p) => steps.get(p.action_id)?.status === p.status);
-  if (!sameBatch)
-    return <Notice kind="warn" action={<button className="small" onClick={onReload}>{t("tr.ev.reload")}</button>}><span data-testid="chain-mismatch">{t("tr.chain.mismatch")}</span></Notice>;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <h3 style={{ margin: 0 }}>{t("poc.chain.perAction")}</h3>
@@ -511,7 +516,7 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
   const [plan, setPlan] = useState<ValidationPlan | null>(null);
   const [candidates, setCandidates] = useState<PocCandidate[] | null>(null);
   const [results, setResults] = useState<ExecutionResult[] | null>(null);
-  const [chain, setChain] = useState<ChainValidation | null>(null);
+  const [chainResp, setChain] = useState<ChainValidation | null>(null);
   const [report, setReport] = useState<any | null>(null);
   const [trace, setTrace] = useState<ScenarioTrace | null>(null);
   const [traceOpen, setTraceOpen] = useState<string | null>(null);
@@ -537,6 +542,10 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
   });
   const steps = useMemo(() => new Map((trace?.steps ?? []).map((x) => [x.action_id, x])), [trace]);
   const openStep = traceOpen ? steps.get(traceOpen) : undefined;
+  // The chain answer is used only while it is the same verdict, in every part, as the trace on hand. If another
+  // batch ran in between (here or in another tab), the page claims nothing about the chain until it is read again.
+  const chain = chainResp && trace && sameChain(chainResp, trace) ? chainResp : null;
+  const shownChain = chain && trace ? trace.chain : null;
   const planAct = useAction(async () => { const d = await api.poc.plan(ir.id); setPlan(d); void traceAct.run(); return d; });
   const discoverAct = useAction(async () => { const d = await api.poc.discover(ir.id); setCandidates(d.items ?? []); return d; });
   // A snapshot read is applied only if the execute lifecycle is byte-for-byte unchanged between when it STARTED and
@@ -790,21 +799,25 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
           <Section n="3" title={t("poc.s.chain")} desc={t("poc.s.chain.desc")}>
             <div className="row">
               {/* A chain snapshot read mid-execute is incompatible: block it while an execute is in flight. R5-02. */}
-              <button className={chain ? "" : "primary"} disabled={chainAct.busy || execAct.busy} title={execAct.busy ? t("poc.exec.busy") : undefined} onClick={() => chainAct.run()}>
-                {chain ? t("poc.chain.rerun") : t("poc.chain.run")}
+              <button className={chainResp ? "" : "primary"} disabled={chainAct.busy || execAct.busy} title={execAct.busy ? t("poc.exec.busy") : undefined} onClick={() => chainAct.run()}>
+                {chainResp ? t("poc.chain.rerun") : t("poc.chain.run")}
               </button>
-              {chain && (
+              {/* The verdict shown is the trace's own (the same read as the rows), and only when the chain answer
+                  agrees with it in every part. Otherwise nothing is claimed about "this batch". */}
+              {shownChain && (
                 <>
-                  <span className="row" style={{ gap: 6, fontSize: 14 }}><Bool v={chain.order_ok} /> {t("poc.chain.order")}</span>
-                  {/* A chain that did not pass is "not passed": it may be blocked or untested, which is not the same as a failed test. */}
+                  <span className="row" style={{ gap: 6, fontSize: 14 }}><Bool v={shownChain.order_ok} /> {t("poc.chain.order")}</span>
                   <span className="row" style={{ marginLeft: "auto", gap: 6 }} data-testid="chain-verdict"><span className="muted" style={{ fontSize: 14 }}>{t("poc.chain.passes")}</span>
-                    {chain.passes && chain.objective_reached ? <PocPill status="PASS" /> : <span className="pill" style={{ color: "var(--partial)" }}>{t("poc.chain.notPassed")}</span>}</span>
+                    {shownChain.passes && shownChain.objective_reached ? <PocPill status="PASS" /> : <span className="pill" style={{ color: "var(--partial)" }}>{t("poc.chain.notPassed")}</span>}</span>
                 </>
               )}
             </div>
             {chainAct.busy && <div className="card"><Busy label={t("poc.what.chain")} elapsed={chainAct.elapsed} /></div>}
             <ApiNotice error={chainAct.error} what={t("poc.what.chain")} onRetry={() => chainAct.run()} retryDisabled={execAct.busy} />
-            {chain && <ChainRows ir={ir} chain={chain} plan={plan} actionName={actionName} steps={steps} onTrace={setTraceOpen} onReload={() => void chainAct.run()} />}
+            {chainResp && !chain && !chainAct.busy && !traceAct.busy && (
+              <Notice kind="warn" action={<button className="small" onClick={() => chainAct.run()}>{t("tr.ev.reload")}</button>}><span data-testid="chain-mismatch">{t("tr.chain.mismatch")}</span></Notice>
+            )}
+            {shownChain && <ChainRows ir={ir} chain={shownChain} plan={plan} actionName={actionName} steps={steps} onTrace={setTraceOpen} />}
           </Section>
 
           <Section n="4" title={t("poc.s.fidelity")}>

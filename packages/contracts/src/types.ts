@@ -572,6 +572,8 @@ export interface ScenarioTrace {
   generated_at: string;
   scenario_version?: number | string;
   job?: { id: string; state: string };
+  /** The chain verdict of this same read: header and rows of a chain view come from here, with the steps. */
+  chain: Pick<ChainValidation, "passes" | "objective_reached" | "order_ok" | "transfers">;
   steps: StepTrace[];
 }
 export interface TraceEvidenceContent {

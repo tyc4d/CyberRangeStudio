@@ -201,13 +201,9 @@ function CheckTable({ checks, actionName, onTrace, showCat }: { checks: Validati
   );
 }
 
-/** A count that takes the reader to the step rows it counts. The rows are listed once, in the last level. */
-function FidelityCount({ title, cls, items, onJump }: { title: string; cls: string; items?: string[]; onJump: () => void }) {
-  return (
-    <button className="metric" style={{ textAlign: "left", cursor: "pointer" }} onClick={onJump} data-testid="fidelity-count">
-      <div className={`k ${cls}`} style={{ fontWeight: 600 }}>{title}</div><div className="v">{items?.length ?? 0}</div>
-    </button>
-  );
+/** How many steps ended in one state. A summary only: the step rows are listed once, in the last level. */
+function FidelityCount({ title, cls, items }: { title: string; cls: string; items?: string[] }) {
+  return <div className="metric"><div className={`k ${cls}`} style={{ fontWeight: 600 }}>{title}</div><div className="v">{items?.length ?? 0}</div></div>;
 }
 
 function Body({ ir }: { ir: ScenarioIR }) {
@@ -256,6 +252,10 @@ function Body({ ir }: { ir: ScenarioIR }) {
   const segFailed = (report?.checks ?? []).filter((c) => c.category === "segmentation" && c.status === "FAIL").length;
   // The substitutes are the report's own list. Say so when today's plan differs in ANY host, product or original,
   // also when the report listed none.
+  // Differences as this report recorded them. One written for several substitutes is shown once.
+  const diffCount = new Map<string, number>();
+  (f?.substitutes_used ?? []).forEach((x) => { if (x.difference) diffCount.set(x.difference, (diffCount.get(x.difference) ?? 0) + 1); });
+  const sharedDiff = new Set([...diffCount].filter(([, n]) => n > 1).map(([d]) => d));
   const subsNow = substituteRows(ir).filter((r) => r.original).map((r) => `${r.hostId}|${r.image ?? ""}|${r.original}`).sort().join(";");
   const subsThen = (f?.substitutes_used ?? []).filter((s) => s.real).map((s) => `${s.service_ref ?? ""}|${s.substitute ?? ""}|${s.real}`).sort().join(";");
 
@@ -341,11 +341,12 @@ function Body({ ir }: { ir: ScenarioIR }) {
               <>
                 {report.deployed_host_ids && <div style={{ fontSize: 14 }}>{t("rp.f.hosts", { d: report.deployed_host_ids.length, n: report.not_deployed?.length ?? 0 })}</div>}
                 <div className="grid c4">
-                  <FidelityCount title={t("rp.f.reproduced")} cls="status-PASS" items={f.reproduced} onJump={jumpToSteps} />
-                  <FidelityCount title={t("rp.f.partial")} cls="status-PARTIAL" items={f.partial} onJump={jumpToSteps} />
-                  <FidelityCount title={t("rp.f.not")} cls="status-FAIL" items={f.not_reproduced} onJump={jumpToSteps} />
-                  <FidelityCount title={t("rp.f.untested")} cls="status-NOT_TESTED" items={f.not_tested} onJump={jumpToSteps} />
+                  <FidelityCount title={t("rp.f.reproduced")} cls="status-PASS" items={f.reproduced} />
+                  <FidelityCount title={t("rp.f.partial")} cls="status-PARTIAL" items={f.partial} />
+                  <FidelityCount title={t("rp.f.not")} cls="status-FAIL" items={f.not_reproduced} />
+                  <FidelityCount title={t("rp.f.untested")} cls="status-NOT_TESTED" items={f.not_tested} />
                 </div>
+                <div><button className="small" data-testid="fidelity-steps" onClick={jumpToSteps}>{t("rp.f.steps")}</button></div>
                 {/* What stood in for what WHEN THIS RUN WAS MADE, from the report itself. */}
                 {f.substitutes_used?.length ? (
                   <div data-testid="report-substitutes">
@@ -358,13 +359,18 @@ function Body({ ir }: { ir: ScenarioIR }) {
                             <tr key={i}>
                               <td className="mono" data-label={t("tr.host")}>{s.service_ref ?? "—"}</td>
                               <td data-label={t("rp.col.real")}>{s.real ?? <span className="muted">{t("tr.original.unknown")}</span>}</td>
-                              <td data-label={t("rp.col.sub")}><span className="tag sub">{s.substitute ?? "—"}</span></td>
+                              <td data-label={t("rp.col.sub")}>
+                                <span className="tag sub">{s.substitute ?? "—"}</span>
+                                {/* A difference recorded for this substitute alone stays with its row. */}
+                                {s.difference && !sharedDiff.has(s.difference) && <div className="muted" style={{ fontSize: 13, marginTop: 2 }} data-testid="sub-difference">{s.difference}</div>}
+                              </td>
                             </tr>
                           ))}
                         </tbody>
                       </table>
                     </div>
-                    {/* The limit every substitute shares, said once for the table. */}
+                    {/* A difference several substitutes share is said once for the table, as recorded; then the common limit. */}
+                    {[...sharedDiff].map((d) => <div key={d} className="muted" style={{ fontSize: 13, marginTop: 6 }} data-testid="sub-difference-shared">{d}</div>)}
                     <div className="muted" style={{ fontSize: 13, marginTop: 6 }}>{t("sub.noteReport")}</div>
                   </div>
                 ) : null}

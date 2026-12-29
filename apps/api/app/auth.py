@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Response
 
 from app import store_auth
 
@@ -49,3 +49,13 @@ def require_user(role: str | None = None) -> Callable[..., dict[str, Any]]:
 # Scenario work (plans, runs, validation reports, traces, evidence) carries source quotes,
 # command output and file locations. It is the instructor's. Students use /api/student only.
 require_instructor = require_user("instructor")
+# Any signed-in user. A route that uses it must itself decide what each role may see.
+require_signed_in = require_user()
+
+
+def no_store(response: Response) -> None:
+    """These answers carry scenario content. A shared cache must not keep them."""
+    response.headers["Cache-Control"] = "no-store"
+
+
+STAFF_ONLY = [Depends(require_instructor), Depends(no_store)]
