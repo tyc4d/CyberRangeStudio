@@ -213,6 +213,8 @@ export interface FlagRound {
   round_id: string; owner_kind: "student" | "instructor"; owner_id: number | null; username?: string | null;
   state: FlagState; placement_verified: boolean; acquisition_verified: boolean | null; error_code: string | null;
   reset_supported: boolean; updated_at?: number | null; ended?: boolean;
+  /** The placement this lab was deployed with, and whether it is still what the plan shows now. */
+  placement?: Pick<FlagPlacement, "kind" | "profile" | "host"> | null; placement_current?: boolean;
 }
 export interface ExerciseFlagState { scenario_id: string; flag_source: FlagSource; plan_flag: PlanFlag | null; rounds: FlagRound[] }
 export interface ExerciseScore { attempts: number; solved: boolean; solved_at?: number | null; last_attempt_at?: number | null }

@@ -441,7 +441,9 @@ export function StudentPage() {
       {!ready && machines}
       {brief?.hints?.length ? <Hints hints={brief.hints} /> : null}
       {/* Phase 5: flag box (exercise catalog + scoring). */}
-      <section className="lab-flag-slot" data-slot="flag"><FlagBox /></section>
+      {/* Keyed by the lab and its state: a new, stopped or restarted lab is a new flag round, so the box loads the
+          exercise again and forgets the result of the last submission. */}
+      <section className="lab-flag-slot" data-slot="flag"><FlagBox key={`${view?.lab_id ?? "none"}:${view?.state ?? "none"}`} /></section>
     </div>
   );
 }

@@ -9,7 +9,8 @@ import type { FlagState } from "@contracts";
 
 const REASONS = new Set(["placement_not_approved", "no_supported_placement", "vm_host_unsupported", "placement_rejected",
   "key_unavailable", "lab_context_rejected", "write_failed", "readback_failed", "readback_mismatch",
-  "result_unknown_timeout", "result_unknown_interrupted", "state_not_recorded"]);
+  "result_unknown_timeout", "result_unknown_interrupted", "state_not_recorded", "placement_not_deployed",
+  "isolation_unconfirmed", "container_changed", "readback_truncated", "result_unknown_unresolved", "reset_not_completed"]);
 
 export function FlagStateBadge({ state }: { state: FlagState }) {
   const t = useT();
@@ -67,6 +68,7 @@ export function FlagRoundsCard({ scenarioId, refreshKey }: { scenarioId: string;
                 <td data-label={t("fp.rounds.state")}><FlagStateBadge state={r.state} /></td>
                 <td data-label={t("fp.rounds.note")} className="muted">
                   {r.state === "planted" ? t("fp.acquisition.notRun") : flagReason(t, r.error_code)}
+                  {r.placement_current === false && <> {t("fp.rounds.olderPlacement")}</>}
                   {!r.reset_supported && r.owner_kind === "student" && <> {t("fp.reset.unsupported")}</>}
                 </td>
               </tr>
