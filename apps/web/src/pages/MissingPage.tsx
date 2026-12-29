@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { joinList, live, t, t as tr, type MsgKey } from "../i18n";
 import type { MissingItem, ScenarioIR } from "@contracts";
-import { api, ApiError } from "../lib/api";
+import { api, ApiError, extractIr } from "../lib/api";
 import { useAction } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
 import { ApiNotice, Empty, NextStep, Notice, PageHead, ScenarioGate, SourceTag } from "../components/ui";
@@ -339,7 +339,7 @@ interface Choice {
 /** A parenthetical that instructs the user rather than being part of the answer. */
 const NOTE_RE = /請|待確認|候選|才選|核對|例如/; // i18n-ignore: parses backend text
 /** An option that is only a prompt ("請填確切版本"); adopting it would save the prompt as the answer. */
-const HINT_RE = /^(請|其他|其它)|請填|請依|請補|補上具體值|^從.*填/; // i18n-ignore: parses backend text
+const HINT_RE = /^(請|其他|其它)|請填|請依|請補|補上具體值|^填[入寫]|^補上|^從.*(填|核對)/; // i18n-ignore: parses backend text
 const UNKNOWN_RE = /保留為未知|保留未知|接受未知|標記為?未知/; // i18n-ignore: parses backend text
 function readChoices(item: MissingItem): { choices: Choice[]; hints: string[]; ranked: boolean } {
   const sugg: unknown[] = Array.isArray(item.suggestions) && item.suggestions.length ? item.suggestions : item.suggestion ? [item.suggestion] : [];
@@ -406,6 +406,23 @@ const RESOLUTIONS: { v: Resolution; label: string; needText: boolean; placeholde
 /** The API stores a non-empty resolution text for every answer. When the optional note is left blank we record that fact, not an invented reason. */
 // Stored in the scenario data, so it stays the same in every UI language (API data is not localized).
 const UNKNOWN_DEFAULT_NOTE = "接受未知（使用者未填寫備註）"; // i18n-ignore: stored value
+
+/**
+ * Save one answer for each of the given items, one request at a time. A card and the one-click fill both use this.
+ * Whatever was saved before a failure is handed to `onDone`, so the list always shows the real state.
+ */
+async function saveAnswer(scenarioId: string, items: MissingItem[], mode: Resolution, text: string, onDone: (resp: unknown) => Promise<void>): Promise<unknown> {
+  let last: unknown;
+  try {
+    for (const it of items) last = await api.supplement(scenarioId, { text: text.trim() || (mode === "accepted_unknown" ? UNKNOWN_DEFAULT_NOTE : ""), targets_missing_item: it.id, status: mode });
+  } finally {
+    if (last !== undefined) await onDone(last);
+  }
+  return last;
+}
+/** What the one-click fill sends for an item: its first option, exactly as that option's button would fill the form; "leave unknown" when it has none. */
+const topAnswer = (item: MissingItem): Choice =>
+  readChoices(item).choices[0] ?? { label: STATUS.accepted_unknown, value: "", mode: "accepted_unknown" };
 
 /** Priority shown on a card. `rank` orders the list (lower first). */
 interface Tier { rank: number; label: string; cls: string; why?: string }
@@ -487,12 +504,14 @@ function whereText(w: Where | undefined, ir: ScenarioIR): string {
 
 const clip = (q: string, n = 160) => (q.length > n ? `${q.slice(0, n)}…` : q);
 
-function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located }: {
+function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, locked }: {
   group: Group; ir: ScenarioIR; scenarioId: string; onDone: (resp: unknown) => Promise<void>;
   hasPdf: boolean;
   /** Present only when there is an original (PDF or text) to show beside the list. */
   locate?: (a: Anchor) => void;
   located?: Located | null;
+  /** The one-click fill is running: two writers would overwrite each other's answers. */
+  locked: boolean;
 }) {
   const item = group.items[0];
   const [open, setOpen] = useState(false);
@@ -503,13 +522,8 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located }: {
   const isOpen = item.status === "open";
 
   const submit = useAction(async () => {
-    let last: unknown;
-    try {
-      // A merged card answers every item it stands for.
-      for (const it of group.items) last = await api.supplement(scenarioId, { text: text.trim() || (mode === "accepted_unknown" ? UNKNOWN_DEFAULT_NOTE : ""), targets_missing_item: it.id, status: mode });
-    } finally {
-      if (last !== undefined) await onDone(last);
-    }
+    // A merged card answers every item it stands for.
+    await saveAnswer(scenarioId, group.items, mode, text, onDone);
     setOpen(false);
     setText("");
     setNote(null);
@@ -626,7 +640,7 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located }: {
             <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
               <span className="muted">{ranked ? t("ms.optionsRanked") : t("ms.options")}:</span>
               {choices.map((c) => (
-                <button key={`${c.mode}:${c.label}`} className="small" disabled={submit.busy} onClick={() => choose(c)}
+                <button key={`${c.mode}:${c.label}`} className="small" disabled={submit.busy || locked} onClick={() => choose(c)}
                   title={`${t("ms.optionTitle")}${c.note ? ` (${c.note})` : ""}`}>{c.label}</button>
               ))}
             </div>
@@ -637,7 +651,7 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located }: {
 
       {!open ? (
         <div className="row" style={{ gap: 6 }}>
-          <button className="small" onClick={() => setOpen(true)}>{isOpen ? t("ms.answer") : t("ms.edit")}</button>
+          <button className="small" disabled={locked} onClick={() => setOpen(true)}>{isOpen ? t("ms.answer") : t("ms.edit")}</button>
           {canLocate && <button className="small" onClick={() => locate!(canLocate)} title={t("ms.locate.hint")}>{t("ms.locate")}</button>}
         </div>
       ) : (
@@ -660,7 +674,7 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located }: {
           {note && <div className="muted" style={{ fontSize: 13 }}>{t("ms.note", { note })}</div>}
           {group.items.length > 1 && <div className="muted" style={{ fontSize: 13 }}>{t("ms.merged", { n: group.items.length })}</div>}
           <div className="row">
-            <button className="primary small" disabled={submit.busy || (res.needText && !text.trim())} onClick={() => submit.run()}>
+            <button className="primary small" disabled={submit.busy || locked || (res.needText && !text.trim())} onClick={() => submit.run()}>
               {submit.busy ? <><span className="spinner" /> {t("ms.sending")}</> : t("ms.send")}
             </button>
             <button className="small" onClick={() => { setOpen(false); submit.clearError(); }} disabled={submit.busy}>{t("ms.cancel")}</button>
@@ -751,6 +765,42 @@ function Body({ ir }: { ir: ScenarioIR }) {
     setFree("");
   });
 
+  // One-click fill: every open card gets its first option, or "leave unknown" when it has none.
+  const plan = openGroups.map((g) => ({ group: g, answer: topAnswer(g.items[0]) }));
+  const planUnknown = plan.filter((p) => p.answer.mode === "accepted_unknown").length;
+  const [confirming, setConfirming] = useState(false);
+  const confirmRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { if (confirming) confirmRef.current?.focus(); }, [confirming]);
+  const [progress, setProgress] = useState<{ at: number; total: number; title: string } | null>(null);
+  const [sent, setSent] = useState<{ done: number; skipped: number; total: number } | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const fillAll = useAction(async () => {
+    const todo = plan;
+    let latest: ScenarioIR = ir, done = 0, skipped = 0;
+    setConfirming(false);
+    setSent(null);
+    try {
+      for (const [i, { group, answer }] of todo.entries()) {
+        if (!mounted.current) return; // the user left the page: send nothing more
+        setProgress({ at: i + 1, total: todo.length, title: group.title });
+        let any = false;
+        for (const it of group.items) {
+          // An earlier answer can settle or remove a later question. Never answer one that is no longer open.
+          if (!latest.missing_items?.some((m) => m.id === it.id && m.status === "open")) continue;
+          latest = extractIr(await saveAnswer(ir.id, [it], answer.mode, answer.value, absorb)) ?? latest;
+          any = true;
+        }
+        if (any) done++; else skipped++;
+      }
+    } finally {
+      setSent({ done, skipped, total: todo.length });
+    }
+    setProgress(null);
+  });
+  // On a failure `progress` still names the card that stopped the run.
+  const failedTitle = fillAll.error && progress ? progress.title : null;
+
   const paneHint = t("ms.paneHint");
   const pane = hasPdf ? (
     <div className="pdf-pane" ref={paneRef}>
@@ -766,7 +816,47 @@ function Body({ ir }: { ir: ScenarioIR }) {
 
   return (
     <div className="page" style={{ maxWidth: hasOriginal ? 1640 : 980 }}>
-      <PageHead title={t("ms.title")} desc={t("ms.desc")} />
+      <PageHead title={t("ms.title")} desc={t("ms.desc")}>
+        {(openGroups.length > 0 || fillAll.busy) && (
+          <button className="primary" data-testid="fill-all" disabled={fillAll.busy || confirming} onClick={() => { fillAll.clearError(); setSent(null); setConfirming(true); }}>
+            {fillAll.busy ? <><span className="spinner" /> {t("ms.auto.running", { i: progress?.at ?? 1, n: progress?.total ?? plan.length })}</> : t("ms.auto")}
+          </button>
+        )}
+      </PageHead>
+      {confirming && !fillAll.busy && openGroups.length > 0 && (
+        <section className="card" aria-labelledby="fill-all-title" data-testid="fill-all-confirm" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <h2 id="fill-all-title" tabIndex={-1} ref={confirmRef} style={{ margin: 0, outline: "none" }}>{t("ms.auto.title")}</h2>
+          <div>{t("ms.auto.sum", { n: plan.length - planUnknown, m: planUnknown })}</div>
+          <div className="muted" style={{ fontSize: 14 }}>{t("ms.auto.guess")} {t("ms.auto.source")}</div>
+          <details style={{ fontSize: 14 }} open={plan.length <= 5}>
+            <summary style={{ cursor: "pointer", width: "fit-content" }}>{t("ms.auto.list", { n: plan.length })}</summary>
+            <ul style={{ margin: "8px 0 0", paddingLeft: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+              {plan.map(({ group, answer }) => (
+                <li key={group.id} style={{ overflowWrap: "anywhere" }}>
+                  <div className="muted">{group.title}</div>
+                  <div>{answer.value && <><strong style={{ fontWeight: 600 }}>{answer.value}</strong> </>}<span className="tag">{STATUS[answer.mode]}</span></div>
+                  {answer.note && <div className="muted" style={{ fontSize: 13 }}>{t("ms.note", { note: answer.note })}</div>}
+                </li>
+              ))}
+            </ul>
+          </details>
+          <div className="row">
+            <button className="primary" onClick={() => void fillAll.run()}>{t("ms.auto.go")}</button>
+            <button onClick={() => setConfirming(false)}>{t("ms.cancel")}</button>
+          </div>
+        </section>
+      )}
+      <ApiNotice error={fillAll.error} what={failedTitle ? t("ms.auto.what", { title: failedTitle }) : t("ms.auto")} />
+      {sent && !fillAll.busy && (
+        <Notice kind={fillAll.error || openGroups.length > 0 ? "warn" : "info"}>
+          <div data-testid="fill-all-result">
+            {t("ms.auto.done", { n: sent.done })}
+            {sent.skipped > 0 && ` ${t("ms.auto.skipped", { n: sent.skipped })}`}
+            {fillAll.error && ` ${t("ms.auto.stopped")}`}
+            {openGroups.length > 0 && ` ${t("ms.auto.left", { n: openGroups.length })}`}
+          </div>
+        </Notice>
+      )}
       {!hasOriginal && src.state === "loading" && <div className="pdf-hint"><span className="spinner" /> {t("ms.srcLoading")}</div>}
       {!hasOriginal && src.state === "none" && <div className="pdf-hint">{t("ms.noSrc")}</div>}
       {(ir as { fidelity?: unknown }).fidelity === undefined && (
@@ -795,7 +885,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
         shown.map((g) => (
           <ItemCard key={g.id} group={g} ir={ir} scenarioId={ir.id} onDone={absorb} hasPdf={hasPdf}
             locate={hasOriginal ? (a) => locateItem(g.id, a) : undefined}
-            located={located?.itemId === g.id ? located : null} />
+            located={located?.itemId === g.id ? located : null} locked={fillAll.busy} />
         ))
       )}
 
@@ -803,7 +893,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
         <h2 style={{ margin: 0 }}>{t("ms.free")}</h2>
         <div className="muted" style={{ fontSize: 14 }}>{t("ms.free.desc")}</div>
         <textarea rows={3} value={free} onChange={(e) => setFree(e.target.value)} placeholder={t("ms.free.ph")} disabled={addFree.busy} />
-        <div><button className="primary small" disabled={!free.trim() || addFree.busy} onClick={() => addFree.run()}>
+        <div><button className="primary small" disabled={!free.trim() || addFree.busy || fillAll.busy} onClick={() => addFree.run()}>
           {addFree.busy ? <><span className="spinner" /> {t("ms.sending")}</> : t("ms.free.add")}
         </button></div>
         <ApiNotice error={addFree.error} what={t("ms.what")} />
