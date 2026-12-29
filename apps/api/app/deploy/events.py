@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 
-from app.flags.scrub import scrub_text
+from app.flags.scrub import placement_context, scrub_text
 
 log = logging.getLogger(__name__)
 
@@ -64,7 +64,8 @@ def _never_raises(function: Callable[..., None]) -> Callable[..., None]:
 
 def _publish(run: _Run, kind: str, **fields: Any) -> None:
     if fields.get("detail"):
-        fields["detail"] = scrub_text(str(fields["detail"]))[:_MAX_DETAIL]
+        with placement_context(run.scenario_id):
+            fields["detail"] = scrub_text(str(fields["detail"]))[:_MAX_DETAIL]
     with _lock:
         event = {"type": kind, "seq": next(_sequence), "run_id": run.run_id, "action": run.action,
                  "backend": run.backend, "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), **fields}

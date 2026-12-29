@@ -38,7 +38,7 @@ _UP_ATTEMPTS = 3
 _PROJECT_ONLY_OPERATIONS = {"ps", "down"}
 
 
-from app.flags.scrub import scrub  # noqa: E402
+from app.flags.scrub import placement_context, scrub  # noqa: E402
 
 def project_name(scenario_id: str) -> str:
     return f"cr-demo-{validate_id(scenario_id)}"
@@ -67,8 +67,10 @@ def _db() -> sqlite3.Connection:
 
 def record(scenario_id: str, action: str, state: str, details: dict[str, Any]) -> dict[str, Any]:
     scenario_id = validate_id(scenario_id)
-    # Diagnostics can carry container log tails and guest error text: an exercise flag never stays in them.
-    details = scrub(details)
+    # Diagnostics can carry container log tails and guest error text: an exercise flag never stays in them,
+    # and neither does free text that names where this scenario's flag is.
+    with placement_context(scenario_id):
+        details = scrub(details)
     recorded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with _db() as db:
         cursor = db.execute(
@@ -1013,7 +1015,7 @@ def _end_flag_round(lab_id: str | None) -> None:
 def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = None,
           deploy_mode: str = "analysis") -> dict[str, Any]:
     """Deploy one scenario (see ``_do_up``) and publish the stages it reaches to live viewers."""
-    with events.run(scenario_id, "up", _observed_backend()) as finish:
+    with placement_context(scenario_id), events.run(scenario_id, "up", _observed_backend()) as finish:
         result = scrub(_do_up(scenario_id, expose, lan_host, deploy_mode))
         finish(result)
         return result
@@ -1509,7 +1511,8 @@ def do_health(scenario_id: str) -> dict[str, Any]:
 
 def do_down(scenario_id: str) -> dict[str, Any]:
     """Tear the scenario's deployment down (see ``_do_down``). What is returned keeps no flag and no flag place."""
-    return scrub(_do_down(scenario_id))
+    with placement_context(scenario_id):
+        return scrub(_do_down(scenario_id))
 
 
 def _do_down(scenario_id: str) -> dict[str, Any]:
@@ -1572,7 +1575,7 @@ def _do_down(scenario_id: str) -> dict[str, Any]:
 
 def do_reset(scenario_id: str) -> dict[str, Any]:
     """Reset the active worker (see ``_do_reset``) and publish the stages it reaches to live viewers."""
-    with events.run(scenario_id, "reset", _observed_backend()) as finish:
+    with placement_context(scenario_id), events.run(scenario_id, "reset", _observed_backend()) as finish:
         result = scrub(_do_reset(scenario_id))
         finish(result)
         return result

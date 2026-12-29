@@ -311,6 +311,7 @@ def plant_and_verify(lab_context: LabContext, approved_placement: dict[str, Any]
              "compose_sha256": context.compose_sha256, "placement_digest": approved_placement["placement_digest"],
              "role": context.role, "host_id": context.host_id, "backend": context.backend}
     def refuse(state: str, code: str) -> dict[str, Any]:
+        rounds.mark_void(context.lab_id)                      # refused: whatever was proven before no longer counts
         rounds.set_state(round_id, state, error_code=code, operation_id=operation)
         return rounds.view(rounds.get(round_id))
 
@@ -330,10 +331,14 @@ def plant_and_verify(lab_context: LabContext, approved_placement: dict[str, Any]
         return refuse("failed", E_KEY)
 
     try:
-        # Any earlier verification is void from here on, also across a crash of this process.
-        rounds.set_state(round_id, "planting", operation_id=operation, count_attempt=True)
+        # Before the lab is touched: any earlier verification is void, durably, also across a crash of this
+        # process or a failed write below. If this cannot be written, nothing is started.
+        rounds.mark_void(context.lab_id)
+        claimed = rounds.set_state(round_id, "planting", operation_id=operation, count_attempt=True)
+        if not claimed or not claimed.get("applied"):
+            return _current(round_id, round_row)
     except Exception:
-        return finish("unknown", E_RECORD)
+        return _current(round_id, round_row, E_RECORD)
     sent = False
     try:
         with _session(context) as session:
@@ -381,6 +386,18 @@ def plant_and_verify(lab_context: LabContext, approved_placement: dict[str, Any]
         return outcome
     finally:
         del flag, write, stdin, read
+
+
+def _current(round_id: str, fallback: dict[str, Any], code: str | None = None) -> dict[str, Any]:
+    """The round as it stands, for a plant that did not start. Never ``planted`` on the strength of this call."""
+    try:
+        seen = rounds.view(rounds.get(round_id))
+    except Exception:
+        seen = None
+    seen = seen or rounds.view(fallback) or {}
+    if code is not None or seen.get("state") == "planted":
+        return {**seen, "state": "unknown", "placement_verified": False, "error_code": code or E_RECORD}
+    return seen
 
 
 def _unrecorded(context: LabContext, approved: dict[str, Any], state: str, code: str) -> dict[str, Any]:
@@ -541,22 +558,24 @@ def replant_lab(lab_id: str, *, transport: Any, vmid: Any = None, generation_id:
 
 
 def invalidate(lab_id: str | None, code: str = E_RESET) -> None:
-    """The lab is about to be rolled back or restarted: its flag is no longer known to be there.
+    """The lab is about to be rolled back, restarted or checked again: its flag is no longer known to be there.
 
-    Scoring for the lab is closed in this process BEFORE the state is written, so a database error while
-    writing leaves it closed (and is raised to the caller). It opens again only when a later plant records
-    ``planted``."""
+    First the void is written durably (``rounds.mark_void``: a marker beside the database). If that fails
+    this raises and the caller must not touch the lab. Then the round's row is updated; if THAT fails, the
+    lab is already non-scoring, now and after a restart, until a plant writes ``planted`` for it again."""
     if not lab_id:
         return
-    rounds.close_scoring(lab_id)
+    rounds.mark_void(lab_id)
     try:
         row = rounds.for_lab_raw(lab_id)
-        if row is not None and row["ended_at"] is None and row["state"] in {"planted", "planting", "unknown"}:
+        if row is not None and row["ended_at"] is None:
             # A new operation token: a plant that started earlier can no longer record its result.
-            rounds.set_state(row["round_id"], "unknown", error_code=code, operation_id=secrets.token_hex(8))
+            rounds.set_state(row["round_id"], "unknown" if row["state"] in {"planted", "planting", "unknown"}
+                             else row["state"], error_code=code if row["state"] in {"planted", "planting", "unknown"}
+                             else row["error_code"], operation_id=secrets.token_hex(8))
     except Exception as exc:
-        log.warning("flag round of lab %s could not be invalidated: %s", lab_id, type(exc).__name__)
-        raise
+        log.warning("flag round of lab %s is void (durably) but its row was not updated: %s", lab_id,
+                    type(exc).__name__)
 
 
 def _not_recorded(context: LabContext) -> dict[str, Any]:

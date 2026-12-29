@@ -273,22 +273,21 @@ def recover_flag_operation(operation_id: str, body: RecoverBody | None = None, u
             outcome = {"found": True, "released": False, "reason": f"backend_error:{type(exc).__name__}"}
     finally:
         provisioning._BACKEND_LOCK.release()
+    closed = True
     if outcome.get("removed"):
-        # The VM is gone. Everything that still called it running is closed, whatever else went wrong.
-        for close in (lambda: rounds.end_instance(outcome["vmid"], outcome.get("generation_id")),
-                      lambda: manager.flag_instance_removed(outcome["scenario_id"], vmid=outcome["vmid"],
-                                                            host_id=outcome.get("host_id"),
-                                                            generation_id=outcome.get("generation_id")),
-                      lambda: provisioning.instance_removed(outcome["vmid"])):
-            try:
-                close()
-            except Exception as exc:
-                log.error("after operator recovery of %s a record could not be closed: %s",
-                          operation_id[:64], type(exc).__name__)
+        # The operation's own VM is provably gone. Close everything that still calls it running: the flag
+        # rounds of that VM instance, the instructor deployment, the student lab. Each step is idempotent
+        # and bound to the instance's reservation generation, so this also finishes a recovery that was
+        # interrupted after the removal: asking again for the same operation runs it again.
+        closed = _close_removed_instance(outcome, operation_id)
     result = ("released:" + str(outcome.get("proof"))) if outcome.get("released") else (
         "refused:" + str(outcome.get("reason") or "not_found"))
     if outcome.get("removed") and not outcome.get("released"):
         result = "removed_not_released:" + str(outcome.get("reason"))
+    if outcome.get("already_released"):
+        result = "already_" + result
+    if outcome.get("removed"):
+        result += ":records_closed" if closed else ":records_not_closed"
     _audit_outcome("recover_flag_operation", user, result, detail, outcome.get("scenario_id"))
     if not outcome.get("found"):
         raise HTTPException(status_code=404, detail={"code": "no_operation", "message": "no such unresolved operation"})
@@ -296,8 +295,38 @@ def recover_flag_operation(operation_id: str, body: RecoverBody | None = None, u
         raise HTTPException(status_code=409, detail={"code": "not_released", "reason": outcome.get("reason"),
                                                      "removed": bool(outcome.get("removed")),
                                                      "message": "the operation was not released"})
+    if not closed:
+        # The VM is gone but a record still says otherwise. Asking again finishes it.
+        raise HTTPException(status_code=503, detail={
+            "code": "records_not_closed", "removed": True,
+            "message": "the lab was removed but its records are not closed yet; send the request again"})
     return {"operation_id": operation_id, "released": True, "proof": outcome.get("proof"),
             "removed": bool(outcome.get("removed"))}
+
+
+def _close_removed_instance(outcome: dict[str, Any], operation_id: str) -> bool:
+    """Close the rounds, the instructor deployment and the student lab of one removed VM instance.
+    True when every step ran; False leaves the rest for the next request."""
+    from app import provisioning
+    from app.deploy import manager
+    done = True
+    try:
+        ended = rounds.end_instance(outcome["vmid"], outcome.get("generation_id"))
+    except Exception as exc:
+        log.error("recovery of %s: flag rounds not closed: %s", operation_id[:64], type(exc).__name__)
+        ended, done = [], False
+    steps = [lambda: manager.flag_instance_removed(outcome["scenario_id"], vmid=outcome["vmid"],
+                                                   host_id=outcome.get("host_id"),
+                                                   generation_id=outcome.get("generation_id"))]
+    steps += [lambda lab_id=row["lab_id"]: provisioning.instance_removed(lab_id, outcome["vmid"])
+              for row in ended if row["owner_kind"] == "student"]
+    for step in steps:
+        try:
+            step()
+        except Exception as exc:
+            log.error("recovery of %s: a record was not closed: %s", operation_id[:64], type(exc).__name__)
+            done = False
+    return done
 
 
 @router.post("/labs/{lab_id}/retry-cleanup")

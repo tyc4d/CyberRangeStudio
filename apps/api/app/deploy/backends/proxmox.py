@@ -2963,8 +2963,7 @@ class ProxmoxBackend:
         that VM instance, and the operation is released only after the VM is proven absent.
         """
         with _placement_lock(self.settings.reservation_db) as reservation_db:
-            rows = _flag_operation_rows(self.settings.reservation_db,
-                                        "operation_id=? AND state IN ('running','uncertain')", (str(operation_id),))
+            rows = _flag_operation_rows(self.settings.reservation_db, "operation_id=?", (str(operation_id),))
             if not rows:
                 return {"found": False, "released": False}
             operation = rows[0]
@@ -2973,6 +2972,13 @@ class ProxmoxBackend:
                                       "vmid": vmid, "scenario_id": operation["scenario_id"],
                                       "host_id": operation["host_id"], "generation_id": operation["generation_id"],
                                       "lab_host_id": operation.get("lab_host_id"), "removed": False}
+            if operation["state"] == "done":
+                # Asked again about an operation that is already released (the caller may have been
+                # interrupted before it closed its own records). Nothing is done here; the answer says
+                # whether the operation's OWN VM is provably gone now, so the caller can finish closing.
+                gone = self._flag_instance(operation, reservation_db) in {"absent", "replaced"}
+                return {**result, "released": True, "already_released": True, "proof": operation.get("resolution"),
+                        "removed": gone}
             if self.resolve_flag_operation(vmid, reservation_db) is None:
                 done = _flag_operation_rows(self.settings.reservation_db, "operation_id=?", (operation["operation_id"],))
                 return {**result, "released": True, "proof": done[0]["resolution"] if done else None}

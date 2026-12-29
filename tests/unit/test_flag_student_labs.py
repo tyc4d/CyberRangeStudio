@@ -249,8 +249,7 @@ def test_starting_again_while_ready_proves_the_flag_again(farm):
     settle()
     assert len(farm.fences) == 2                                # the first plant and exactly one re-check
     assert provisioning.list_live()[0]["flag"]["state"] == "failed"
-    # For the student it stays closed until "planted" is positively recorded again.
-    assert store_auth.exercise_score(alice, SCN)["flag_state"] == "unknown"
+    assert store_auth.exercise_score(alice, SCN)["flag_state"] == "failed"      # closed until planted again
     with pytest.raises(store_auth.FlagNotReady):
         store_auth.submit_flag(alice, SCN, flag)
 
@@ -411,3 +410,76 @@ def test_kali_ports_come_from_the_scenario_version_of_the_snapshot(farm):
     store.update(SCN, later, note="edit")
     assert [p["port"] for p in provisioning._target_ports(SCN, COMPOSE, snapshot)] == [80]
     assert [p["port"] for p in provisioning._target_ports(SCN, COMPOSE)] == [443]
+
+
+# ----------------------------------------------------------------------------- fourth review
+
+def test_a_stale_flag_does_not_score_after_a_failed_void_write_and_an_api_restart(farm, monkeypatch):
+    """Critical 1 through the lab service: the containers restarted, the student asks for the lab again,
+    the row update that voids the old read-back fails, the re-check has not run, and the API restarts."""
+    import importlib
+    import sqlite3
+    from app.flags import rounds as flag_rounds
+    alice = student("alice")
+    lab = start(alice)
+    flag = flag_in(farm, lab["vmid"])
+    farm.guests[lab["vmid"]].files.clear()
+    real = flag_rounds.set_state
+    monkeypatch.setattr(flag_rounds, "set_state",
+                        lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+    with provisioning._BACKEND_LOCK:                            # the background re-check cannot run yet
+        assert provisioning.start_lab(alice)["state"] == "ready"
+        monkeypatch.setattr(flag_rounds, "set_state", real)
+        assert flag_rounds.get(lab["flag"]["round_id"])["state"] == "planted"      # the row was never updated
+        for moment in ("same process", "after a restart"):
+            with pytest.raises(store_auth.FlagNotReady):
+                store_auth.submit_flag(alice, SCN, flag)
+            assert store_auth.exercise_score(alice, SCN)["flag_state"] == "unknown", moment
+            importlib.reload(flag_rounds)                       # a new API process: nothing kept in memory
+    settle()
+
+
+def test_a_re_check_does_not_start_when_the_void_cannot_be_written_at_all(farm, monkeypatch):
+    from app.flags import rounds as flag_rounds
+    alice = student("alice")
+    lab = start(alice)
+    fences = len(farm.fences)
+    monkeypatch.setattr(flag_rounds, "mark_void", lambda lab_id: (_ for _ in ()).throw(OSError("no space left")))
+    assert provisioning.start_lab(alice)["state"] == "ready"
+    settle()
+    assert len(farm.fences) == fences and farm.guests[lab["vmid"]].planted      # the lab was not touched
+
+
+def test_closing_a_removed_instance_never_stops_a_newer_lab_at_the_same_vmid(farm):
+    """Critical 2: the lab to close is named by the removed instance's own lab id, not found by VMID."""
+    alice = student("alice")
+    lab = start(alice)
+    assert provisioning.instance_removed("the-lab-that-was-removed", lab["vmid"]) is None
+    assert state(alice) == "ready"
+    assert provisioning.instance_removed(lab["lab_id"], lab["vmid"] + 1) is None and state(alice) == "ready"
+    assert provisioning.instance_removed(lab["lab_id"], lab["vmid"]) == lab["lab_id"]
+    assert provisioning.instance_removed(lab["lab_id"], lab["vmid"]) in (lab["lab_id"], None)      # again: harmless
+    settle()
+    assert state(alice) == "none"
+
+
+def test_a_cleanup_error_in_plain_words_does_not_name_the_flag_host(farm):
+    """High 4: "the flag is on web" in a teardown error of this lab."""
+    alice = student("alice")
+    lab = start(alice)
+    real_down = FlagFarm.down
+
+    def leaking_down(self, scenario_id, *, vmid, host_id):
+        self.calls.append(("down", scenario_id, host_id, vmid))
+        raise ProxmoxBackendError("guest said: the flag is on web in that file")
+
+    FlagFarm.down = leaking_down
+    try:
+        provisioning.stop_lab(alice)
+        settle()
+    finally:
+        FlagFarm.down = real_down
+    (live,) = provisioning.list_live()
+    assert live["state"] == "teardown_failed" and "guest said" in live["error"] and "on web" not in live["error"]
+    operational = (farm.tmp / "labs.db").read_bytes() + (farm.tmp / "deployments.db").read_bytes()
+    assert b"on web" not in operational and "on web" not in json.dumps(manager.records(SCN))

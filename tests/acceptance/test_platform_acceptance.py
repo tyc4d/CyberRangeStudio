@@ -409,7 +409,8 @@ def test_operator_recovers_a_lab_that_an_unfinished_flag_command_blocks(platform
     assert [(e["action"], e["result"]) for e in rounds.audit_log()] == [
         ("list_flag_operations", "listed:1"), ("operator_denied", "denied"), ("operator_denied", "denied"),
         ("recover_flag_operation", "intent"), ("recover_flag_operation", "refused:no_proof"),
-        ("recover_flag_operation", "intent"), ("recover_flag_operation", "released:own_vm_destroyed"),
+        ("recover_flag_operation", "intent"),
+        ("recover_flag_operation", "released:own_vm_destroyed:records_closed"),
         ("retry_lab_cleanup", "intent"), ("retry_lab_cleanup", "refused"),
         ("list_flag_operations", "listed:0")]
     flags = [value for guest in farm.guests.values() for value in guest.planted]

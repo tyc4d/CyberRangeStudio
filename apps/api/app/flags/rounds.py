@@ -9,11 +9,13 @@ derived on demand from the round's key id and its server-owned identity.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import secrets
 import sqlite3
-import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from app import store_auth
@@ -21,25 +23,52 @@ from app.flags import keys
 
 STATES = ("planned", "planting", "planted", "failed", "unsupported", "unknown")
 _BOOT = secrets.token_hex(8)
-# Labs whose read-back was declared void in this process. Kept in memory on purpose: it holds also when
-# the database write of that fact failed. Only a recorded "planted" lifts it.
-_SCORING_CLOSED: set[str] = set()
-_SCORING_GUARD = threading.Lock()
 
 
-def close_scoring(lab_id: str) -> None:
-    with _SCORING_GUARD:
-        _SCORING_CLOSED.add(lab_id)
+def _void_marker(lab_id: str) -> Path:
+    # Beside the auth database, one empty file per lab; the name is a digest, so any lab id is a safe name.
+    return Path(store_auth._DB).parent / "flag-void" / hashlib.sha256(lab_id.encode()).hexdigest()
 
 
-def scoring_closed(lab_id: str) -> bool:
-    with _SCORING_GUARD:
-        return lab_id in _SCORING_CLOSED
+def mark_void(lab_id: str) -> None:
+    """Durably declare the lab's read-back void, independent of the database. Raises OSError when even this
+    cannot be written: then the caller must not go on.
+
+    The marker is written BEFORE anything is done to the lab and before the round's row is changed, so a
+    database error or an API restart afterwards finds the lab already non-scoring. Only a ``planted`` that
+    was really written for the operation that holds the round removes it."""
+    marker = _void_marker(lab_id)
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    directory = os.open(marker.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def is_void(lab_id: str) -> bool:
+    """True while the lab's read-back is declared void. If that cannot be read, it counts as void."""
+    try:
+        return _void_marker(lab_id).exists()
+    except OSError:
+        return True
+
+
+def _clear_void(lab_id: str) -> None:
+    _void_marker(lab_id).unlink(missing_ok=True)
 
 
 def _effective_state(row: sqlite3.Row | dict[str, Any]) -> str:
-    """A write that an earlier API process started and never finished has an unknown result."""
+    """A write that an earlier API process started and never finished has an unknown result, and so has a
+    round whose read-back was declared void (whatever its row still says)."""
     if row["state"] == "planting" and row["boot"] != _BOOT:
+        return "unknown"
+    if row["state"] == "planted" and is_void(row["lab_id"]):
         return "unknown"
     return row["state"]
 
@@ -124,23 +153,27 @@ def set_state(round_id: str, state: str, *, error_code: str | None = None, opera
     state clears the verification, so a stale ``planted`` can never survive a restart of the lab.
 
     ``operation_id`` claims the round for a new operation. ``expect_operation`` records a result only if
-    that operation still holds the round: an older operation's late result changes nothing."""
+    that operation still holds the round: an older operation's late result changes nothing. The returned
+    view says whether this call changed the row (``applied``). The lab's void marker is removed only by a
+    ``planted`` that was applied; a call that changed nothing never opens scoring."""
     if state not in STATES:
         raise ValueError(f"unknown flag state {state!r}")
     now = time.time()
     verified = state == "planted"
     with store_auth._LOCK, _connection() as c:
-        c.execute("UPDATE flag_rounds SET state=?, placement_verified=?, verified_at=?, error_code=?, "
-                  "operation_id=COALESCE(?, operation_id), boot=?, plant_count=plant_count+?, updated_at=?, "
-                  "container_id=? WHERE round_id=? AND (? IS NULL OR operation_id IS ?) AND ended_at IS NULL",
-                  (state, int(verified), now if verified else None, error_code, operation_id, _BOOT,
-                   int(count_attempt), now, container_id if verified else None, round_id,
-                   expect_operation, expect_operation))
+        applied = c.execute(
+            "UPDATE flag_rounds SET state=?, placement_verified=?, verified_at=?, error_code=?, "
+            "operation_id=COALESCE(?, operation_id), boot=?, plant_count=plant_count+?, updated_at=?, "
+            "container_id=? WHERE round_id=? AND (? IS NULL OR operation_id IS ?) AND ended_at IS NULL",
+            (state, int(verified), now if verified else None, error_code, operation_id, _BOOT,
+             int(count_attempt), now, container_id if verified else None, round_id,
+             expect_operation, expect_operation)).rowcount == 1
         row = c.execute("SELECT * FROM flag_rounds WHERE round_id=?", (round_id,)).fetchone()
-    if row is not None and row["state"] == "planted" and row["placement_verified"]:
-        with _SCORING_GUARD:                      # positively planted and recorded: scoring may open again
-            _SCORING_CLOSED.discard(row["lab_id"])
-    return view(row)
+    if applied and verified and expect_operation is not None:
+        # This very call wrote "planted" for the operation that holds the round: the lab is proven again.
+        _clear_void(row["lab_id"])
+    result = view(row)
+    return None if result is None else {**result, "applied": applied}
 
 
 def end_lab(lab_id: str) -> None:
@@ -153,16 +186,22 @@ def end_lab(lab_id: str) -> None:
                   "WHERE lab_id=? AND ended_at IS NULL", (now, now, lab_id))
 
 
-def end_instance(vmid: int, generation_id: str | None) -> list[str]:
-    """The VM instance is gone (an operator recovery removed it): end every round that was planted in it.
-    Returns the lab ids of those rounds."""
+def end_instance(vmid: int, generation_id: str | None) -> list[dict[str, Any]]:
+    """The VM instance (VMID AND reservation generation) is gone: end every round that was planted in it.
+
+    Returns those rounds (lab id, owner), also the ones that were ended before, so that a caller that was
+    interrupted can finish closing what belongs to them. A newer VM at the same VMID has another
+    generation and is never matched."""
+    if not generation_id:
+        return []
     with store_auth._LOCK, _connection() as c:
-        labs = [row["lab_id"] for row in c.execute(
-            "SELECT lab_id FROM flag_rounds WHERE vmid=? AND generation_id IS ? AND ended_at IS NULL",
-            (vmid, generation_id)).fetchall()]
-    for lab_id in labs:
-        end_lab(lab_id)
-    return labs
+        rows = [dict(row) for row in c.execute(
+            "SELECT lab_id, owner_kind, owner_id, scenario_id, ended_at FROM flag_rounds "
+            "WHERE vmid=? AND generation_id=?", (vmid, generation_id)).fetchall()]
+    for row in rows:
+        if row["ended_at"] is None:
+            end_lab(row["lab_id"])
+    return rows
 
 
 def get(round_id: str) -> dict[str, Any] | None:
@@ -209,10 +248,10 @@ def eligibility(row: dict[str, Any] | None, student_id: int, exercise_revision: 
     """
     if row is None or row["exercise_revision"] != exercise_revision or row["ended_at"] is not None:
         return "planned"
-    if scoring_closed(row["lab_id"]):
-        return "unknown"                  # declared void here; no score until "planted" is recorded again
     if row["state"] != "planted" or not row["placement_verified"]:
         return row["state"] if row["state"] != "planted" else "unknown"
+    if is_void(row["lab_id"]):
+        return "unknown"                  # declared void (durably); no score until "planted" is written again
     return "planted" if live_lab_id(student_id) == row["lab_id"] else "planned"
 
 
@@ -278,7 +317,7 @@ def reveal(round_id: str, *, actor_id: int) -> str | None:
     # not one a newer round replaced, not one planted before the flag source was changed.
     exercise = store_auth.get_exercise(row["scenario_id"]) if row is not None else None
     if (row is not None and _effective_state(row) == "planted" and row["placement_verified"]
-            and not scoring_closed(row["lab_id"])
+            and not is_void(row["lab_id"])
             and row["ended_at"] is None and row["superseded_at"] is None and exercise is not None
             and exercise["flag_source"] == store_auth.PLANTED and exercise["revision"] == row["exercise_revision"]):
         try:

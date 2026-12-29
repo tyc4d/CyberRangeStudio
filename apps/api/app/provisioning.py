@@ -51,7 +51,7 @@ from typing import Any, Callable
 import yaml
 
 from app import config, store, store_auth
-from app.flags.scrub import scrub_text
+from app.flags.scrub import placement_context, scrub_text
 
 log = logging.getLogger(__name__)
 
@@ -228,8 +228,13 @@ def _row(lab_id: str) -> dict[str, Any] | None:
 
 
 def _update(lab_id: str, **fields: Any) -> None:
-    # Whatever text is kept with a lab (a backend error, a cleanup error) never holds a flag or its place.
-    fields = {key: scrub_text(value) if isinstance(value, str) else value for key, value in fields.items()}
+    # Whatever text is kept with a lab (a backend error, a cleanup error) never holds a flag or its place,
+    # in a pattern or in plain words: the lab's own scenario says which words name the place.
+    if any(isinstance(value, str) for value in fields.values()):
+        with _Txn() as c:
+            known = c.execute("SELECT scenario_id FROM student_labs WHERE lab_id=?", (lab_id,)).fetchone()
+        with placement_context(known["scenario_id"] if known else None):
+            fields = {key: scrub_text(value) if isinstance(value, str) else value for key, value in fields.items()}
     fields["updated_at"] = time.time()
     cols = ", ".join(f"{k}=?" for k in fields)
     with _Txn() as c:
@@ -713,6 +718,12 @@ def _error_code(outcome: dict[str, Any]) -> str:
 
 
 def _provision(lab_id: str) -> None:
+    known = _row(lab_id)
+    with placement_context(known["scenario_id"] if known else None):
+        _provision_in_context(lab_id)
+
+
+def _provision_in_context(lab_id: str) -> None:
     row = _row(lab_id)
     if row is None or row["state"] != "provisioning":
         return
@@ -870,14 +881,25 @@ def _schedule_recheck(lab_id: str) -> None:
         _RECHECKS.add(lab_id)
     try:
         from app.flags import planter
-        # Scoring for this lab is closed in memory first; that holds also when the write below fails.
+        # Durably void first. If even that cannot be written, the re-check does not start: the lab is not
+        # touched while its old read-back still counts.
         planter.invalidate(lab_id, planter.E_RECHECK)
     except Exception as exc:
-        log.warning("lab %s flag could not be voided for a re-check: %s", lab_id, type(exc).__name__)
+        log.warning("lab %s flag could not be voided for a re-check, which was not started: %s", lab_id,
+                    type(exc).__name__)
+        with _FUTURES_LOCK:
+            _RECHECKS.discard(lab_id)
+        return
     _dispatch(_recheck_flag, lab_id)
 
 
 def _recheck_flag(lab_id: str) -> None:
+    known = _row(lab_id)
+    with placement_context(known["scenario_id"] if known else None):
+        _recheck_flag_in_context(lab_id)
+
+
+def _recheck_flag_in_context(lab_id: str) -> None:
     """Plant and read back again in a lab that is already ready, from what its round recorded."""
     try:
         from app.flags import planter
@@ -894,16 +916,22 @@ def _recheck_flag(lab_id: str) -> None:
             _RECHECKS.discard(lab_id)
 
 
-def instance_removed(vmid: int) -> str | None:
-    """An operator recovery removed the VM (for a kali-lab: both VMs) of a live student lab. Bring the lab's
+def instance_removed(lab_id: str, vmid: int) -> str | None:
+    """An operator recovery removed the VM (for a kali-lab: both VMs) of this student lab. Bring the lab's
     own record in line: stop it, or give its exhausted teardown a new start. The ordinary teardown then finds
-    nothing left and closes the lab. Returns the lab id, or None when no live lab used that VM."""
+    nothing left and closes the lab.
+
+    The lab is named by its id, taken from the flag round of the removed VM instance (VMID and reservation
+    generation); the VMID is only checked against it. A newer lab at the same VMID is another lab id and is
+    never touched. Safe to call again. Returns the lab id, or None when that lab is not live any more."""
     live = ",".join("?" * len(LIVE_STATES))
     with _Txn() as c:
-        row = c.execute(f"SELECT * FROM student_labs WHERE (vmid=? OR target_vmid=?) AND state IN ({live})",
-                        (vmid, vmid, *LIVE_STATES)).fetchone()
+        row = c.execute(f"SELECT * FROM student_labs WHERE lab_id=? AND (vmid=? OR target_vmid=?) "
+                        f"AND state IN ({live})", (lab_id, vmid, vmid, *LIVE_STATES)).fetchone()
     if row is None:
         return None
+    if row["state"] == "stopping":
+        return row["lab_id"]              # its teardown is already on its way
     if row["state"] == "teardown_failed":
         retry_cleanup(row["lab_id"])
     else:
@@ -1006,6 +1034,12 @@ def _teardown(lab_id: str) -> None:
 
 
 def _teardown_once(lab_id: str) -> None:
+    known = _row(lab_id)
+    with placement_context(known["scenario_id"] if known else None):
+        _teardown_once_in_context(lab_id)
+
+
+def _teardown_once_in_context(lab_id: str) -> None:
     row = _row(lab_id)
     if row is None or row["state"] not in {"stopping", "teardown_failed"}:
         return

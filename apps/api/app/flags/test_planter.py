@@ -212,7 +212,8 @@ def context(transport, *, lab_id="lab-a", student=1, **changes):
 
 def everything_stored(tmp_path):
     """Every byte the platform keeps on disk, except the key file."""
-    return b"\n".join(path.read_bytes() for path in sorted(tmp_path.iterdir()) if path.name != "flag-keys.json")
+    return b"\n".join(path.read_bytes() for path in sorted(tmp_path.rglob("*"))
+                      if path.is_file() and path.name != "flag-keys.json")
 
 
 # ----------------------------------------------------------------------------- the happy path
@@ -774,9 +775,18 @@ def test_diagnostic_text_never_keeps_a_flag_or_where_it_is():
 
 
 
-def test_a_void_that_cannot_be_written_still_closes_scoring(scenario, monkeypatch):
-    """High 3: the lab's flag is gone, the "void" cannot be written to the database, and the re-check has
-    not run yet. Fail closed: nothing scores until "planted" is positively recorded again."""
+def restart_api(monkeypatch):
+    """What an API restart does to this module's state: a new process, nothing kept in memory."""
+    import importlib
+    live = rounds.live_lab_id
+    importlib.reload(rounds)
+    monkeypatch.setattr(rounds, "live_lab_id", live)
+
+
+def test_a_void_survives_a_failed_row_update_and_an_api_restart(scenario, monkeypatch):
+    """Fourth review, critical 1: the lab's flag is gone, the row update that voids the read-back fails
+    with a database error, and then the API restarts. The round's row still says "planted"; the old flag
+    must not score, before or after the restart, until a plant writes "planted" again."""
     transport = FakeTransport()
     assert plant(context(transport))["state"] == "planted"
     (flag,) = transport.guest.planted
@@ -784,15 +794,19 @@ def test_a_void_that_cannot_be_written_still_closes_scoring(scenario, monkeypatc
 
     real = rounds.set_state
     monkeypatch.setattr(rounds, "set_state", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
-    with pytest.raises(sqlite3.OperationalError):
-        planter.invalidate("lab-a", planter.E_RECHECK)
+    planter.invalidate("lab-a", planter.E_RECHECK)             # the void itself is durable; no error to hide
     monkeypatch.setattr(rounds, "set_state", real)
-    assert rounds.get(rounds.for_lab("lab-a")["round_id"])["state"] == "planted"      # the database still says so
-    with pytest.raises(store_auth.FlagNotReady) as refused:
-        store_auth.submit_flag(1, SCN, flag)
-    assert refused.value.flag_state == "unknown"
-    assert store_auth.exercise_score(1, SCN)["flag_state"] == "unknown"
-    assert rounds.reveal(rounds.for_lab("lab-a")["round_id"], actor_id=9) is None
+    round_id = rounds.for_lab("lab-a")["round_id"]
+    assert rounds.get(round_id)["state"] == "planted" and rounds.get(round_id)["placement_verified"] == 1
+
+    for moment in ("same process", "after a restart"):
+        with pytest.raises(store_auth.FlagNotReady) as refused:
+            store_auth.submit_flag(1, SCN, flag)
+        assert refused.value.flag_state == "unknown", moment
+        assert store_auth.exercise_score(1, SCN)["flag_state"] == "unknown"
+        assert rounds.for_lab("lab-a")["state"] == "unknown" and rounds.for_lab("lab-a")["placement_verified"] is False
+        assert rounds.reveal(round_id, actor_id=9) is None
+        restart_api(monkeypatch)
 
     transport.guest.fault = "lost"                            # a re-check that does not prove the flag: still closed
     assert planter.replant_lab("lab-a", transport=transport)["state"] == "failed"
@@ -801,6 +815,50 @@ def test_a_void_that_cannot_be_written_still_closes_scoring(scenario, monkeypatc
     transport.guest.fault = None
     assert planter.replant_lab("lab-a", transport=transport)["state"] == "planted"
     assert store_auth.submit_flag(1, SCN, flag)["correct"] is True
+
+
+def test_a_result_that_did_not_change_the_row_never_opens_scoring(scenario, monkeypatch):
+    """Fourth review, high 3: a late "planted" with an operation token that no longer holds the round.
+    The SQL changes nothing, so nothing is opened."""
+    transport = FakeTransport()
+    assert plant(context(transport))["state"] == "planted"
+    (flag,) = transport.guest.planted
+    round_id = rounds.for_lab("lab-a")["round_id"]
+    transport.guest.files.clear()
+    planter.invalidate("lab-a", planter.E_RECHECK)
+
+    stale = rounds.set_state(round_id, "planted", expect_operation="an-older-operation")
+    assert stale["applied"] is False and stale["state"] == "unknown" and rounds.is_void("lab-a")
+    unbound = rounds.set_state(round_id, "planted")           # "planted" without naming the operation that proved it
+    assert unbound["applied"] is True and rounds.is_void("lab-a") and unbound["state"] == "unknown"
+    restart_api(monkeypatch)
+    with pytest.raises(store_auth.FlagNotReady):
+        store_auth.submit_flag(1, SCN, flag)
+    assert planter.replant_lab("lab-a", transport=transport)["state"] == "planted" and not rounds.is_void("lab-a")
+    assert store_auth.submit_flag(1, SCN, flag)["correct"] is True
+
+
+def test_no_void_no_start(scenario, monkeypatch):
+    """The void cannot be written at all (database and marker): the lab is not touched, and a plant that
+    cannot durably close scoring first does not send anything either."""
+    transport = FakeTransport()
+    assert plant(context(transport))["state"] == "planted"
+    sessions = len(transport.sessions)
+    monkeypatch.setattr(rounds, "mark_void", lambda lab_id: (_ for _ in ()).throw(OSError("read-only file system")))
+    with pytest.raises(OSError):
+        planter.invalidate("lab-a", planter.E_RECHECK)
+    again = planter.replant_lab("lab-a", transport=transport)
+    assert again["state"] != "planted" and again["placement_verified"] is False
+    assert len(transport.sessions) == sessions                 # nothing was sent to the lab
+
+
+def test_the_void_marker_is_private_and_unreadable_counts_as_void(scenario, tmp_path, monkeypatch):
+    planter.invalidate("lab/../a b", planter.E_RECHECK)        # any lab id is a safe file name
+    (marker,) = (tmp_path / "flag-void").iterdir()
+    assert re.fullmatch(r"[0-9a-f]{64}", marker.name) and marker.stat().st_mode & 0o777 == 0o600
+    assert rounds.is_void("lab/../a b") and not rounds.is_void("lab-other")
+    monkeypatch.setattr(rounds, "_void_marker", lambda lab_id: (_ for _ in ()).throw(OSError("io")))
+    assert rounds.is_void("lab-other")
 
 
 def test_a_write_that_a_signal_ended_or_whose_reply_contradicts_itself_is_not_planted(scenario):

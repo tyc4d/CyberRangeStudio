@@ -82,7 +82,7 @@ def submit(client, value):
 
 
 def stored_bytes(tmp):
-    return b"\n".join(p.read_bytes() for p in sorted(tmp.iterdir()) if p.name != "flag-keys.json")
+    return b"\n".join(p.read_bytes() for p in sorted(tmp.rglob("*")) if p.is_file() and p.name != "flag-keys.json")
 
 
 # ----------------------------------------------------------------------------- exercise definition

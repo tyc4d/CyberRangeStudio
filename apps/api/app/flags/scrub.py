@@ -7,6 +7,8 @@ message. Guest stdout that the planter compares for the read-back is NOT passed 
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import re
 from typing import Any
 
@@ -26,8 +28,54 @@ PLACEMENT = re.compile(
 PLACE_MASK = "[FLAG LOCATION REDACTED]"
 
 
+# Words that name where the flag of the scenario at hand is (its placement host, above all). Patterns cannot
+# know them; the operation that handles the scenario sets them for its own thread, and every text that is
+# scrubbed in that operation (records, journals, progress, errors) loses them.
+_TERMS: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("flag_place_terms", default=())
+
+
+def place_terms(scenario_id: str) -> tuple[str, ...]:
+    """The host ids (and tables) the scenario's flag placement names: in its plan now, and in every lab round."""
+    terms: set[str] = set()
+    try:
+        from app import store, store_auth
+        plan = (store.get(scenario_id) or {}).get("environment_plan") or {}
+        for objective in plan.get("objectives") or []:
+            placement = objective.get("flag_placement") if isinstance(objective, dict) else None
+            if isinstance(placement, dict):
+                terms.update(str(placement[key]) for key in ("host", "table") if placement.get(key))
+                if objective.get("target_host"):
+                    terms.add(str(objective["target_host"]))
+        with store_auth._LOCK, store_auth._conn() as c:
+            for (raw,) in c.execute("SELECT placement_json FROM flag_rounds WHERE scenario_id=? "
+                                    "AND placement_json IS NOT NULL", (scenario_id,)).fetchall():
+                import json
+                placement = json.loads(raw)
+                terms.update(str(placement[key]) for key in ("host", "table") if placement.get(key))
+    except Exception:
+        pass                    # the fixed patterns still apply
+    return tuple(sorted(term for term in terms if term))
+
+
+@contextlib.contextmanager
+def placement_context(scenario_id: str | None):
+    """Everything scrubbed inside this block also loses the names of this scenario's flag place."""
+    token = _TERMS.set(place_terms(scenario_id) if scenario_id else ())
+    try:
+        yield
+    finally:
+        _TERMS.reset(token)
+
+
 def scrub_text(value: str) -> str:
-    return PLACEMENT.sub(PLACE_MASK, PLATFORM_FLAG.sub(MASK, value))
+    cleaned = PLACEMENT.sub(PLACE_MASK, PLATFORM_FLAG.sub(MASK, value))
+    terms = _TERMS.get()
+    # Only free text: a value that is one bare identifier (a service name in a structured field) is data
+    # the pages need, not a sentence about the flag.
+    if terms and re.search(r"\s", cleaned):
+        for term in terms:
+            cleaned = re.sub(rf"(?<![A-Za-z0-9_.-]){re.escape(term)}(?![A-Za-z0-9_-])", PLACE_MASK, cleaned)
+    return cleaned
 
 
 def scrub(value: Any) -> Any:

@@ -1103,7 +1103,8 @@ def test_an_old_operation_never_removes_a_new_worker_that_reuses_its_vmid(pve, m
     old = proxmox._flag_operation_rows(pve.settings.reservation_db, "operation_id=?", (op_id,))[0]
     assert (old["state"], old["resolution"]) == ("done", "own_vm_replaced")
     again = pve.recover_flag_operation(op_id, destroy=True)   # the operator repeats the old recovery
-    assert again == {"found": False, "released": False}
+    assert (again["already_released"], again["proof"]) == (True, "own_vm_replaced")
+    assert again["generation_id"] == half["generation_id"]    # it still speaks of the OLD instance only
     assert pve._shutdown_and_destroy_owned.call_count == 1    # nothing more was removed
     with _placement_lock(pve.settings.reservation_db) as db:
         assert _reservation(db, VMID)["generation_id"] == new_generation      # the new worker and its reservation stay
@@ -1164,7 +1165,8 @@ def test_the_instructor_deployment_and_round_are_closed_after_an_operator_remova
     op_id = _active_flag_operation(pve.settings.reservation_db, VMID)["operation_id"]
     done = pve.recover_flag_operation(op_id, destroy=True)
     assert (done["released"], done["removed"]) == (True, True)
-    assert rounds.end_instance(done["vmid"], done["generation_id"]) == [first["deployment_record"]["details"]["flag_lab_id"]]
+    assert [row["lab_id"] for row in rounds.end_instance(done["vmid"], done["generation_id"])] == [
+        first["deployment_record"]["details"]["flag_lab_id"]]
     manager.flag_instance_removed(SCENARIO, vmid=done["vmid"], host_id=done["host_id"],
                                   generation_id=done["generation_id"])
     assert manager._active_proxmox_deployment(SCENARIO) is None
@@ -1222,3 +1224,94 @@ def test_an_operator_retry_while_the_old_operation_is_still_listed_does_not_touc
     refused = pve.recover_flag_operation(op_id, destroy=True)
     assert (refused["released"], refused["removed"], refused["reason"]) == (False, False, "not_the_operations_vm")
     pve._shutdown_and_destroy_owned.assert_not_called()
+
+
+# ----------------------------------------------------------------------------- fourth review
+
+def test_a_recovery_that_was_interrupted_after_the_removal_is_finished_by_asking_again(pve, tmp_path, monkeypatch):
+    """Critical 2: the backend removed the worker and released the operation; the API died before the
+    route closed the round and the deployment. The same request, sent again, finds the operation's own VM
+    provably gone and finishes the closing. It is safe to send it any number of times."""
+    from fastapi.testclient import TestClient
+    from app import main, net_guard, provisioning
+    monkeypatch.setattr(net_guard, "source_allowed", lambda host: True)
+    monkeypatch.setattr(provisioning, "_DB", tmp_path / "labs.db")
+    store_auth.create_user("teach", "pw", "instructor")
+    token = store_auth.create_session(store_auth.get_user_by_username("teach")["id"])["token"]
+    teach = TestClient(main.app, headers={"Authorization": f"Bearer {token}"})
+    provisioning.set_backend_factory(lambda: pve)
+    try:
+        pve.hang = True
+        first = manager.do_up(SCENARIO)
+        op_id = _active_flag_operation(pve.settings.reservation_db, VMID)["operation_id"]
+        interrupted = pve.recover_flag_operation(op_id, destroy=True)      # ... and here the API process dies
+        assert (interrupted["released"], interrupted["removed"]) == (True, True)
+        assert manager._active_proxmox_deployment(SCENARIO) is not None    # the leftovers of the interruption
+        assert rounds.get(first["flag"]["round_id"])["ended_at"] is None
+        assert pve.unresolved_flag_operations() == []
+
+        url = f"/api/instructor/flag-operations/{op_id}/recover"
+        for attempt in range(2):                              # after the restart: the same request, twice
+            answer = teach.post(url, json={"destroy": True})
+            assert answer.status_code == 200, answer.text
+            assert answer.json() == {"operation_id": op_id, "released": True, "proof": "own_vm_destroyed",
+                                     "removed": True}
+            assert manager._active_proxmox_deployment(SCENARIO) is None
+            assert rounds.get(first["flag"]["round_id"])["ended_at"] is not None
+        assert pve._shutdown_and_destroy_owned.call_count == 1             # the VM was removed once, not again
+        assert [e["result"] for e in rounds.audit_log() if e["result"] != "intent"] == [
+            "already_released:own_vm_destroyed:records_closed"] * 2
+        down_records = [r for r in manager.records(SCENARIO) if r["action"] == "down"]
+        assert len(down_records) == 1                         # closing twice wrote the deployment's end once
+
+        pve.recover_down = Mock(return_value={"found": False, "ok": True, "state": "not_found"})
+        assert manager.do_down(SCENARIO)["ok"] is True
+        pve.guest.files.clear()
+        second = manager.do_up(SCENARIO)                      # a new worker at the same VMID
+        assert second["flag"]["state"] == "planted"
+        # Asking about the OLD operation once more does not stop the new deployment or end its round.
+        assert teach.post(url, json={"destroy": True}).status_code == 200
+        assert manager._active_proxmox_deployment(SCENARIO) is not None
+        assert rounds.get(second["flag"]["round_id"])["ended_at"] is None
+        assert pve._shutdown_and_destroy_owned.call_count == 1
+    finally:
+        provisioning.set_backend_factory(None)
+
+
+def test_an_operation_released_on_proof_alone_closes_nothing_when_asked_again(lab, tmp_path, monkeypatch):
+    """A released operation whose VM is still there (the command was proven finished) is not a removal."""
+    backend, farm, result, operation = hung_lab(lab, tmp_path, monkeypatch)
+    farm.hung.clear()
+    farm.alive.clear()
+    assert backend.recover_flag_operation(operation["operation_id"])["proof"] == "process_exited_and_no_marker"
+    again = backend.recover_flag_operation(operation["operation_id"], destroy=True)
+    assert (again["already_released"], again["removed"]) == (True, False)
+    assert lab_is_untouched(backend, farm, result)
+
+
+def test_free_text_that_names_the_flag_host_is_not_kept_for_this_scenario(pve):
+    """High 4, the review's sentence: "flag is on web". No pattern can know that "web" is the place; the
+    scenario's own placement does. Structured fields keep the service name: pages need it."""
+    manager.do_up(SCENARIO)                                   # its placement and its round name host "web"
+    sentence = "teardown failed: flag is on web, see the file there"
+    saved = manager.record(SCENARIO, "down", "failed", {"stderr": sentence, "service": "web",
+                                                        "containers": [{"name": "cr-demo-x-web", "service": "web"}]})
+    assert saved["details"]["stderr"] == "teardown failed: flag is on [FLAG LOCATION REDACTED], see the file there"
+    assert saved["details"]["service"] == "web" and saved["details"]["containers"][0]["name"] == "cr-demo-x-web"
+    assert "on web" not in json.dumps(manager.records(SCENARIO))
+
+    pve.recover_down = Mock(return_value={"found": True, "ok": False, "state": "uncertain", "error": sentence})
+    down = manager.do_down(SCENARIO)
+    assert "on web" not in json.dumps(down) + json.dumps(manager.records(SCENARIO))
+
+    with events.run(SCENARIO, "up", "proxmox") as finish:
+        events.close(False, sentence)
+        finish({"ok": False, "state": "failed", "error": sentence})
+    assert "on web" not in json.dumps([run.events for run in events._runs[SCENARIO]])
+
+    from app.flags.scrub import placement_context
+    with placement_context(SCENARIO):                         # the PVE journal and PVE errors of this operation
+        assert "on web" not in pve_client.redact(f"HTTP 500: {sentence}")
+    assert "on web" in pve_client.redact(f"HTTP 500: {sentence}")          # elsewhere "web" is an ordinary word
+    with placement_context("some-other-scenario"):
+        assert "on web" in pve_client.redact(sentence)
