@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -386,6 +387,52 @@ def _active_probe_operations_for_scenario(connection: sqlite3.Connection,
              "vmid": int(row[3]), "service_id": row[4], "state": row[5], "job_id": row[6],
              "generation_id": row[7]}
             for row in rows]
+
+
+_FLAG_OPERATION_ACTIVE = ("running", "uncertain")
+FLAG_GUEST_KILL_GRACE = 5        # seconds between TERM and KILL of a flag command inside the guest
+_FLAG_OPERATION_MARGIN = 30      # seconds past the guest-side hard stop before "no pid" counts as finished
+
+
+class FlagOperationUnresolved(ProxmoxBackendError):
+    """An earlier flag command on this VM may still be running in the guest."""
+
+
+def _flag_operations(database_path: str) -> sqlite3.Connection:
+    """Durable record of flag commands sent to a guest, in its own file beside the reservation database.
+
+    A row is ``running`` from just before a command is sent until its session ends cleanly, and
+    ``uncertain`` when a command did not return (timeout, lost connection, API crash). While a VM has
+    such a row, reset, teardown and a new flag session are refused until the guest process is proven
+    finished. Writes autocommit and never touch the placement lock's transaction.
+    """
+    connection = sqlite3.connect(str(database_path) + ".flagops", timeout=30, isolation_level=None)
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS pve_flag_operations ("
+        "operation_id TEXT PRIMARY KEY, scenario_id TEXT NOT NULL, host_id TEXT NOT NULL, vmid INTEGER NOT NULL, "
+        "generation_id TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','uncertain','done')), "
+        "pid INTEGER, deadline_at REAL, updated_at TEXT NOT NULL)")
+    return connection
+
+
+def _active_flag_operation(database_path: str, vmid: int) -> dict[str, Any] | None:
+    connection = _flag_operations(database_path)
+    try:
+        row = connection.execute(
+            "SELECT operation_id, state, pid, deadline_at, generation_id FROM pve_flag_operations "
+            "WHERE vmid=? AND state IN ('running','uncertain') ORDER BY updated_at LIMIT 1", (vmid,)).fetchone()
+    finally:
+        connection.close()
+    return ({"operation_id": row[0], "state": row[1], "pid": row[2], "deadline_at": row[3],
+             "generation_id": row[4]} if row else None)
+
+
+def _write_flag_operation(database_path: str, statement: str, arguments: tuple[Any, ...]) -> None:
+    connection = _flag_operations(database_path)
+    try:
+        connection.execute(statement, arguments)
+    finally:
+        connection.close()
 
 
 def _normalize_compose(document: str, scenario_id: str) -> tuple[str, dict[str, Any]]:
@@ -931,7 +978,9 @@ class ProxmoxBackend:
                     # Returned exactly once; never persisted by the backend.
                     "private_key": student_key.private_key})
             result.update(ok=True, state="running", compose_sha256=digest, isolation=isolation,
-                          containers=containers)
+                          containers=containers,
+                          # For the flag planter's explicit lab context. Callers must not persist it.
+                          creation_nonce=nonce)
             if reservation_written:
                 try:
                     _persist_reservation(reservation_db, scenario_id=scenario_id, host_id=host_id,
@@ -1098,6 +1147,8 @@ class ProxmoxBackend:
                 raise ProxmoxBackendError(
                     f"worker reset is blocked by {active_probe['state']} probe operation {active_probe['operation_id']}"
                 )
+            if self.resolve_flag_operation(vmid) is not None:
+                raise ProxmoxBackendError("worker reset is blocked by an unresolved flag operation")
             config = self._assert_owned(vmid, scenario_id, host_id)
             training_ip = self._training_reset_gate(reservation_db, config, vmid)
             if training_ip is None and any(re.fullmatch(r"net\d+", str(key)) and value for key, value in config.items()):
@@ -2308,6 +2359,9 @@ class ProxmoxBackend:
         if active_probe:
             return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
                     "error": "worker has an unresolved probe operation; reservation retained"}
+        if self.resolve_flag_operation(vmid) is not None:
+            return {"found": True, "ok": False, "state": "uncertain", "vmid": vmid,
+                    "error": "worker has an unresolved flag operation; reservation retained"}
         try:
             identity, source_metadata = _reservation_recovery_identity(held, scenario_id, host_id)
         except ProxmoxBackendError as exc:
@@ -2514,6 +2568,8 @@ class ProxmoxBackend:
             raise ProxmoxBackendError(
                 f"worker down is blocked by {active_probe['state']} probe operation {active_probe['operation_id']}"
             )
+        if self.resolve_flag_operation(vmid) is not None:
+            raise ProxmoxBackendError("worker down is blocked by an unresolved flag operation")
         identity, _ = _reservation_recovery_identity(held, scenario_id, host_id)
         expected_nonce = identity["creation_nonce"]
         if creation_nonce is not None and creation_nonce != expected_nonce:
@@ -2705,45 +2761,138 @@ class ProxmoxBackend:
             return self._guest_exec(vmid, command, scenario_id=scenario_id,
                                     host_id=host_id, timeout=timeout)
 
-    @contextmanager
-    def fenced_guest_session(self, scenario_id: str, *, vmid: int, host_id: str, generation_id: str,
-                             lab_host_id: str | None = None, lab_nonce: str | None = None):
-        """One placement lock for a whole write + read-back inside one service container.
+    def resolve_flag_operation(self, vmid: int) -> dict[str, Any] | None:
+        """None when no flag command can still be running in this VM; otherwise the unresolved operation.
 
-        Before anything runs this proves, for exactly the VM the caller pinned: the matching active durable
-        reservation and its generation, no probe operation in flight, live ownership, verified isolation and,
-        for a kali-lab, the active lab record, its nonce and that the VM is the lab's Target (never Kali).
-        The lock is held until the block ends, so a stop, reset or redeploy cannot run in between.
-        Yields ``run(service_id, argv, timeout)``, which only ever runs ``docker compose exec -T``.
+        An operation is finished when QGA reports its process exited. Without a recorded pid (the API died
+        between sending the command and learning its pid) it is finished once the guest-side hard stop
+        (``timeout -k``) is well past. Anything else stays unresolved: nothing is assumed.
+        """
+        operation = _active_flag_operation(self.settings.reservation_db, vmid)
+        if operation is None:
+            return None
+        finished = False
+        if isinstance(operation["pid"], int) and operation["pid"] > 0:
+            try:
+                status = _data(self.client.request(
+                    "GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/agent/exec-status",
+                    params={"pid": operation["pid"]}, purpose="check whether a flag command finished"))
+                finished = bool(isinstance(status, Mapping) and status.get("exited"))
+            except PveError:
+                finished = False
+        elif operation["state"] == "running" and operation["deadline_at"] is None:
+            finished = True          # the session opened but never sent a command
+        elif isinstance(operation["deadline_at"], (int, float)):
+            finished = time.time() > operation["deadline_at"] + _FLAG_OPERATION_MARGIN
+        if not finished:
+            return operation
+        _write_flag_operation(self.settings.reservation_db,
+                              "UPDATE pve_flag_operations SET state='done', updated_at=? WHERE operation_id=?",
+                              (datetime.now(timezone.utc).isoformat(), operation["operation_id"]))
+        return self.resolve_flag_operation(vmid)
+
+    @contextmanager
+    def fenced_guest_session(self, scenario_id: str, *, vmid: int, host_id: str, generation_id: str, role: str,
+                             nonce_sha256: str, compose_sha256: str, lab_host_id: str | None = None):
+        """One placement lock for a whole flag write + read-back inside one service container.
+
+        The caller pins the lab: VMID, role, reservation generation, the sha256 of the lab's nonce and the
+        Compose digest it deployed. Before the session opens AND again before every single command this
+        proves that the durable reservation is active with that generation, that the VM is owned, that the
+        nonce in the reservation, the nonce in the live VM description and the pinned nonce are the same,
+        that the VM runs the pinned Compose, and that the role fits (``worker``: a zero-NIC or training
+        worker, by its creation nonce; ``target``: the Target VM of an active kali-lab, by the lab nonce,
+        never Kali). The session also needs verified isolation, no probe operation and no earlier flag
+        command that may still run. The lock is held to the end, so a stop, reset or redeploy cannot run in
+        between. A command that does not return leaves a durable ``uncertain`` operation that blocks reset,
+        teardown and further flag sessions until the guest process is proven finished.
+
+        Yields an object with ``run(service_id, argv, timeout, input_data=None)`` (only ever
+        ``docker compose exec -T`` under a guest-side hard time limit) and ``container_id(service_id)``.
         """
         scenario_id, host_id = _safe_id(scenario_id, "scenario id"), _safe_id(host_id, "host id")
+        digest_re = re.compile(r"[a-f0-9]{64}")
+        if (role not in {"worker", "target"} or not isinstance(nonce_sha256, str) or not digest_re.fullmatch(nonce_sha256)
+                or not isinstance(compose_sha256, str) or not digest_re.fullmatch(compose_sha256)
+                or not isinstance(generation_id, str) or not generation_id):
+            raise ProxmoxBackendError("fenced guest session requires a complete lab identity")
         with _placement_lock(self.settings.reservation_db) as reservation_db:
-            held = _reservation(reservation_db, vmid)
-            if (held is None or held["scenario_id"] != scenario_id or held["host_id"] != host_id
-                    or held["vmid"] != vmid or held["state"] != "active"
-                    or not isinstance(generation_id, str) or not generation_id
-                    or not secrets.compare_digest(str(held["generation_id"] or ""), generation_id)):
-                raise ProxmoxBackendError("fenced guest session requires its matching active reservation generation")
+            def verify() -> None:
+                held = _reservation(reservation_db, vmid)
+                if (held is None or held["scenario_id"] != scenario_id or held["host_id"] != host_id
+                        or held["vmid"] != vmid or held["state"] != "active"
+                        or not secrets.compare_digest(str(held["generation_id"] or ""), generation_id)):
+                    raise ProxmoxBackendError(
+                        "fenced guest session requires its matching active reservation generation")
+                description = _description(self._assert_owned(vmid, scenario_id, host_id).get("description", ""))
+                kali = description.get("deploy_mode") == pve_access.KALI_LAB_MODE
+                if role == "worker":
+                    if kali or lab_host_id is not None:
+                        raise ProxmoxBackendError("fenced guest session role does not fit this VM")
+                    durable = _reservation_recovery_identity(held, scenario_id, host_id)[0]["creation_nonce"]
+                    live = description.get("creation_nonce")
+                else:
+                    lab = pve_access.kali_lab(reservation_db, scenario_id, _safe_id(lab_host_id or "", "host id"))
+                    if not kali or lab is None or lab["state"] != "active" or lab["target_vmid"] != vmid:
+                        raise ProxmoxBackendError("fenced guest session requires the lab's own Target VM")
+                    self._lab_vm_owned(reservation_db, lab, vmid, host_id)
+                    durable, live = lab["lab_nonce"], description.get("lab_nonce")
+                if (not isinstance(durable, str) or not isinstance(live, str) or not durable
+                        or not secrets.compare_digest(durable, live)
+                        or not secrets.compare_digest(hashlib.sha256(durable.encode()).hexdigest(), nonce_sha256)):
+                    raise ProxmoxBackendError("fenced guest session nonce does not match this lab")
+                if not secrets.compare_digest(str(description.get("compose_sha256") or ""), compose_sha256):
+                    raise ProxmoxBackendError("fenced guest session Compose digest does not match this lab")
+
+            verify()
             if _active_probe_for_worker(reservation_db, vmid):
                 raise ProxmoxBackendError("fenced guest session is blocked by a probe operation on this worker")
-            config = self._assert_owned(vmid, scenario_id, host_id)
-            kali = _description(config.get("description", "")).get("deploy_mode") == pve_access.KALI_LAB_MODE
-            if kali or lab_host_id is not None or lab_nonce is not None:
-                lab = pve_access.kali_lab(reservation_db, scenario_id, _safe_id(lab_host_id or "", "host id"))
-                if (not kali or lab is None or lab["state"] != "active" or lab["target_vmid"] != vmid
-                        or not isinstance(lab_nonce, str) or not lab_nonce
-                        or not secrets.compare_digest(str(lab["lab_nonce"]), lab_nonce)):
-                    raise ProxmoxBackendError("fenced guest session requires the lab's own Target VM and nonce")
-                self._lab_vm_owned(reservation_db, lab, vmid, host_id)
+            if self.resolve_flag_operation(vmid) is not None:
+                raise FlagOperationUnresolved("an earlier flag command may still be running in this lab")
             isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id, reservation_db=reservation_db)
             if not isolation.get("checked") or not isolation.get("isolated"):
                 raise ProxmoxBackendError("fenced guest session requires verified isolation")
 
-            def run(service_id: str, argv: list[str], timeout: int = 60) -> dict[str, Any]:
-                return self._guest_exec(vmid, _compose_command(scenario_id, "exec", "-T",
-                                                               _safe_id(service_id, "service id"), *argv),
-                                        scenario_id=scenario_id, host_id=host_id, timeout=timeout)
-            yield run
+            database, operation_id = self.settings.reservation_db, secrets.token_hex(16)
+            _write_flag_operation(
+                database, "INSERT INTO pve_flag_operations(operation_id, scenario_id, host_id, vmid, generation_id, "
+                "state, updated_at) VALUES(?,?,?,?,?,'running',?)",
+                (operation_id, scenario_id, host_id, vmid, generation_id, datetime.now(timezone.utc).isoformat()))
+            lost: list[bool] = []
+
+            def guest(arguments: list[str], timeout: int, input_data: str | None) -> dict[str, Any]:
+                verify()                      # the identity is proven again for every command
+                bound = max(1, min(int(timeout), 600))
+                _write_flag_operation(
+                    database, "UPDATE pve_flag_operations SET state='running', pid=NULL, deadline_at=?, updated_at=? "
+                    "WHERE operation_id=?",
+                    (time.time() + bound + FLAG_GUEST_KILL_GRACE, datetime.now(timezone.utc).isoformat(), operation_id))
+                lost.append(True)
+                result = self._guest_exec(
+                    vmid, ["/usr/bin/timeout", "-k", str(FLAG_GUEST_KILL_GRACE), str(bound),
+                           *_compose_command(scenario_id, *arguments)],
+                    scenario_id=scenario_id, host_id=host_id, timeout=bound + FLAG_GUEST_KILL_GRACE + 10,
+                    input_data=input_data,
+                    on_pid=lambda pid: _write_flag_operation(
+                        database, "UPDATE pve_flag_operations SET pid=? WHERE operation_id=?", (pid, operation_id)))
+                lost.pop()
+                return result
+
+            def run(service_id: str, argv: list[str], timeout: int = 60, input_data: str | None = None) -> dict[str, Any]:
+                return guest(["exec", "-T", _safe_id(service_id, "service id"), *argv], timeout, input_data)
+
+            def container_id(service_id: str) -> str | None:
+                listed = guest(["ps", "-q", _safe_id(service_id, "service id")], 30, None)
+                ids = str(listed.get("stdout", "")).split()
+                return ids[0] if int(listed.get("exitcode", 1)) == 0 and len(ids) == 1 else None
+
+            try:
+                yield SimpleNamespace(run=run, container_id=container_id)
+            finally:
+                # A command that did not return may still be running in the guest: keep the fence.
+                _write_flag_operation(
+                    database, "UPDATE pve_flag_operations SET state=?, updated_at=? WHERE operation_id=?",
+                    ("uncertain" if lost else "done", datetime.now(timezone.utc).isoformat(), operation_id))
 
     @staticmethod
     def _probe_operation_id(operation_id: str) -> str:
@@ -3095,7 +3244,8 @@ class ProxmoxBackend:
                 "error": "probe helper did not reach a confirmed terminal state before join timeout"}
 
     def _guest_exec(self, vmid: int, command: list[str], *, scenario_id: str,
-                    host_id: str, timeout: int = 60) -> dict[str, Any]:
+                    host_id: str, timeout: int = 60, input_data: str | None = None,
+                    on_pid: Any = None) -> dict[str, Any]:
         if not 900100 <= vmid <= 900999 or vmid in PROTECTED_VMIDS:
             raise ProxmoxBackendError("guest command VMID is outside the worker range")
         if not command or any(not isinstance(arg, str) or "\x00" in arg for arg in command):
@@ -3106,18 +3256,27 @@ class ProxmoxBackend:
         response = _data(self.client.request_owned("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/agent/exec",
                                                    scenario_id=scenario_id, host_id=host_id,
                                                    backend_instance=_BACKEND_INSTANCE,
-                                                   data={"command": command},
+                                                   data={"command": command,
+                                                         **({"input-data": input_data}
+                                                            if input_data is not None else {})},
                                                    purpose="execute inside owned guest via QGA"))
         pid = int(response.get("pid", 0))
         if pid <= 0:
             return dict(response) if isinstance(response, Mapping) else {"result": response}
+        if on_pid is not None:
+            on_pid(pid)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = _data(self.client.request("GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/agent/exec-status", params={"pid": pid}, purpose="poll QGA process"))
             if result.get("exited"):
-                stdout = str(result.get("out-data", "") or "")[:65536]
-                stderr = str(result.get("err-data", "") or "")[:16384]
-                return {"exitcode": result.get("exitcode", 1), "stdout": redact_output(stdout), "stderr": redact_output(stderr, 16384)}
+                raw_out, raw_err = str(result.get("out-data", "") or ""), str(result.get("err-data", "") or "")
+                stdout, stderr = raw_out[:65536], raw_err[:16384]
+                # QGA, or the caps above, may have cut the output: say so instead of passing it off as complete.
+                truncated = bool(result.get("out-truncated") or result.get("err-truncated")
+                                 or len(raw_out) > 65536 or len(raw_err) > 16384)
+                return {"exitcode": result.get("exitcode", 1), "stdout": redact_output(stdout),
+                        "stderr": redact_output(stderr, 16384), "truncated": truncated,
+                        "signalled": "signal" in result}
             time.sleep(min(self.settings.task_poll_interval, max(0, deadline - time.monotonic())))
         raise ProxmoxBackendError("guest process exceeded timeout")
 

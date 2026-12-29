@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
+from app.flags.scrub import scrub
 from app.llm import budget
 from app.net_guard import CORS_ORIGINS, WebSocketGuard, source_allowed
 
@@ -29,29 +31,62 @@ async def restrict_source_ip(request: Request, call_next):
     return await call_next(request)
 
 
-@app.middleware("http")
-async def hide_flag_placement(request: Request, call_next):
-    """Where an exercise flag is planted is for instructors only, whichever route returns a plan.
+# Routes of the instructor workflow that return a scenario's plan, IaC, records or exports. For a scenario
+# whose exercise uses the planted flag, these show (directly or through seed SQL, notes, Compose, a ZIP)
+# where the flag is. Students work through /api/student only.
+_PLAN_ROUTES = ("/api/scenario/", "/api/planning/", "/api/iac/", "/api/deploy/", "/api/poc/", "/api/validate/",
+                "/api/ingest/")
 
-    Any JSON response that carries a flag placement is rewritten without it unless the caller holds an
-    instructor session. Fail closed: no session, a student session or an unreadable body all get the
-    filtered form (or, for an unreadable body, an error)."""
+
+def _instructor(request: Request) -> bool:
+    from app import store_auth
+    from app.auth import bearer_token
+    user = store_auth.get_session_user(bearer_token(request.headers.get("authorization")) or "")
+    return user is not None and user["role"] == "instructor"
+
+
+@app.middleware("http")
+async def protect_flag_placement(request: Request, call_next):
+    """Where an exercise flag is planted is for instructors only.
+
+    1. Any instructor-workflow route that names a scenario with a planted exercise needs an instructor
+       session (403 otherwise): JSON, IaC text and ZIP downloads alike. No field list to keep in step.
+    2. Whatever else is returned as JSON and still carries a flag placement (a scenario that has no
+       exercise yet) is rewritten without it unless the caller holds an instructor session.
+    Fail closed: no session, a student session and an unreadable body all count as "not an instructor"."""
+    path = request.url.path
+    instructor: bool | None = None
+    if path.startswith(_PLAN_ROUTES):
+        from app import store_auth
+        try:
+            protected = store_auth.planted_scenario_ids() & set(path.split("/"))
+        except Exception:
+            return JSONResponse({"detail": "could not check access"}, status_code=503)
+        if protected:
+            instructor = _instructor(request)
+            if not instructor:
+                return JSONResponse({"detail": {"code": "instructor_required",
+                                                "message": "instructor role required"}}, status_code=403)
     response = await call_next(request)
     if not response.headers.get("content-type", "").startswith("application/json"):
         return response
     body = b"".join([chunk async for chunk in response.body_iterator])
     headers = {key: value for key, value in response.headers.items() if key.lower() != "content-length"}
-    if b"flag_placement" in body:
-        from app import store_auth
-        from app.auth import bearer_token
+    if b"flag_placement" in body and not (instructor if instructor is not None else _instructor(request)):
         from app.flags.profiles import hide_placement
-        user = store_auth.get_session_user(bearer_token(request.headers.get("authorization")) or "")
-        if user is None or user["role"] != "instructor":
-            try:
-                body = json.dumps(hide_placement(json.loads(body)), ensure_ascii=False).encode("utf-8")
-            except ValueError:
-                return JSONResponse({"detail": "response could not be filtered"}, status_code=500)
+        try:
+            body = json.dumps(hide_placement(json.loads(body)), ensure_ascii=False).encode("utf-8")
+        except ValueError:
+            return JSONResponse({"detail": "response could not be filtered"}, status_code=500)
     return Response(content=body, status_code=response.status_code, headers=headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_without_input(request: Request, exc: RequestValidationError):
+    """422 for a malformed request, without echoing what was sent: the rejected body can hold a flag."""
+    errors = [{key: value for key, value in error.items() if key not in {"input", "ctx", "url"}}
+              for error in exc.errors()]
+    return JSONResponse({"detail": scrub(errors)}, status_code=422)
 
 
 @app.get("/api/health")

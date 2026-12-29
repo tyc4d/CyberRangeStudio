@@ -5,10 +5,14 @@ planter's fixed commands; ``FakeTransport`` stands in for the backend's fenced g
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import sqlite3
+import subprocess
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,30 +25,48 @@ FLAG_RE = re.compile(r"CR\{[0-9a-f]{32}\}")
 
 
 class FakeGuest:
-    """The containers of one lab. Runs only the planter's whitelisted commands; anything else is an error."""
+    """The containers of one lab. Runs only the planter's whitelisted commands; anything else is an error.
+
+    Every command line it ever saw is kept in ``calls`` (argv only), so a test can prove that no flag was
+    ever part of a command line. The flag arrives on stdin."""
 
     def __init__(self):
-        self.files, self.rows, self.calls = {}, {}, []
+        self.files, self.rows, self.calls, self.containers = {}, {}, [], {}
         self.fault = None           # write_fails | read_fails | wrong_value | stderr | substring | truncated | lost
 
-    def run(self, service, argv):
+    def container_id(self, service):
+        return self.containers.get(service, f"cid-{service}")
+
+    def run(self, service, argv, stdin=None):
         self.calls.append((service, list(argv)))
-        if argv[:2] == ["sh", "-c"] and argv[2] == planter._FILE_WRITE:
-            return self._write(self.files, (service, profiles.PROFILES[profiles.FILE_PROFILE]["path"]), argv[4])
-        if argv[:2] == ["sh", "-c"] and argv[2] == planter._FILE_READ:
-            return self._read(self.files.get((service, profiles.PROFILES[profiles.FILE_PROFILE]["path"])), 22)
+        assert not FLAG_RE.search(" ".join(argv)), "a flag was put into a command line"
+        path = profiles.PROFILES[profiles.FILE_PROFILE]["path"]
+        if argv == ["sh", "-c", planter._FILE_WRITE]:
+            assert FLAG_RE.fullmatch(stdin or "")
+            return self._write(self.files, (service, path), stdin)
+        if argv == ["sh", "-c", planter._FILE_READ]:
+            return self._read(self.files.get((service, path)), 22)
+        if argv[0] == "psql" and argv[-2:] == ["-f", "-"]:
+            return self._script(service, stdin, "postgres")
         if argv[0] == "psql" and argv[-2] == "-c":
-            return self._sql(service, argv[-1])
+            return self._query(service, argv[-1])
         if argv[:2] == ["sh", "-c"] and argv[2] in planter._MYSQL_CLIENT.values():
-            return self._sql(service, argv[4])
+            engine = next(name for name, client in planter._MYSQL_CLIENT.items() if client == argv[2])
+            return self._script(service, stdin, engine)
+        if argv[:2] == ["sh", "-c"] and argv[2] in {c + ' -e "$1"' for c in planter._MYSQL_CLIENT.values()}:
+            return self._query(service, argv[4])
         raise AssertionError(f"not a whitelisted flag command: {argv[:3]}")
 
-    def _sql(self, service, sql):
+    def _script(self, service, script, engine):
+        begin = "BEGIN" if engine == "postgres" else "START TRANSACTION"
         write = re.fullmatch(
-            rf"BEGIN; DELETE FROM (\w+) WHERE id = {FLAG_ROW_KEY}; INSERT INTO \1 \([\w, ]+{FLAG_COLUMN}\) "
-            rf"VALUES \({FLAG_ROW_KEY}, [^;]*'(CR\{{[0-9a-f]{{32}}\}})'\); COMMIT;", sql)
-        if write:
-            return self._write(self.rows, (service, write[1]), write[2])
+            re.escape(planter._SQL_QUIET[engine]) + rf"{begin};\nDELETE FROM (\w+) WHERE id = {FLAG_ROW_KEY};\n"
+            rf"INSERT INTO \1 \([\w, ]+{FLAG_COLUMN}\) VALUES \({FLAG_ROW_KEY}, [^;]*'(CR\{{[0-9a-f]{{32}}\}})'\);\n"
+            r"COMMIT;\n", script or "")
+        assert write, script
+        return self._write(self.rows, (service, write[1]), write[2])
+
+    def _query(self, service, sql):
         read = re.fullmatch(rf"SELECT {FLAG_COLUMN} FROM (\w+) WHERE id = {FLAG_ROW_KEY};", sql)
         assert read, sql
         return self._read(self.rows.get((service, read[1])), 0)
@@ -75,26 +97,41 @@ class FakeTransport:
 
     def __init__(self, guest=None):
         self.guest, self.sessions, self.inside = guest or FakeGuest(), [], False
-        self.reject, self.raise_on = None, None
+        self.reject, self.raise_on, self.cut_output, self.exit_code = None, None, False, None
 
     @contextmanager
     def fenced_guest_session(self, scenario_id, **identity):
         self.sessions.append({"scenario_id": scenario_id, **identity, "commands": 0})
         if self.reject:
-            raise RuntimeError(self.reject)
+            raise self.reject if isinstance(self.reject, Exception) else RuntimeError(self.reject)
         self.inside = True
         try:
-            yield self._run
+            yield SimpleNamespace(run=self._run, container_id=self._container_id)
         finally:
             self.inside = False
 
-    def _run(self, service_id, argv, timeout=60):
+    def _container_id(self, service_id):
+        assert self.inside, "a flag command ran outside its fence"
+        return self.guest.container_id(service_id)
+
+    def _run(self, service_id, argv, timeout=60, input_data=None):
         assert self.inside, "a flag command ran outside its fence"
         self.sessions[-1]["commands"] += 1
         if self.raise_on == self.sessions[-1]["commands"]:
             raise RuntimeError("guest process exceeded timeout")
-        code, out, err = self.guest.run(service_id, argv)
-        return {"exitcode": code, "stdout": out, "stderr": err}
+        if self.exit_code is not None and self.exit_code[0] == self.sessions[-1]["commands"]:
+            return {"exitcode": self.exit_code[1], "stdout": "", "stderr": ""}
+        code, out, err = self.guest.run(service_id, argv, input_data)
+        return {"exitcode": code, "stdout": out, "stderr": err, "truncated": self.cut_output}
+
+
+NONCE = hashlib.sha256(b"creation-nonce").hexdigest()
+COMPOSE = "c" * 64
+
+
+def plant(lab_context):
+    """What both deploy paths do: fix what is approved, then plant it in the lab that came up."""
+    return planter.plant_lab(lab_context, planter.prepare(lab_context.scenario_id))
 
 
 def host(host_id, image, **extra):
@@ -120,6 +157,8 @@ def scenario(tmp_path, monkeypatch):
     monkeypatch.setattr(store_auth, "_DB", tmp_path / "auth.db")
     monkeypatch.setattr(store, "_DB", tmp_path / "scenarios.db")
     monkeypatch.setattr(rounds, "_BOOT", "boot-test")
+    monkeypatch.setattr(rounds, "live_lab_id", lambda student_id: LIVE.get(student_id))
+    LIVE.clear()
     store_auth.create_user("alice", "pw", "student")
     store_auth.create_user("bob", "pw", "student")
 
@@ -127,6 +166,11 @@ def scenario(tmp_path, monkeypatch):
         from app.planner.topology import connections_digest
         plan["approval"] = {"approved": approve, "connections_digest": connections_digest(plan),
                             "placement_digest": profiles.placement_digest(plan)}
+        if approve:          # an instructor session approved exactly this; the server keeps the record
+            store_auth.record_flag_approval(SCN, placement_digest=profiles.placement_digest(plan),
+                                            connections_digest=connections_digest(plan), ir_version=1, approved_by=1)
+        else:
+            store_auth.clear_flag_approval(SCN)
         ir = {"id": SCN, "name": "flag test", "ir_version": 1, "actions": [], "relations": [], "services": [],
               "environment_plan": plan}
         if store.get(SCN) is None:
@@ -143,10 +187,16 @@ def scenario(tmp_path, monkeypatch):
     return install
 
 
+LIVE: dict[int, str] = {}          # student id -> the lab that is "ready" for the lab service right now
+
+
 def context(transport, *, lab_id="lab-a", student=1, **changes):
     fields = dict(backend="proxmox", scenario_id=SCN, lab_id=lab_id, owner_kind="student", owner_id=student,
                   deploy_mode="analysis", role="worker", transport=transport, vmid=900100,
-                  host_id=f"lab-s{student}", generation_id="a" * 32)
+                  host_id=f"lab-s{student}", generation_id="a" * 32, nonce_sha256=NONCE, compose_sha256=COMPOSE,
+                  services=frozenset({"web", "db", "attacker"}))
+    if fields["owner_kind"] == "student" and "owner_kind" not in changes:
+        LIVE[student] = lab_id
     return planter.LabContext(**{**fields, **changes})
 
 
@@ -159,7 +209,7 @@ def everything_stored(tmp_path):
 
 def test_file_flag_is_written_and_read_back_inside_one_fence(scenario, tmp_path):
     transport = FakeTransport()
-    result = planter.plant_lab(context(transport))
+    result = plant(context(transport))
 
     assert result["state"] == "planted" and result["placement_verified"] is True
     assert result["acquisition_verified"] is None            # the student's own path was not tested
@@ -184,38 +234,51 @@ def test_each_database_engine_gets_one_row_in_its_synthetic_table(scenario, imag
             placement["row_key"]) == (profile, database, "customer_records", FLAG_COLUMN, FLAG_ROW_KEY)
 
     transport = FakeTransport()
-    assert planter.plant_lab(context(transport))["state"] == "planted"
-    assert planter.plant_lab(context(transport))["state"] == "planted"     # planting again is idempotent
+    assert plant(context(transport))["state"] == "planted"
+    assert plant(context(transport))["state"] == "planted"     # planting again is idempotent
     assert list(transport.guest.rows) == [("db", "customer_records")]
     write = transport.guest.calls[0][1]
-    assert (database in write) if image == "oss-postgres" else (" app " in write[2])
+    assert (database in write) if image == "oss-postgres" else write[2].endswith(" app")
 
 
 @pytest.mark.parametrize("dataset", list(SEED_SQL))
 def test_planted_row_fits_the_real_seed_schema_and_keeps_the_synthetic_rows(dataset):
-    """The planter's SQL against the real seed SQL (SQLite stands in for the engines' shared SQL subset)."""
+    """The planter's SQL against the real seed SQL (SQLite stands in for the engines' shared SQL subset;
+    the engine-only session settings at the top of the script are checked separately)."""
     from app.planner.synthetic_data import SEED_TABLES
     table, flag = SEED_TABLES[dataset], "CR{" + "ab" * 16 + "}"
-    write, read = planter._sql(table, flag)
-    db = sqlite3.connect(":memory:")
-    db.executescript(SEED_SQL[dataset])
-    for _ in range(2):                                        # a retry leaves exactly one row
-        db.executescript(write)
-    assert db.execute(read).fetchall() == [(flag,)]
-    assert db.execute(f"SELECT COUNT(*), COUNT({FLAG_COLUMN}) FROM {table}").fetchone() == (26, 1)
+    for engine in ("postgres", "mysql", "mariadb"):
+        script, read = planter._sql(table, flag, engine)
+        assert script.startswith(planter._SQL_QUIET[engine])      # logging is switched off before the flag appears
+        assert script.index(flag) > len(planter._SQL_QUIET[engine]) and flag not in read
+        db = sqlite3.connect(":memory:")
+        db.executescript(SEED_SQL[dataset])
+        portable = script[len(planter._SQL_QUIET[engine]):].replace("START TRANSACTION", "BEGIN")
+        for _ in range(2):                                    # a retry leaves exactly one row
+            db.executescript(portable)
+        assert db.execute(read).fetchall() == [(flag,)]
+        assert db.execute(f"SELECT COUNT(*), COUNT({FLAG_COLUMN}) FROM {table}").fetchone() == (26, 1)
+        if table == "app_accounts":                           # never an account someone could log in with
+            assert db.execute("SELECT account_role FROM app_accounts WHERE id=?", (FLAG_ROW_KEY,)).fetchone() == ("none",)
     width = int(re.search(rf"{FLAG_COLUMN} VARCHAR\((\d+)\)", SEED_SQL[dataset])[1])
     assert len(flag) <= width and flag not in SEED_SQL[dataset]
-    if table == "app_accounts":                               # never an account someone could log in with
-        assert db.execute("SELECT account_role FROM app_accounts WHERE id=?", (FLAG_ROW_KEY,)).fetchone() == ("none",)
+    assert "log_min_error_statement = 'panic'" in planter._SQL_QUIET["postgres"]
 
 
-def test_commands_are_fixed_text_and_refuse_anything_but_a_platform_flag(scenario):
+def test_commands_are_fixed_text_and_the_flag_is_never_in_a_command_line(scenario):
+    flag = "CR{" + "1" * 32 + "}"
     placement = profiles.scoring_objective(store.get(SCN)["environment_plan"])["flag_placement"]
-    write, read = planter.guest_commands(placement, "CR{" + "1" * 32 + "}")
-    assert write[:3] == ["sh", "-c", planter._FILE_WRITE] and write[-1] == "CR{" + "1" * 32 + "}"
-    assert "CR{" not in planter._FILE_WRITE and read == ["sh", "-c", planter._FILE_READ, "cr-flag"]
+    write, stdin, read = planter.guest_commands(placement, flag)
+    assert (write, stdin, read) == (["sh", "-c", planter._FILE_WRITE], flag, ["sh", "-c", planter._FILE_READ])
+    for engine, profile in (("postgres", "postgres-synthetic-row-v1"), ("mysql", "mysql-synthetic-row-v1"),
+                            ("mariadb", "mariadb-synthetic-row-v1")):
+        row = {"kind": "db_row", "profile": profile, "host": "db", "table": "customer_records"}
+        write, stdin, read = planter.guest_commands(row, flag)
+        # Nothing a process list or a shell history could show holds the flag; it is on stdin only.
+        assert flag not in " ".join(write) + " ".join(read) and flag in stdin
+        assert stdin.startswith(planter._SQL_QUIET[engine])
     for script in (planter._FILE_WRITE, planter._FILE_READ):
-        assert "-L" in script and profiles.FLAG_DIRECTORY in script        # symlink refused, fixed directory
+        assert "-L" in script and profiles.FLAG_DIRECTORY in script and "CR{" not in script
     for bad in ("x'; DROP TABLE customer_records; --", "CR{../../etc/passwd}", "CR{" + "g" * 32 + "}", ""):
         with pytest.raises(profiles.PlacementError):
             planter.guest_commands(placement, bad)
@@ -230,7 +293,7 @@ def test_commands_are_fixed_text_and_refuse_anything_but_a_platform_flag(scenari
 def test_any_fault_in_write_or_read_back_is_failed_not_planted(scenario, fault, code):
     transport = FakeTransport()
     transport.guest.fault = fault
-    result = planter.plant_lab(context(transport))
+    result = plant(context(transport))
     assert (result["state"], result["placement_verified"], result["error_code"]) == ("failed", False, code)
     assert not FLAG_RE.search(json.dumps(result))
     with pytest.raises(store_auth.FlagNotReady):              # and the lab cannot be scored
@@ -241,42 +304,47 @@ def test_any_fault_in_write_or_read_back_is_failed_not_planted(scenario, fault, 
 def test_a_timeout_after_the_write_started_is_unknown(scenario, command, code):
     transport = FakeTransport()
     transport.raise_on = command
-    result = planter.plant_lab(context(transport))
+    result = plant(context(transport))
     assert (result["state"], result["placement_verified"], result["error_code"]) == ("unknown", False, code)
     assert "timeout" not in json.dumps(result).replace(code, "")           # no raw error text
     # The same lab can be planted again (reset, re-entry): same round, verified this time.
     transport.raise_on = None
-    again = planter.plant_lab(context(transport))
+    again = plant(context(transport))
     assert again["state"] == "planted" and again["round_id"] == result["round_id"]
 
 
 def test_a_rejected_lab_context_writes_nothing(scenario):
     transport = FakeTransport()
     transport.reject = "fenced guest session requires its matching active reservation generation"
-    result = planter.plant_lab(context(transport))
+    result = plant(context(transport))
     assert (result["state"], result["error_code"]) == ("failed", planter.E_CONTEXT)
     assert transport.guest.calls == [] and "reservation" not in json.dumps(result)
 
-    for broken in ({"vmid": None}, {"generation_id": None}, {"host_id": None}, {"role": "attacker"},
-                   {"role": "target"},                                     # a Target only exists in a kali-lab
-                   {"deploy_mode": "kali-lab"},                            # a kali-lab plants in the Target only
-                   {"deploy_mode": "kali-lab", "role": "target"},          # ... and needs the lab nonce
-                   {"backend": "libvirt"}):
-        result = planter.plant_lab(context(FakeTransport(transport.guest), lab_id=f"lab-{len(broken)}{list(broken)}",
-                                           **broken))
+    # A context that lacks any one part of the lab's identity never reaches the backend at all.
+    for index, broken in enumerate((
+            {"vmid": None}, {"generation_id": None}, {"host_id": None}, {"nonce_sha256": None},
+            {"compose_sha256": None}, {"role": "attacker"},
+            {"role": "target"},                                     # a Target only exists in a kali-lab
+            {"deploy_mode": "kali-lab"},                            # a kali-lab plants in the Target only
+            {"deploy_mode": "kali-lab", "role": "target"},          # ... and needs the lab's host id
+            {"lab_host_id": "lab-s1"},                              # a plain worker has no lab host id
+            {"backend": "libvirt"})):
+        fresh = FakeTransport(transport.guest)
+        result = plant(context(fresh, lab_id=f"lab-broken-{index}", **broken))
         assert (result["state"], result["error_code"]) == ("failed", planter.E_CONTEXT), broken
+        assert fresh.sessions == [], broken
     assert transport.guest.calls == []
 
 
 def test_kali_lab_context_addresses_the_target_vm_with_its_nonce(scenario):
     transport = FakeTransport()
-    result = planter.plant_lab(context(transport, deploy_mode="kali-lab", role="target", vmid=900101,
-                                       host_id="lab-s1-target", lab_host_id="lab-s1", lab_nonce="n" * 32))
+    result = plant(context(transport, deploy_mode="kali-lab", role="target", vmid=900101,
+                           host_id="lab-s1-target", lab_host_id="lab-s1"))
     assert result["state"] == "planted"
     (session,) = transport.sessions
-    assert (session["vmid"], session["host_id"], session["lab_host_id"], session["lab_nonce"]) == (
-        900101, "lab-s1-target", "lab-s1", "n" * 32)
-    assert "n" * 32 not in json.dumps(result) and "n" * 32 not in repr(context(transport, lab_nonce="n" * 32))
+    assert (session["vmid"], session["host_id"], session["role"], session["lab_host_id"], session["nonce_sha256"],
+            session["compose_sha256"]) == (900101, "lab-s1-target", "target", "lab-s1", NONCE, COMPOSE)
+    assert NONCE not in json.dumps(result) and NONCE not in repr(context(transport))
     assert rounds.for_lab("lab-a")["reset_supported"] is False             # kali-lab reset is not supported
 
 
@@ -284,15 +352,15 @@ def test_state_is_planting_while_the_write_runs_and_an_interrupted_write_is_unkn
     seen = []
 
     class Watching(FakeTransport):
-        def _run(self, service_id, argv, timeout=60):
+        def _run(self, service_id, argv, timeout=60, input_data=None):
             seen.append(rounds.for_lab("lab-a")["state"])
-            return super()._run(service_id, argv, timeout)
+            return super()._run(service_id, argv, timeout, input_data)
 
-    assert planter.plant_lab(context(Watching()))["state"] == "planted"
+    assert plant(context(Watching()))["state"] == "planted"
     assert seen == ["planting", "planting"]
 
     # The API process died between write and read-back: another process sees "unknown", never "planted".
-    planter.plant_lab(context(FakeTransport()))
+    plant(context(FakeTransport()))
     with store_auth._LOCK, store_auth._conn() as c:
         c.execute("UPDATE flag_rounds SET state='planting', placement_verified=0, boot='dead-process'")
     assert rounds.for_lab("lab-a")["state"] == "unknown"
@@ -310,7 +378,7 @@ def test_a_state_that_cannot_be_saved_is_never_reported_as_planted(scenario, mon
         return real(round_id, state, **kwargs)
 
     monkeypatch.setattr(rounds, "set_state", failing)
-    result = planter.plant_lab(context(FakeTransport()))
+    result = plant(context(FakeTransport()))
     assert (result["state"], result["placement_verified"], result["error_code"]) == (
         "unknown", False, planter.E_RECORD)
     assert rounds.for_lab("lab-a")["state"] == "planting"                 # not planted in the table either
@@ -318,10 +386,10 @@ def test_a_state_that_cannot_be_saved_is_never_reported_as_planted(scenario, mon
 
 def test_restart_of_the_lab_voids_the_old_verification_until_read_back_again(scenario):
     transport = FakeTransport()
-    first = planter.plant_lab(context(transport))
+    first = plant(context(transport))
     transport.guest.files.clear()                             # the container was recreated: tmpfs is empty
     transport.guest.fault = "lost"
-    second = planter.plant_lab(context(transport))            # the same lab is prepared again
+    second = plant(context(transport))            # the same lab is prepared again
     assert second["round_id"] == first["round_id"]
     assert (second["state"], second["placement_verified"]) == ("failed", False)
 
@@ -333,19 +401,19 @@ def test_nothing_is_planted_without_approval_or_for_an_instructor_chosen_flag(sc
     transport = FakeTransport()
 
     scenario(plan, approve=False)
-    result = planter.plant_lab(context(transport))
+    result = plant(context(transport))
     assert (result["state"], result["error_code"]) == ("unsupported", planter.E_NOT_APPROVED)
 
     scenario(plan)                                            # approved, then the placement is edited
     edited = store.get(SCN)
     profiles.scoring_objective(edited["environment_plan"])["flag_placement"]["host"] = "attacker"
     store.update(SCN, edited, note="edit")
-    result = planter.plant_lab(context(transport, lab_id="lab-b"))
+    result = plant(context(transport, lab_id="lab-b"))
     assert (result["state"], result["error_code"]) == ("unsupported", planter.E_NOT_APPROVED)
 
     scenario(plan)
     store_auth.upsert_exercise(SCN, flag="FLAG{typed}")       # the instructor's own flag: no planting at all
-    assert planter.plant_lab(context(transport, lab_id="lab-c")) is None
+    assert plant(context(transport, lab_id="lab-c")) is None
     assert transport.guest.calls == []
 
 
@@ -368,41 +436,51 @@ def test_a_placement_outside_the_whitelist_is_refused_before_any_write(scenario)
 
 def test_missing_key_fails_closed_and_is_never_recreated(scenario, tmp_path):
     transport = FakeTransport()
-    assert planter.plant_lab(context(transport))["state"] == "planted"
+    assert plant(context(transport))["state"] == "planted"
     (tmp_path / "flag-keys.json").unlink()
 
-    result = planter.plant_lab(context(transport))            # the same round: its key is gone
+    result = plant(context(transport))            # the same round: its key is gone
     assert (result["state"], result["error_code"]) == ("failed", planter.E_KEY)
-    result = planter.plant_lab(context(transport, lab_id="lab-new"))
+    result = plant(context(transport, lab_id="lab-new"))
     assert (result["state"], result["error_code"]) == ("failed", planter.E_KEY)
     assert not (tmp_path / "flag-keys.json").exists()         # not silently regenerated
     with pytest.raises(store_auth.FlagNotReady):
         store_auth.submit_flag(1, SCN, transport.guest.planted[0])
 
 
+def local_context(lab_id):
+    return context(None, backend="local-docker", owner_kind="instructor", owner_id=None, vmid=None, host_id=None,
+                   generation_id=None, nonce_sha256=None, lab_id=lab_id)
+
+
 def test_local_docker_runs_through_the_guarded_exec_and_keeps_d6(scenario, monkeypatch):
     from app.deploy.backends import local_docker
     guest = FakeGuest()
 
-    def exec_in_service(scenario_id, service_id, command, timeout=10):
-        code, out, err = guest.run(service_id, command)
+    def exec_in_service(scenario_id, service_id, command, timeout=10, input_text=None):
+        code, out, err = guest.run(service_id, command, input_text)
         return {"returncode": code, "stdout": out, "stderr": err}
 
     monkeypatch.setattr(local_docker, "exec_in_service", exec_in_service)
-    local = context(None, backend="local-docker", owner_kind="instructor", owner_id=None, vmid=None, host_id=None,
-                    generation_id=None, lab_id="local-1")
-    assert planter.plant_lab(local)["state"] == "planted"
+    monkeypatch.setattr(local_docker, "_compose_command", lambda sid, op, extra=None, timeout=60, **_: {
+        "returncode": 0, "stdout": "cid-web\n", "stderr": ""})
+    assert plant(local_context("local-1"))["state"] == "planted"
 
     # D6 stays: the guarded exec refuses a deliberately vulnerable image, and that is a failed plant.
     monkeypatch.setattr(local_docker, "exec_in_service", lambda *a, **k: {
         "returncode": 2, "stdout": "", "stderr": "local Docker checks are disabled for deliberately vulnerable images"})
-    refused = planter.plant_lab(context(None, backend="local-docker", owner_kind="instructor", owner_id=None,
-                                        vmid=None, host_id=None, generation_id=None, lab_id="local-2"))
+    refused = plant(local_context("local-2"))
     assert (refused["state"], refused["error_code"]) == ("failed", planter.E_WRITE)
+
+    # A local command that timed out (exit 124) may or may not have written: unknown, not failed.
+    monkeypatch.setattr(local_docker, "exec_in_service", lambda *a, **k: {
+        "returncode": 124, "stdout": "", "stderr": "command timed out after 60s"})
+    timed_out = plant(local_context("local-3"))
+    assert (timed_out["state"], timed_out["error_code"]) == ("unknown", planter.E_TIMEOUT)
 
 
 def test_key_file_is_private_and_a_tampered_one_is_refused(scenario, tmp_path):
-    planter.plant_lab(context(FakeTransport()))
+    plant(context(FakeTransport()))
     path = tmp_path / "flag-keys.json"
     assert path.stat().st_mode & 0o777 == 0o600
     document = json.loads(path.read_text())
@@ -420,3 +498,159 @@ def test_key_file_is_private_and_a_tampered_one_is_refused(scenario, tmp_path):
     path.symlink_to(target)
     with pytest.raises(keys.KeyUnavailable):
         keys.key(key_id)
+
+
+
+# ----------------------------------------------------------------------------- review counter-examples
+
+def test_a_read_back_that_was_cut_off_is_not_planted_even_when_what_is_visible_matches(scenario):
+    """High 6: QGA marked the output truncated; the visible part equals the flag. Still not verified."""
+    transport = FakeTransport()
+    transport.cut_output = True
+    result = plant(context(transport))
+    assert (result["state"], result["placement_verified"], result["error_code"]) == (
+        "failed", False, planter.E_TRUNCATED)
+    assert transport.guest.planted                             # the value really is there; it is just not proven
+
+
+def test_a_command_stopped_by_the_guest_time_limit_is_unknown(scenario):
+    for command in (1, 2):
+        transport = FakeTransport()
+        transport.exit_code = (command, 124)
+        result = plant(context(transport, lab_id=f"lab-limit-{command}"))
+        assert (result["state"], result["error_code"]) == ("unknown", planter.E_TIMEOUT)
+
+
+def test_an_unfinished_earlier_flag_command_keeps_the_round_unknown_and_writes_nothing(scenario):
+    """Critical 2: the fence refuses while an earlier flag command may still run; that is not a failure
+    that could be retried away, and nothing is written."""
+    class FlagOperationUnresolved(RuntimeError):
+        pass
+
+    transport = FakeTransport()
+    transport.reject = FlagOperationUnresolved("an earlier flag command may still be running in this lab")
+    result = plant(context(transport))
+    assert (result["state"], result["placement_verified"], result["error_code"]) == (
+        "unknown", False, planter.E_UNRESOLVED)
+    assert transport.guest.calls == []
+    with pytest.raises(store_auth.FlagNotReady):
+        store_auth.submit_flag(1, SCN, "CR{" + "0" * 32 + "}")
+
+
+def test_a_container_that_was_replaced_between_write_and_read_back_is_not_planted(scenario):
+    """High 1: the write went to one container; by the read-back the service runs another one."""
+    class Recreated(FakeTransport):
+        def _run(self, service_id, argv, timeout=60, input_data=None):
+            answer = super()._run(service_id, argv, timeout, input_data)
+            if input_data is None:                             # after the read-back the container id changed
+                self.guest.containers[service_id] = "cid-new"
+            return answer
+
+    result = plant(context(Recreated()))
+    assert (result["state"], result["error_code"]) == ("failed", planter.E_CONTAINER)
+    gone = FakeTransport()
+    gone.guest.containers["web"] = ""                          # the service has no container at all
+    result = plant(context(gone, lab_id="lab-gone"))
+    assert (result["state"], result["error_code"]) == ("failed", planter.E_CONTAINER) and gone.guest.calls == []
+
+
+def test_a_plan_approved_after_up_is_not_applied_to_the_lab_that_is_already_deployed(scenario):
+    """High 1: plan A is deployed; before the first plant the scenario switches to approved plan B.
+    The lab gets A's placement or nothing. It is never pointed at a service that only B has."""
+    approved_a = planter.prepare(SCN)                          # fixed before "up", with plan A (service web)
+    scenario(plan_with(host("shop", "oss-nginx")))             # plan B, approved, places the flag on "shop"
+    transport = FakeTransport()
+    lab = context(transport, services=frozenset({"web", "attacker"}))       # what was really deployed: plan A
+
+    result = planter.plant_lab(lab, approved_a)
+    assert result["state"] == "planted" and [service for service, _ in transport.guest.calls] == ["web", "web"]
+
+    # Had the caller taken the latest plan instead, the deployed Compose has no such service: refused, no write.
+    other = FakeTransport()
+    late = planter.plant_lab(context(other, lab_id="lab-late", services=frozenset({"web", "attacker"})),
+                             planter.prepare(SCN))
+    assert (late["state"], late["error_code"]) == ("unsupported", planter.E_NOT_DEPLOYED) and other.sessions == []
+
+    # Planting the first lab again (reset, re-entry) uses its own record, not plan B.
+    again = planter.replant_lab("lab-a", transport=transport)
+    assert again["state"] == "planted" and {service for service, _ in transport.guest.calls} == {"web"}
+    # ... and it refuses a lab that is not the VM, generation, nonce or Compose it recorded.
+    for change in ({"vmid": 900199}, {"generation_id": "b" * 32}):
+        moved = planter.replant_lab("lab-a", transport=FakeTransport(transport.guest), **change)
+        assert (moved["state"], moved["error_code"]) == ("failed", planter.E_CONTEXT), change
+    for change in ({"nonce_sha256": "0" * 64}, {"compose_sha256": "0" * 64}):
+        swapped = planter.plant_lab(context(FakeTransport(transport.guest), **change), approved_a)
+        assert (swapped["state"], swapped["error_code"]) == ("failed", planter.E_CONTEXT), change
+
+
+def test_an_approval_object_inside_the_ir_is_not_enough_to_plant(scenario):
+    """High 2: the IR says approved with matching digests, but no instructor session recorded it."""
+    plan = store.get(SCN)["environment_plan"]
+    assert planter.prepare(SCN)["state"] == "ready"
+    store_auth.clear_flag_approval(SCN)                        # the IR still carries its approval object
+    assert plan["approval"]["approved"] is True
+    prepared = planter.prepare(SCN)
+    assert (prepared["state"], prepared["error_code"]) == ("unsupported", planter.E_NOT_APPROVED)
+    transport = FakeTransport()
+    assert plant(context(transport))["state"] == "unsupported" and transport.sessions == []
+
+    # A record for another placement, other connections or another scenario version does not count either.
+    from app.planner.topology import connections_digest
+    good = dict(placement_digest=profiles.placement_digest(plan), connections_digest=connections_digest(plan),
+                ir_version=1)
+    for change in ({"placement_digest": "0" * 64}, {"connections_digest": "0" * 64}, {"ir_version": 2}):
+        store_auth.record_flag_approval(SCN, **{**good, **change}, approved_by=1)
+        assert planter.prepare(SCN)["state"] == "unsupported", change
+    store_auth.record_flag_approval(SCN, **good, approved_by=1)
+    assert planter.prepare(SCN)["state"] == "ready"
+
+
+def run_script(script, tmp_path, stdin=None):
+    """Run one of the planter's real shell scripts with /bin/sh, with the flag directory moved under tmp_path."""
+    assert profiles.FLAG_DIRECTORY in script
+    local = script.replace(profiles.FLAG_DIRECTORY, str(tmp_path / ".cr-exercise"))
+    done = subprocess.run(["/bin/sh", "-c", local], input=stdin, capture_output=True, text=True, timeout=20)
+    return done.returncode, done.stdout, done.stderr
+
+
+def test_the_real_file_scripts_create_safely_and_refuse_links_and_foreign_modes(tmp_path):
+    """Medium 1: the shell text itself, executed. Exclusive create, atomic replace, owner and mode checks,
+    links refused. (Another user's directory cannot be made here; the owner check is exercised by mode.)"""
+    flag, directory = "CR{" + "ab" * 16 + "}", tmp_path / ".cr-exercise"
+    target = directory / "flag.txt"
+    assert run_script(planter._FILE_WRITE, tmp_path, flag)[0] == 0
+    assert run_script(planter._FILE_READ, tmp_path) == (0, flag, "")
+    assert (target.stat().st_mode & 0o777, directory.stat().st_mode & 0o777) == (0o444, 0o755)
+    assert target.stat().st_uid == os.getuid() and [p.name for p in directory.iterdir()] == ["flag.txt"]
+
+    other = "CR{" + "cd" * 16 + "}"                           # replacing a read-only file works and is atomic
+    assert run_script(planter._FILE_WRITE, tmp_path, other)[0] == 0
+    assert run_script(planter._FILE_READ, tmp_path)[1] == other
+    assert run_script(planter._FILE_WRITE, tmp_path, other + "x" * 500)[0] == 0      # at most 64 bytes are kept
+    assert len(target.read_text()) == 64
+
+    # A link where the file should be: the read refuses it; the write replaces the link, never follows it.
+    victim = tmp_path / "victim"
+    victim.write_text("untouched")
+    target.unlink()
+    target.symlink_to(victim)
+    assert run_script(planter._FILE_READ, tmp_path)[0] == 22
+    assert run_script(planter._FILE_WRITE, tmp_path, flag)[0] == 0
+    assert victim.read_text() == "untouched" and not target.is_symlink() and target.read_text() == flag
+
+    target.chmod(0o644)                                       # somebody loosened the file
+    assert run_script(planter._FILE_READ, tmp_path)[0] == 24
+    target.chmod(0o444)
+    directory.chmod(0o777)                                    # ... or the directory
+    assert run_script(planter._FILE_READ, tmp_path)[0] == 24
+    assert run_script(planter._FILE_WRITE, tmp_path, flag)[0] == 0 and directory.stat().st_mode & 0o777 == 0o755
+
+    # A link where the directory should be: nothing is written through it, nothing is read through it.
+    target.chmod(0o644)
+    target.unlink()
+    directory.rmdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    directory.symlink_to(elsewhere)
+    assert run_script(planter._FILE_WRITE, tmp_path, flag)[0] == 21
+    assert run_script(planter._FILE_READ, tmp_path)[0] == 22 and list(elsewhere.iterdir()) == []

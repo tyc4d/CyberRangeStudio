@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from cr_contracts import iter_errors
 
@@ -15,6 +15,7 @@ from app.planner.catalogue import public_catalogue
 from app.planner.dependencies import plan_dependencies
 from app.planner.approval import topology_approval_state
 from app import store_auth
+from app.auth import bearer_token
 from app.flags.profiles import placement_digest, scoring_objective
 from app.planner.topology import attach_environment_plan, connections_digest
 
@@ -80,12 +81,19 @@ def generate_topology(scenario_id: str):
 
 
 @router.post("/{scenario_id}/topology/approve")
-def approve_topology(scenario_id: str, request: ApprovalRequest):
+def approve_topology(scenario_id: str, request: ApprovalRequest, authorization: str | None = Header(default=None)):
     """Record human approval of the planned topology and its connection rules.
 
     Approval is bound to the current connections via a digest; any later topology
     regeneration or edit resets approval and deployment is refused again.
+
+    The exercise flag needs more than this record inside the IR: only an approval made with an
+    instructor session is also kept by the server (who, which placement, which connections, which
+    scenario version). Without that server-kept record no flag is planted and no exercise is created.
     """
+    approver = store_auth.get_session_user(
+        bearer_token(authorization if isinstance(authorization, str) else None) or "")
+    instructor = approver is not None and approver["role"] == "instructor"
     ir = _get_or_404(scenario_id)
     plan = ir.get("environment_plan")
     if not isinstance(plan, dict):
@@ -103,7 +111,7 @@ def approve_topology(scenario_id: str, request: ApprovalRequest):
         plan["based_on_ir_version"] = current_version
     approval: dict[str, Any] = {
         "approved": bool(request.approved),
-        "approved_by": request.approved_by or "user",
+        "approved_by": approver["username"] if instructor else (request.approved_by or "user"),
         "approved_at": datetime.now(timezone.utc).isoformat(),
         "connections_digest": connections_digest(plan),
     }
@@ -125,8 +133,15 @@ def approve_topology(scenario_id: str, request: ApprovalRequest):
             "approval": state,
         })
     saved = _validated_update(scenario_id, ir, "topology-approval")
-    if request.approved:
+    saved_plan = saved["environment_plan"]
+    if request.approved and instructor and placement_digest(saved_plan) is not None:
+        store_auth.record_flag_approval(
+            scenario_id, placement_digest=placement_digest(saved_plan),
+            connections_digest=connections_digest(saved_plan), ir_version=saved.get("ir_version"),
+            approved_by=approver["id"])
         _sync_planted_exercise(scenario_id, saved)
+    elif not request.approved:
+        store_auth.clear_flag_approval(scenario_id)
     response = copy.deepcopy(saved["environment_plan"])
     response["approval_state"] = topology_approval_state(saved)
     return response
@@ -141,7 +156,8 @@ def _sync_planted_exercise(scenario_id: str, ir: dict[str, Any]) -> None:
         return
     try:
         store_auth.ensure_planted_exercise(scenario_id, title=str(ir.get("name") or scenario_id),
-                                           objective_id=objective["id"], placement_digest=placement_digest(plan))
+                                           objective_id=objective["id"], placement_digest=placement_digest(plan),
+                                           objective_kind=objective.get("student_brief") or objective.get("kind"))
     except Exception:       # the approval itself stands; the instructor can still create the exercise by hand
         log.exception("could not create the planted exercise definition for %s", scenario_id)
 

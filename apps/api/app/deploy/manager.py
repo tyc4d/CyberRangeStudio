@@ -38,6 +38,8 @@ _UP_ATTEMPTS = 3
 _PROJECT_ONLY_OPERATIONS = {"ps", "down"}
 
 
+from app.flags.scrub import scrub  # noqa: E402
+
 def project_name(scenario_id: str) -> str:
     return f"cr-demo-{validate_id(scenario_id)}"
 
@@ -65,6 +67,8 @@ def _db() -> sqlite3.Connection:
 
 def record(scenario_id: str, action: str, state: str, details: dict[str, Any]) -> dict[str, Any]:
     scenario_id = validate_id(scenario_id)
+    # Diagnostics can carry container log tails and guest error text: an exercise flag never stays in them.
+    details = scrub(details)
     recorded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with _db() as db:
         cursor = db.execute(
@@ -891,14 +895,26 @@ def _flag_lab_id(scenario_id: str, backend: str) -> str | None:
     return None
 
 
-def _plant_flag(scenario_id: str, *, backend: str, lab_id: str, deploy_mode: str = "analysis",
-                transport: Any = None, vmid: Any = None, generation_id: Any = None) -> dict[str, Any] | None:
-    """Plant the approved flag in the instructor lab that is up now, as the real ``flag`` stage.
+def _flag_stage(result: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Close the real ``flag`` stage with what happened and return state only (no flag, no guest output)."""
+    from app.flags import planter
+    if result is None:
+        return None
+    planted = result.get("state") == "planted"
+    events.close(planted, None if planted else f"{result.get('state')}: {result.get('error_code')}")
+    return planter.summary(result)
 
-    The worker is the one this deployment itself pinned (VMID and reservation generation); the planter
-    proves it again under the backend's lock before it writes. The outcome never changes whether the
-    deployment succeeded: a running lab can have a flag that is failed, unsupported or unknown.
-    Returns state only (no flag, no guest output), or None when this scenario plants no flag.
+
+def _plant_flag(scenario_id: str, approved: dict[str, Any] | None, *, backend: str, lab_id: str,
+                deploy_mode: str = "analysis", transport: Any = None, vmid: Any = None,
+                generation_id: Any = None, nonce: Any = None, compose_sha256: Any = None,
+                services: Any = None, refuse: str | None = None) -> dict[str, Any] | None:
+    """Plant, in the instructor lab that this deployment just brought up, what was approved before ``up``.
+
+    The lab is pinned by what this ``up`` returned: VMID, reservation generation, the creation nonce
+    (hashed here and dropped) and the Compose digest. The planter proves all of them again under the
+    backend's lock before every command. The outcome never changes whether the deployment succeeded.
+    Returns state only, or None when this scenario plants no flag.
     """
     from app.flags import planter
     proxmox = backend == "proxmox"
@@ -907,13 +923,53 @@ def _plant_flag(scenario_id: str, *, backend: str, lab_id: str, deploy_mode: str
         deploy_mode=deploy_mode, role="worker", transport=transport,
         vmid=vmid if isinstance(vmid, int) and not isinstance(vmid, bool) else None,
         host_id="worker" if proxmox else None,
-        generation_id=generation_id if isinstance(generation_id, str) else None)
-    result = planter.plant_lab(context, on_start=lambda: events.stage("flag"))
-    if result is None:
+        generation_id=generation_id if isinstance(generation_id, str) else None,
+        nonce_sha256=planter.nonce_digest(nonce),
+        compose_sha256=compose_sha256 if isinstance(compose_sha256, str) else None,
+        services=frozenset(services) if services is not None else None)
+    return _flag_stage(planter.plant_lab(context, approved, on_start=lambda: events.stage("flag"), refuse=refuse))
+
+
+def _replant_flag(lab_id: str | None, *, transport: Any = None, vmid: Any = None,
+                  generation_id: Any = None) -> dict[str, Any] | None:
+    """Plant again in a lab that already has a flag round, from what that round recorded at its first plant."""
+    from app.flags import planter
+    if not lab_id:
         return None
-    planted = result.get("state") == "planted"
-    events.close(planted, None if planted else f"{result.get('state')}: {result.get('error_code')}")
-    return planter.summary(result)
+    return _flag_stage(planter.replant_lab(lab_id, transport=transport, vmid=vmid, generation_id=generation_id,
+                                           on_start=lambda: events.stage("flag")))
+
+
+def _compose_services(compose: str) -> set[str]:
+    try:
+        return set((yaml.safe_load(compose) or {}).get("services") or {})
+    except yaml.YAMLError:
+        return set()
+
+
+def _prepare_flag(scenario_id: str) -> dict[str, Any] | None:
+    """What is approved for the flag right now, fixed BEFORE the lab is brought up."""
+    try:
+        from app.flags import planter
+        return planter.prepare(scenario_id)
+    except Exception:
+        return None
+
+
+def _local_isolation_confirmed(report: Any) -> bool:
+    return bool(isinstance(report, dict) and report.get("checked") is True and report.get("isolated") is True)
+
+
+def _void_flag(lab_id: str | None, code: str) -> dict[str, Any] | None:
+    """The lab's earlier read-back no longer counts; return the round's state for the record."""
+    from app.flags import planter, rounds
+    if not lab_id:
+        return None
+    try:
+        planter.invalidate(lab_id, code)
+        return planter.summary(rounds.for_lab(lab_id))
+    except Exception:
+        return {"round_id": None, "state": "unknown", "placement_verified": False, "error_code": "state_not_recorded"}
 
 
 def _end_flag_round(lab_id: str | None) -> None:
@@ -930,7 +986,7 @@ def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = Non
           deploy_mode: str = "analysis") -> dict[str, Any]:
     """Deploy one scenario (see ``_do_up``) and publish the stages it reaches to live viewers."""
     with events.run(scenario_id, "up", _observed_backend()) as finish:
-        result = _do_up(scenario_id, expose, lan_host, deploy_mode)
+        result = scrub(_do_up(scenario_id, expose, lan_host, deploy_mode))
         finish(result)
         return result
 
@@ -977,9 +1033,8 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
                     existing["details"].get("compose_source_sha256") == source_digest):
                 # The same lab keeps its flag round; planting again is idempotent and re-proves the read-back.
                 lab_id = existing["details"].get("flag_lab_id") or f"inst-{existing.get('generation_id')}"
-                flag = _plant_flag(scenario_id, backend="proxmox", lab_id=lab_id, transport=_proxmox_backend(),
-                                   vmid=existing["vmid"], generation_id=existing.get("generation_id"),
-                                   deploy_mode=str(existing["details"].get("deploy_mode") or "analysis"))
+                flag = _replant_flag(lab_id, transport=_proxmox_backend(), vmid=existing["vmid"],
+                                     generation_id=existing.get("generation_id"))
                 audit = record(scenario_id, "up", "running", {**existing["details"], "already_running": True,
                                                                  "isolation": existing_isolation,
                                                                  "flag_lab_id": lab_id, "flag": flag})
@@ -991,6 +1046,7 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
                     "error": "an owned Proxmox deployment already exists; stop it before replacing its Compose plan",
                     "command_result": {"returncode": 2, "stdout": "", "stderr": "existing deployment must be stopped first"}}
         backend = _proxmox_backend()
+        approved_flag = _prepare_flag(scenario_id)      # fixed before the lab exists; not read again after up
         try:
             if deploy_mode == "training":
                 outcome = backend.up(scenario_id, compose, host_id="worker", attach_lab_network=False,
@@ -1002,6 +1058,8 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
             outcome = {"ok": False, "state": "failed", "error": f"Proxmox deployment failed: {type(exc).__name__}"}
         # The student's private key is handed back exactly once and never written to the audit DB.
         student_access = outcome.pop("access", None) if isinstance(outcome, dict) else None
+        # The worker's creation nonce pins the flag planter to this exact VM. It is never recorded.
+        creation_nonce = outcome.pop("creation_nonce", None) if isinstance(outcome, dict) else None
         success = outcome.get("ok") is True and outcome.get("state") == "running"
         isolation = None
         if success:
@@ -1027,9 +1085,10 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
         if success:
             # After the worker is up, owned and proven isolated; before the deployment is reported ready.
             flag_lab_id = f"inst-{outcome.get('generation_id')}"
-            flag = _plant_flag(scenario_id, backend="proxmox", lab_id=flag_lab_id, transport=backend,
+            flag = _plant_flag(scenario_id, approved_flag, backend="proxmox", lab_id=flag_lab_id, transport=backend,
                                vmid=outcome.get("vmid"), generation_id=outcome.get("generation_id"),
-                               deploy_mode=deploy_mode)
+                               deploy_mode=deploy_mode, nonce=creation_nonce,
+                               compose_sha256=outcome.get("compose_sha256"), services=_compose_services(compose))
         state = "running" if success else str(outcome.get("state") or "failed")
         details = {"backend": "proxmox", "vmid": outcome.get("vmid"), "host_id": "worker",
                    "generation_id": outcome.get("generation_id"), "deploy_mode": deploy_mode,
@@ -1091,8 +1150,13 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
         if healthy:
             # Same generated environment is already up and healthy: starting it again must
             # not recreate the database or move published ports.
-            lab_id = _flag_lab_id(scenario_id, "local-docker") or f"local-{secrets.token_hex(8)}"
-            flag = _plant_flag(scenario_id, backend="local-docker", lab_id=lab_id)
+            lab_id = _flag_lab_id(scenario_id, "local-docker")
+            running_isolation = host_isolation_report(scenario_id)
+            if _local_isolation_confirmed(running_isolation):
+                flag = _replant_flag(lab_id)
+            else:
+                # Nothing is written while the lab's isolation is not confirmed, and the old read-back is void.
+                flag = _void_flag(lab_id, "isolation_unconfirmed")
             audit = record(scenario_id, "up", "running", {"already_running": True, "compose_sha256": fingerprint,
                                                           "published_ports": before["published_ports"],
                                                           "flag_lab_id": lab_id, "flag": flag})
@@ -1100,8 +1164,11 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
                     "message": "環境已在執行且與目前的 IaC 相同；沒有重建任何容器，連接埠維持不變。",
                     "command_result": {"returncode": 0, "stdout": "", "stderr": "already running; nothing changed"},
                     "deployment_record": audit, "expose": expose, "lan_host": resolved_host, "attempts": [],
-                    "isolation_preflight": preflight, "host_isolation": host_isolation_report(scenario_id)}
+                    "isolation_preflight": preflight, "host_isolation": running_isolation}
     replacing = before["state"] != "not_created"
+    approved_flag = _prepare_flag(scenario_id)          # fixed before the environment is (re)created
+    if replacing:
+        _end_flag_round(_flag_lab_id(scenario_id, "local-docker"))   # the old environment is replaced
     capacity = capacity_preflight(scenario_id)
     if not capacity["ok"] and not replacing:
         audit = record(scenario_id, "up", "rejected", {"reason": "insufficient host capacity", "capacity": capacity})
@@ -1178,7 +1245,16 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
     flag, flag_lab_id = None, None
     if success:
         flag_lab_id = f"local-{secrets.token_hex(8)}"        # a new local environment is a new lab
-        flag = _plant_flag(scenario_id, backend="local-docker", lab_id=flag_lab_id)
+        local_services: set[str] = set()
+        if approved_flag is not None:
+            try:
+                local_services = _compose_services(get_generated(scenario_id)["compose"])
+            except (FileNotFoundError, PlanError, KeyError):
+                local_services = set()
+        flag = _plant_flag(scenario_id, approved_flag, backend="local-docker", lab_id=flag_lab_id,
+                           compose_sha256=fingerprint, services=local_services,
+                           # Local QA plants only into a lab whose isolation from the host is confirmed.
+                           refuse=None if _local_isolation_confirmed(isolation) else "isolation_unconfirmed")
     if not success:
         live = {**live, "state": "error", "error": result["stderr"] or live.get("error")}
     details = {"exit_code": result["returncode"], "stdout": result["stdout"], "stderr": result["stderr"],
@@ -1441,7 +1517,9 @@ def do_down(scenario_id: str) -> dict[str, Any]:
                 "command_result": {"returncode": 0 if recovered else 2, "stdout": "", "stderr": error},
                 "deployment_record": audit}
     flag_lab_id = _flag_lab_id(scenario_id, "local-docker")
-    result = _compose_command(scenario_id, "down", ["-v", "--remove-orphans"], timeout=180)
+    from app.flags import planter
+    with planter.local_lock(scenario_id):        # never tear down between a flag write and its read-back
+        result = _compose_command(scenario_id, "down", ["-v", "--remove-orphans"], timeout=180)
     state = "stopped" if result["returncode"] == 0 else "failed"
     if state == "stopped":
         _end_flag_round(flag_lab_id)
@@ -1457,7 +1535,7 @@ def do_down(scenario_id: str) -> dict[str, Any]:
 def do_reset(scenario_id: str) -> dict[str, Any]:
     """Reset the active worker (see ``_do_reset``) and publish the stages it reaches to live viewers."""
     with events.run(scenario_id, "reset", _observed_backend()) as finish:
-        result = _do_reset(scenario_id)
+        result = scrub(_do_reset(scenario_id))
         finish(result)
         return result
 
@@ -1477,18 +1555,28 @@ def _do_reset(scenario_id: str) -> dict[str, Any]:
     if existing is None or existing.get("orphan"):
         return {"scenario_id": scenario_id, "backend": selected, "state": "failed", "ok": False,
                 "error": "active owned Proxmox worker deployment is required for reset"}
+    lab_id = _flag_lab_id(scenario_id, "proxmox") or f"inst-{existing.get('generation_id')}"
+    try:
+        # The rollback removes the planted flag (it is not in the snapshot). The read-back stops counting
+        # BEFORE the rollback starts, so a reset that fails half-way can never leave a "planted" behind.
+        from app.flags import planter
+        planter.invalidate(lab_id)
+    except Exception as exc:
+        return {"scenario_id": scenario_id, "backend": selected, "state": "failed", "ok": False,
+                "error": f"reset refused: the flag state could not be updated ({type(exc).__name__})"}
     try:
         outcome = _proxmox_backend().reset(scenario_id, vmid=existing["vmid"], host_id=existing["host_id"])
     except Exception as exc:
-        outcome = {"ok": False, "state": "failed", "error": f"Proxmox reset failed: {type(exc).__name__}"}
+        blocked = "unresolved flag operation" in str(exc)
+        outcome = {"ok": False, "state": "failed",
+                   "error": ("Proxmox reset refused: an earlier flag operation in this lab is not finished"
+                             if blocked else f"Proxmox reset failed: {type(exc).__name__}")}
     success = outcome.get("ok") is True
     flag = None
     if success:
-        # The rollback removed the planted flag (it is not in the snapshot): same lab, same round, plant again.
-        lab_id = _flag_lab_id(scenario_id, "proxmox") or f"inst-{existing.get('generation_id')}"
-        flag = _plant_flag(scenario_id, backend="proxmox", lab_id=lab_id, transport=_proxmox_backend(),
-                           vmid=existing["vmid"], generation_id=existing.get("generation_id"),
-                           deploy_mode=str((existing.get("details") or {}).get("deploy_mode") or "analysis"))
+        # Same lab, same round: plant again and read back again.
+        flag = _replant_flag(lab_id, transport=_proxmox_backend(), vmid=existing["vmid"],
+                             generation_id=existing.get("generation_id"))
     audit = record(scenario_id, "reset", "running" if success else "failed",
                    {"backend": "proxmox", "vmid": existing["vmid"], "host_id": existing["host_id"],
                     "result": outcome, "flag": flag})

@@ -84,10 +84,12 @@ def _migrate_flag_planting(c: sqlite3.Connection) -> None:
     flag and source, and old submissions keep their text. A planted exercise stores an EMPTY flag
     (never a placeholder that could be submitted); its flag exists only per lab round."""
     _add_columns(c, "exercises", (("revision", "INTEGER NOT NULL DEFAULT 1"), ("objective_id", "TEXT"),
-                                  ("placement_digest", "TEXT"), ("auto_created", "INTEGER NOT NULL DEFAULT 0")))
-    # Planted exercises record every attempt as digest + length + verdict only, bound to its round.
+                                  ("placement_digest", "TEXT"), ("auto_created", "INTEGER NOT NULL DEFAULT 0"),
+                                  ("objective_kind", "TEXT")))
+    # Planted exercises record every attempt as digest + length + verdict only, bound to its round. Every
+    # attempt also records the exercise revision it was made under (NULL = before revisions = revision 1).
     _add_columns(c, "flag_submissions", (("round_id", "TEXT"), ("submitted_digest", "TEXT"),
-                                         ("submitted_len", "INTEGER")))
+                                         ("submitted_len", "INTEGER"), ("exercise_revision", "INTEGER")))
     c.execute(
         """CREATE TABLE IF NOT EXISTS flag_rounds (
             round_id TEXT PRIMARY KEY, scenario_id TEXT NOT NULL,
@@ -101,7 +103,17 @@ def _migrate_flag_planting(c: sqlite3.Connection) -> None:
             created_at REAL, updated_at REAL, verified_at REAL, superseded_at REAL, ended_at REAL
         )"""
     )
+    _add_columns(c, "flag_rounds", (("objective_kind", "TEXT"), ("placement_json", "TEXT"), ("nonce_sha256", "TEXT"),
+                                    ("compose_sha256", "TEXT"), ("lab_host_id", "TEXT"), ("container_id", "TEXT")))
     c.execute("CREATE INDEX IF NOT EXISTS ix_flag_rounds_owner ON flag_rounds(scenario_id, owner_kind, owner_id)")
+    # Who approved which flag placement. Kept here, not in the Scenario IR: an approval object that
+    # arrives inside an edited IR proves nothing about who approved it.
+    c.execute(
+        """CREATE TABLE IF NOT EXISTS flag_approvals (
+            scenario_id TEXT PRIMARY KEY, placement_digest TEXT NOT NULL, connections_digest TEXT NOT NULL,
+            ir_version INTEGER, approved_by INTEGER NOT NULL, approved_at REAL NOT NULL
+        )"""
+    )
     c.execute(
         """CREATE TABLE IF NOT EXISTS flag_audit (
             id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, actor_id INTEGER, scenario_id TEXT,
@@ -288,9 +300,10 @@ def record_submission(student_id: int, scenario_id: str, submitted: str) -> dict
         cur = c.execute(
             "INSERT INTO flag_submissions(student_id,scenario_id,submitted,correct,ts,submitted_digest,submitted_len) "
             "VALUES(?,?,?,?,?,?,?)",
-            (student_id, scenario_id, None if planted else submitted, int(correct), now,
-             hashlib.sha256((submitted or "").encode("utf-8")).hexdigest() if planted else None,
-             len(submitted or "") if planted else None),
+            (student_id, scenario_id, None if planted or _digest_only(submitted) else submitted, int(correct), now,
+             hashlib.sha256((submitted or "").encode("utf-8")).hexdigest()
+             if planted or _digest_only(submitted) else None,
+             len(submitted or "") if planted or _digest_only(submitted) else None),
         )
     return {"id": cur.lastrowid, "student_id": student_id, "scenario_id": scenario_id, "correct": correct, "ts": now}
 
@@ -318,6 +331,41 @@ FLAG_RATE_MAX = int(os.getenv("CR_FLAG_RATE_MAX", "10"))           # attempts al
 FLAG_RATE_WINDOW = float(os.getenv("CR_FLAG_RATE_WINDOW", "60"))   # ... per this many seconds, per student+exercise
 
 
+def _digest_only(value: Any) -> bool:
+    """A value shaped like a platform flag is never stored as text, whatever the exercise's flag source is
+    now: it may be the real flag of some lab round (for example one planted before the source was changed)."""
+    from app.flags.scrub import PLATFORM_FLAG
+    return isinstance(value, str) and PLATFORM_FLAG.search(value) is not None
+
+
+# ---------- server-kept approval of a flag placement ----------
+
+def record_flag_approval(scenario_id: str, *, placement_digest: str, connections_digest: str,
+                         ir_version: Any, approved_by: int) -> None:
+    """An instructor session approved exactly this placement, these connections and this scenario version."""
+    with _LOCK, _conn() as c:
+        c.execute("INSERT OR REPLACE INTO flag_approvals(scenario_id,placement_digest,connections_digest,ir_version,"
+                  "approved_by,approved_at) VALUES(?,?,?,?,?,?)",
+                  (scenario_id, placement_digest, connections_digest,
+                   ir_version if isinstance(ir_version, int) and not isinstance(ir_version, bool) else None,
+                   approved_by, time.time()))
+
+
+def clear_flag_approval(scenario_id: str) -> None:
+    with _LOCK, _conn() as c:
+        c.execute("DELETE FROM flag_approvals WHERE scenario_id=?", (scenario_id,))
+
+
+def flag_approval_matches(scenario_id: str, *, placement_digest: Any, connections_digest: Any,
+                          ir_version: Any) -> bool:
+    with _LOCK, _conn() as c:
+        row = c.execute("SELECT * FROM flag_approvals WHERE scenario_id=?", (scenario_id,)).fetchone()
+    return (row is not None and isinstance(placement_digest, str) and isinstance(connections_digest, str)
+            and hmac.compare_digest(row["placement_digest"], placement_digest)
+            and hmac.compare_digest(row["connections_digest"], connections_digest)
+            and row["ir_version"] == ir_version)
+
+
 class FlagNotReady(Exception):
     """A planted exercise cannot be scored now: the caller's own lab round has no verified flag."""
 
@@ -339,7 +387,8 @@ def _exercise(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return {"scenario_id": row["scenario_id"], "title": row["title"], "difficulty": row["difficulty"],
             "description": row["description"],
             "flag_set": bool(row["flag"]) or row["flag_source"] == PLANTED, "flag_source": row["flag_source"],
-            "proof_id": row["proof_id"], "objective_id": row["objective_id"], "revision": row["revision"],
+            "proof_id": row["proof_id"], "objective_id": row["objective_id"],
+            "objective_kind": row["objective_kind"], "revision": row["revision"],
             "auto_created": bool(row["auto_created"]), "created_at": row["created_at"],
             "updated_at": row["updated_at"]}
 
@@ -350,7 +399,7 @@ def upsert_exercise(scenario_id: str, *, title: str | None = None, difficulty: s
     """Mark a scenario as an exercise, or update one. A new exercise needs a title and a flag; on update every
     field left as None keeps its value. Raises ValueError on bad input.
 
-    ``planted`` ({"objective_id", "placement_digest"}) is the instructor's explicit choice of the automatic
+    ``planted`` ({"objective_id", "objective_kind", "placement_digest"}) is the instructor's explicit choice of the automatic
     flag instead of a typed one. Changing the flag source in either direction starts a new revision: rounds
     planted before it no longer score."""
     if planted is not None and flag is not None:
@@ -376,11 +425,13 @@ def upsert_exercise(scenario_id: str, *, title: str | None = None, difficulty: s
             if not title or (flag is None and planted is None):
                 raise ValueError("a new exercise needs a title and a flag")
             c.execute("INSERT INTO exercises(scenario_id,title,flag,difficulty,description,flag_source,proof_id,"
-                      "created_at,updated_at,objective_id,placement_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                      "created_at,updated_at,objective_id,placement_digest,objective_kind) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                       (scenario_id, title, flag or "", difficulty or "medium", (description or "").strip(),
                        PLANTED if planted is not None else flag_source,
                        proof_id if flag_source == "marker" and planted is None else None, now, now,
-                       (planted or {}).get("objective_id"), (planted or {}).get("placement_digest")))
+                       (planted or {}).get("objective_id"), (planted or {}).get("placement_digest"),
+                       (planted or {}).get("objective_kind")))
         else:
             c.execute("UPDATE exercises SET title=?, difficulty=?, description=?, updated_at=? WHERE scenario_id=?",
                       (title if title is not None else row["title"],
@@ -388,41 +439,54 @@ def upsert_exercise(scenario_id: str, *, title: str | None = None, difficulty: s
                        description.strip() if description is not None else row["description"], now, scenario_id))
             if flag is not None:
                 c.execute("UPDATE exercises SET flag=?, flag_source=?, proof_id=?, revision=revision+?, "
-                          "objective_id=NULL, placement_digest=NULL WHERE scenario_id=?",
+                          "objective_id=NULL, placement_digest=NULL, objective_kind=NULL WHERE scenario_id=?",
                           (flag, flag_source, proof_id if flag_source == "marker" else None,
                            int(row["flag_source"] == PLANTED), scenario_id))
             elif planted is not None:
                 c.execute("UPDATE exercises SET flag='', flag_source=?, proof_id=NULL, revision=revision+?, "
-                          "objective_id=?, placement_digest=? WHERE scenario_id=?",
+                          "objective_id=?, placement_digest=?, objective_kind=? WHERE scenario_id=?",
                           (PLANTED, int(row["flag_source"] != PLANTED), planted.get("objective_id"),
-                           planted.get("placement_digest"), scenario_id))
+                           planted.get("placement_digest"), planted.get("objective_kind"), scenario_id))
         return _exercise(c.execute("SELECT * FROM exercises WHERE scenario_id=?", (scenario_id,)).fetchone())
 
 
-def ensure_planted_exercise(scenario_id: str, *, title: str, objective_id: str,
-                            placement_digest: str) -> dict[str, Any] | None:
+def ensure_planted_exercise(scenario_id: str, *, title: str, objective_id: str, placement_digest: str,
+                            objective_kind: str | None = None) -> dict[str, Any] | None:
     """The exercise definition that an approved teaching plan with a flag placement implies.
 
     Creates it (``flag_source: planted``, nothing planted yet) so it can be assigned before any lab exists,
-    or refreshes the objective of one that is already planted. An exercise whose flag an instructor typed
-    or took from the exploit marker is returned untouched: the automatic flag never replaces that choice."""
+    or refreshes the objective of one that is already planted. A flag an instructor chose is never
+    replaced: an exercise with a typed or marker flag is returned untouched, and a flag that was set
+    through the older set-flag route before any exercise existed becomes a typed exercise with that flag."""
     if not scenario_id or not objective_id or not placement_digest:
         raise ValueError("scenario_id, objective_id and placement_digest are required")
     now = time.time()
     with _LOCK, _conn() as c:
         row = c.execute("SELECT * FROM exercises WHERE scenario_id=?", (scenario_id,)).fetchone()
         if row is None:
-            c.execute("INSERT INTO exercises(scenario_id,title,flag,difficulty,description,flag_source,proof_id,"
-                      "created_at,updated_at,objective_id,placement_digest,auto_created) "
-                      "VALUES(?,?,'','medium','',?,NULL,?,?,?,?,1)",
-                      (scenario_id, (title or "").strip() or scenario_id, PLANTED, now, now, objective_id,
-                       placement_digest))
-        elif row["flag_source"] == PLANTED and (row["objective_id"], row["placement_digest"]) != (
-                objective_id, placement_digest):
+            chosen = c.execute("SELECT value FROM flags WHERE scenario_id=?", (scenario_id,)).fetchone()
+            if chosen is not None and chosen["value"]:
+                c.execute("INSERT INTO exercises(scenario_id,title,flag,difficulty,description,flag_source,proof_id,"
+                          "created_at,updated_at,auto_created) VALUES(?,?,?,'medium','','value',NULL,?,?,1)",
+                          (scenario_id, (title or "").strip() or scenario_id, chosen["value"], now, now))
+            else:
+                c.execute("INSERT INTO exercises(scenario_id,title,flag,difficulty,description,flag_source,proof_id,"
+                          "created_at,updated_at,objective_id,placement_digest,auto_created,objective_kind) "
+                          "VALUES(?,?,'','medium','',?,NULL,?,?,?,?,1,?)",
+                          (scenario_id, (title or "").strip() or scenario_id, PLANTED, now, now, objective_id,
+                           placement_digest, objective_kind))
+        elif row["flag_source"] == PLANTED and (row["objective_id"], row["placement_digest"], row["objective_kind"]) != (
+                objective_id, placement_digest, objective_kind):
             # A live lab keeps the placement it was deployed with; this only affects rounds opened later.
-            c.execute("UPDATE exercises SET objective_id=?, placement_digest=?, updated_at=? WHERE scenario_id=?",
-                      (objective_id, placement_digest, now, scenario_id))
+            c.execute("UPDATE exercises SET objective_id=?, placement_digest=?, objective_kind=?, updated_at=? "
+                      "WHERE scenario_id=?", (objective_id, placement_digest, objective_kind, now, scenario_id))
         return _exercise(c.execute("SELECT * FROM exercises WHERE scenario_id=?", (scenario_id,)).fetchone())
+
+
+def planted_scenario_ids() -> set[str]:
+    """Scenarios whose exercise uses the planted flag: their plan, IaC and exports show where it goes."""
+    with _LOCK, _conn() as c:
+        return {row[0] for row in c.execute("SELECT scenario_id FROM exercises WHERE flag_source=?", (PLANTED,))}
 
 
 def get_exercise(scenario_id: str) -> dict[str, Any] | None:
@@ -445,9 +509,13 @@ def assigned_exercises(student_id: int) -> list[dict[str, Any]]:
 
 
 def _score(c: sqlite3.Connection, student_id: int, scenario_id: str, round_id: str | None = None,
-           *, by_round: bool = False) -> dict[str, Any]:
-    """Attempts and solved state. ``by_round`` counts one flag round only (no round: nothing counted)."""
+           *, by_round: bool = False, revision: int | None = None) -> dict[str, Any]:
+    """Attempts and solved state under one exercise revision. ``by_round`` counts one flag round only
+    (no round: nothing counted). Attempts made before a change of the flag source do not count after it."""
     q, args = "FROM flag_submissions WHERE student_id=? AND scenario_id=?", [student_id, scenario_id]
+    if revision is not None:
+        q += " AND COALESCE(exercise_revision, 1)=?"
+        args.append(revision)
     if by_round:
         q += " AND round_id IS ?"
         args.append(round_id if round_id is not None else "\x00no-round")
@@ -458,15 +526,22 @@ def _score(c: sqlite3.Connection, student_id: int, scenario_id: str, round_id: s
 
 
 def _exercise_score(c: sqlite3.Connection, student_id: int, scenario_id: str) -> dict[str, Any]:
-    """Score as shown to people. A planted exercise is scored per lab round: the student's current round
-    only, so a solved earlier round does not solve a new lab. Earlier rounds stay in the table as history."""
-    row = c.execute("SELECT flag_source FROM exercises WHERE scenario_id=?", (scenario_id,)).fetchone()
-    if row is None or row["flag_source"] != PLANTED:
+    """Score as shown to people, always under the exercise's current revision.
+
+    A planted exercise is scored per lab round: the student's newest round (live or ended), so a solved
+    earlier round does not solve a new lab; earlier rounds stay in the table as history. ``flag_state``
+    says whether a flag can be submitted NOW, which is a different question from what was solved."""
+    row = c.execute("SELECT flag_source, revision FROM exercises WHERE scenario_id=?", (scenario_id,)).fetchone()
+    if row is None:
         return _score(c, student_id, scenario_id)
+    if row["flag_source"] != PLANTED:
+        return _score(c, student_id, scenario_id, revision=row["revision"])
     from app.flags import rounds
     current = rounds.current_round(c, scenario_id, student_id)
-    return {**_score(c, student_id, scenario_id, current["round_id"] if current else None, by_round=True),
-            "flag_state": current["state"] if current else "planned"}
+    mine = current if current and current["exercise_revision"] == row["revision"] else None
+    return {**_score(c, student_id, scenario_id, mine["round_id"] if mine else None, by_round=True,
+                     revision=row["revision"]),
+            "flag_state": rounds.eligibility(current, student_id, row["revision"])}
 
 
 def exercise_score(student_id: int, scenario_id: str) -> dict[str, Any]:
@@ -505,7 +580,8 @@ def submit_flag(student_id: int, scenario_id: str, submitted: str, *, rate_max: 
             expected = row["flag"]
         correct = bool(expected) and hmac.compare_digest(value.encode("utf-8"), expected.encode("utf-8"))
         del expected
-        score = _score(c, student_id, scenario_id, round_id, by_round=planted)
+        revision = row["revision"]
+        score = _score(c, student_id, scenario_id, round_id, by_round=planted, revision=revision)
         if score["solved"]:
             return {"scenario_id": scenario_id, "correct": correct, "solved": True, "already_solved": True,
                     "attempts": score["attempts"], "solved_at": score["solved_at"]}
@@ -514,12 +590,13 @@ def submit_flag(student_id: int, scenario_id: str, submitted: str, *, rate_max: 
         if len(recent) >= rate_max:
             oldest = recent[len(recent) - rate_max]["ts"]
             raise RateLimited(max(1, int(oldest + rate_window - now + 0.999)))
+        digest_only = planted or _digest_only(value)
         c.execute("INSERT INTO flag_submissions(student_id,scenario_id,submitted,correct,ts,round_id,"
-                  "submitted_digest,submitted_len) VALUES(?,?,?,?,?,?,?,?)",
-                  (student_id, scenario_id, None if planted else value, int(correct), now, round_id,
-                   hashlib.sha256(value.encode("utf-8")).hexdigest() if planted else None,
-                   len(value) if planted else None))
-        score = _score(c, student_id, scenario_id, round_id, by_round=planted)
+                  "submitted_digest,submitted_len,exercise_revision) VALUES(?,?,?,?,?,?,?,?,?)",
+                  (student_id, scenario_id, None if digest_only else value, int(correct), now, round_id,
+                   hashlib.sha256(value.encode("utf-8")).hexdigest() if digest_only else None,
+                   len(value) if digest_only else None, revision))
+        score = _score(c, student_id, scenario_id, round_id, by_round=planted, revision=revision)
     return {"scenario_id": scenario_id, "correct": correct, "solved": score["solved"], "already_solved": False,
             "attempts": score["attempts"], "solved_at": score["solved_at"]}
 

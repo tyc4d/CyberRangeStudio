@@ -1,8 +1,10 @@
 """Flag planting on the student lab path: each student's own worker, pinned by what their ``up`` returned."""
+import hashlib
 import json
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,31 +17,42 @@ from app.deploy.backends.proxmox import ProxmoxBackendError, _placement_lock, _r
 from app.flags import planter, profiles, rounds  # noqa: E402
 from app.flags.test_planter import FakeGuest, host, plan_with  # noqa: E402
 from app.planner.topology import connections_digest  # noqa: E402
-from test_student_labs import SCN, FakeFarm, farm as base_farm, settle, state, student  # noqa: E402,F401
+from test_student_labs import COMPOSE, SCN, FakeFarm, farm as base_farm, settle, state, student  # noqa: E402,F401
 
 
 class FlagFarm(FakeFarm):
-    """FakeFarm plus the fenced guest session, with the real backend's reservation and generation rule."""
+    """FakeFarm plus the fenced guest session, with the real backend's identity rule: the active reservation,
+    its generation, the worker's creation nonce and the Compose it was deployed with."""
 
     def __init__(self, tmp):
         super().__init__(tmp)
-        self.guests, self.fences, self.fault = {}, [], None
+        self.guests, self.fences, self.fault, self.nonces = {}, [], None, {}
+
+    def up(self, scenario_id, compose_yaml, **kwargs):
+        outcome = super().up(scenario_id, compose_yaml, **kwargs)
+        if outcome.get("ok"):
+            self.nonces[outcome["vmid"]] = f"nonce-{outcome['vmid']}-{outcome['generation_id'][:6]}"
+            outcome.update(creation_nonce=self.nonces[outcome["vmid"]],
+                           compose_sha256=hashlib.sha256(compose_yaml.encode()).hexdigest())
+        return outcome
 
     @contextmanager
-    def fenced_guest_session(self, scenario_id, *, vmid, host_id, generation_id):
+    def fenced_guest_session(self, scenario_id, *, vmid, host_id, generation_id, role, nonce_sha256, compose_sha256):
         self.fences.append((scenario_id, vmid, host_id))
         with _placement_lock(self.settings.reservation_db) as db:
             held = _reservation(db, vmid)
             if (held is None or held["scenario_id"] != scenario_id or held["host_id"] != host_id
-                    or held["state"] != "active" or held["generation_id"] != generation_id):
-                raise ProxmoxBackendError("fenced guest session requires its matching active reservation generation")
+                    or held["state"] != "active" or held["generation_id"] != generation_id or role != "worker"
+                    or hashlib.sha256(self.nonces.get(vmid, "").encode()).hexdigest() != nonce_sha256
+                    or compose_sha256 != hashlib.sha256(COMPOSE.encode()).hexdigest()):
+                raise ProxmoxBackendError("fenced guest session requires this lab's full identity")
             guest = self.guests.setdefault(vmid, FakeGuest())
             guest.fault = self.fault
 
-            def run(service_id, argv, timeout=60):
-                code, out, err = guest.run(service_id, argv)
+            def run(service_id, argv, timeout=60, input_data=None):
+                code, out, err = guest.run(service_id, argv, input_data)
                 return {"exitcode": code, "stdout": out, "stderr": err}
-            yield run
+            yield SimpleNamespace(run=run, container_id=guest.container_id)
 
 
 @pytest.fixture
@@ -51,6 +64,8 @@ def farm(base_farm, tmp_path):      # noqa: F811
                         "placement_digest": profiles.placement_digest(plan)}
     store.create({"id": SCN, "name": "lab", "ir_version": 1, "actions": [], "relations": [], "services": [],
                   "environment_plan": plan})
+    store_auth.record_flag_approval(SCN, placement_digest=profiles.placement_digest(plan),
+                                    connections_digest=connections_digest(plan), ir_version=1, approved_by=1)
     store_auth.ensure_planted_exercise(SCN, title="lab", objective_id=plan["scoring_objective_id"],
                                        placement_digest=profiles.placement_digest(plan))
     fake.tmp = tmp_path
@@ -88,7 +103,9 @@ def test_each_students_flag_goes_into_their_own_worker_and_only_scores_for_them(
         assert flag.encode() not in kept
         assert flag not in json.dumps(provisioning.lab_view(alice)) + json.dumps(provisioning.list_live())
     record = next(r for r in manager.records(SCN) if r["action"] == "lab_up")
-    assert record["details"]["result"]["flag"]["state"] == "planted" and "lab_nonce" not in json.dumps(record)
+    assert record["details"]["result"]["flag"]["state"] == "planted"
+    for hidden in ("lab_nonce", "creation_nonce", *farm.nonces.values()):          # the nonces are never recorded
+        assert hidden not in json.dumps(manager.records(SCN)) and hidden.encode() not in kept
 
 
 def test_the_manager_record_of_the_scenario_cannot_stand_in_for_a_students_worker(farm):
@@ -148,8 +165,99 @@ def test_a_typed_exercise_starts_labs_without_any_planting(farm):
 
 
 def test_planting_never_raises_into_provisioning(farm, monkeypatch):
-    monkeypatch.setattr(planter, "approved_placement", lambda sid: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(planter, "plant_and_verify", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     alice = student("alice")
     assert start(alice)["state"] == "ready"
     with pytest.raises(store_auth.FlagNotReady):
         store_auth.submit_flag(alice, SCN, "CR{" + "0" * 32 + "}")
+
+
+# ----------------------------------------------------------------------------- review counter-examples
+
+def test_a_worker_whose_creation_nonce_does_not_match_gets_nothing_written(farm, monkeypatch):
+    """Critical 1 on the student path: same VMID, same reservation generation, another VM behind it."""
+    real_up = FlagFarm.up
+
+    def replaced(self, *args, **kwargs):
+        outcome = real_up(self, *args, **kwargs)
+        self.nonces[outcome["vmid"]] = "the-nonce-of-another-vm"       # what the live VM now carries
+        return outcome
+
+    monkeypatch.setattr(FlagFarm, "up", replaced)
+    lab = start(student("alice"))
+    assert lab["state"] == "ready"
+    assert (lab["flag"]["state"], lab["flag"]["placement_verified"], lab["flag"]["error_code"]) == (
+        "failed", False, "lab_context_rejected")
+    assert farm.guests == {}
+
+
+def test_a_stopped_lab_stops_scoring_at_once_also_for_a_first_submission(farm):
+    """High 3 through the real lab service: stop, then submit the flag that really was in that lab."""
+    alice = student("alice")
+    lab = start(alice)
+    flag = flag_in(farm, lab["vmid"])
+    assert store_auth.exercise_score(alice, SCN)["flag_state"] == "planted"
+
+    farm.gate = __import__("threading").Event()                 # hold the teardown: the lab is "stopping"
+    provisioning.stop_lab(alice)
+    assert store_auth.exercise_score(alice, SCN)["flag_state"] == "planned"
+    with pytest.raises(store_auth.FlagNotReady):
+        store_auth.submit_flag(alice, SCN, flag)
+    farm.gate.set()
+    settle()
+    assert state(alice) == "none"
+    with pytest.raises(store_auth.FlagNotReady):                # stopped, and no new round yet
+        store_auth.submit_flag(alice, SCN, flag)
+    assert store_auth.list_submissions(alice) == []
+
+
+def test_a_planted_exercise_whose_approval_is_gone_builds_no_lab(farm):
+    """High 2: the approval is checked again when the lab is really started, not only when it was requested."""
+    alice, bob = student("alice"), student("bob")
+    store_auth.clear_flag_approval(SCN)
+    with pytest.raises(provisioning.LabError) as refused:
+        provisioning.start_lab(alice)
+    assert refused.value.code == "not_ready" and farm.reservations() == []
+
+    # Approved when requested, withdrawn while the lab waits for the backend: still no VM is built.
+    store_auth.record_flag_approval(SCN, placement_digest=profiles.placement_digest(store.get(SCN)["environment_plan"]),
+                                    connections_digest=connections_digest(store.get(SCN)["environment_plan"]),
+                                    ir_version=1, approved_by=1)
+    with provisioning._BACKEND_LOCK:
+        provisioning.start_lab(bob)
+        store_auth.clear_flag_approval(SCN)
+    settle()
+    view = provisioning.lab_view(bob)
+    assert (view["state"], view["error_code"]) == ("error", "not_ready")
+    assert farm.reservations() == [] and not [c for c in farm.calls if c[0] == "up"]
+
+
+def test_starting_again_while_ready_proves_the_flag_again(farm):
+    """High 3: the containers restarted (the tmpfs is empty). A repeated start must not keep showing planted."""
+    alice = student("alice")
+    lab = start(alice)
+    flag = flag_in(farm, lab["vmid"])
+    farm.guests[lab["vmid"]].files.clear()                      # the container was recreated
+    farm.fault = "lost"                                         # ... and writes do not stick this time
+    provisioning.start_lab(alice)
+    settle()
+    assert store_auth.exercise_score(alice, SCN)["flag_state"] == "failed"
+    with pytest.raises(store_auth.FlagNotReady):
+        store_auth.submit_flag(alice, SCN, flag)
+
+    farm.fault = None
+    provisioning.start_lab(alice)
+    settle()
+    assert store_auth.exercise_score(alice, SCN)["flag_state"] == "planted"
+    assert flag_in(farm, lab["vmid"]) == flag and store_auth.submit_flag(alice, SCN, flag)["correct"] is True
+
+
+def test_a_backend_error_that_holds_a_flag_is_not_kept_in_the_lab_record(farm):
+    """High 4: the backend's failure text echoes guest output."""
+    leak = "CR{" + "ab" * 16 + "}"
+    farm.up_fail = f"guest said {leak}"
+    alice = student("alice")
+    provisioning.start_lab(alice)
+    settle()
+    kept = b"\n".join(p.read_bytes() for p in farm.tmp.iterdir() if p.is_file() and p.name != "flag-keys.json")
+    assert leak.encode() not in kept and leak not in json.dumps(manager.records(SCN))

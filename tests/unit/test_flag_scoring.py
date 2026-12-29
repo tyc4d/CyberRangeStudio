@@ -13,8 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
 
 from app import store, store_auth  # noqa: E402
 from app.flags import keys, planter, profiles, rounds  # noqa: E402
-from app.flags.test_planter import FakeTransport, context, host, plan_with  # noqa: E402
+from app.flags.test_planter import LIVE, FakeTransport, context, host, plan_with  # noqa: E402
 from app.main import app  # noqa: E402
+from app.planner.topology import connections_digest  # noqa: E402
 
 SID = "scn-flag"
 WRONG = "CR{" + "0" * 32 + "}"
@@ -22,8 +23,16 @@ WRONG = "CR{" + "0" * 32 + "}"
 
 @pytest.fixture
 def db(tmp_path, monkeypatch):
+    from app import config, provisioning
+    from app.poc import store as poc_store
     monkeypatch.setattr(store_auth, "_DB", tmp_path / "auth.db")
     monkeypatch.setattr(store, "_DB", tmp_path / "scenarios.db")
+    monkeypatch.setattr(provisioning, "_DB", tmp_path / "labs.db")
+    monkeypatch.setattr(poc_store, "_DB", tmp_path / "poc.db")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    # Which lab the lab service reports as the student's ready lab. plant() makes the planted lab that one.
+    monkeypatch.setattr(rounds, "live_lab_id", lambda student_id: LIVE.get(student_id))
+    LIVE.clear()
     return tmp_path
 
 
@@ -64,7 +73,7 @@ def student_id(name):
 def plant(name, lab_id, transport=None):
     """A lab of this student comes up and the platform plants its flag. Returns (result, the planted flag)."""
     transport = transport or FakeTransport()
-    result = planter.plant_lab(context(transport, lab_id=lab_id, student=student_id(name)))
+    result = planter.plant_lab(context(transport, lab_id=lab_id, student=student_id(name)), planter.prepare(SID))
     return result, (transport.guest.planted[-1] if transport.guest.planted else None)
 
 
@@ -206,7 +215,7 @@ def test_each_student_scores_only_with_the_flag_of_their_own_round(course):
     _, alices = plant("alice", "lab-a")
     _, bobs = plant("bob", "lab-b")
     instructor = planter.plant_lab(context(FakeTransport(), lab_id="inst-1", owner_kind="instructor", owner_id=None,
-                                           host_id="worker"))
+                                           host_id="worker"), planter.prepare(SID))
     assert instructor["state"] == "planted" and len({alices, bobs}) == 2
 
     assert ok(submit(course.alice, bobs)) == {"scenario_id": SID, "correct": False, "solved": False, "attempts": 1,
@@ -250,7 +259,9 @@ def test_a_new_lab_is_a_new_round_and_the_old_solve_does_not_carry_over(course):
     assert sorted(r["superseded"] for r in history) == [False, True]
     assert len(store_auth.list_submissions(student_id("alice"))) == 3     # old rounds keep their history
     rounds.end_lab("lab-2")                                   # the lab was stopped after the solve
-    assert ok(course.alice.get("/api/student/exercise"))["exercise"]["solved"] is True
+    LIVE.clear()
+    after = ok(course.alice.get("/api/student/exercise"))["exercise"]
+    assert (after["solved"], after["flag_state"]) == (True, "planned")    # the solve stays; nothing more to submit
 
 
 def test_planted_submissions_are_stored_as_digest_length_and_verdict_only(course):
@@ -296,18 +307,202 @@ def test_instructor_sees_placement_and_per_student_state_students_and_strangers_
 
     state = ok(course.teach.get(f"/api/instructor/exercises/{SID}/flag"))
     assert state["plan_flag"]["flag_placement"]["path"] == "/tmp/.cr-exercise/flag.txt"
-    assert {(r["username"], r["state"], r["error_code"]) for r in state["rounds"]} == {
-        ("alice", "planted", None), ("bob", "failed", "readback_mismatch")}
+    assert {(r["username"], r["state"], r["error_code"], r["placement"]["host"], r["placement_current"])
+            for r in state["rounds"]} == {("alice", "planted", None, "web", True),
+                                          ("bob", "failed", "readback_mismatch", "web", True)}
     progress = {p["username"]: p["flag_state"] for p in ok(course.teach.get("/api/instructor/progress"))["progress"]}
     assert progress == {"alice": "planted", "bob": "failed"}
-
+    assert "flag_placement" in json.dumps(ok(course.teach.get(f"/api/planning/{SID}/topology")))
     for client in (course.alice, course.anonymous):
         assert client.get(f"/api/instructor/exercises/{SID}/flag").status_code in (401, 403)
+
+
+# Every route of the instructor workflow that names the scenario. For a scenario with a planted exercise
+# each of them can show where the flag is (plan, notes, seed SQL in the Compose, records, a ZIP).
+PLAN_ROUTES = [
+    ("get", "/api/scenario/{id}"), ("get", "/api/scenario/{id}/versions"), ("get", "/api/scenario/{id}/source"),
+    ("get", "/api/scenario/{id}/attack"), ("get", "/api/scenario/{id}/attackflow/export"),
+    ("put", "/api/scenario/{id}"), ("post", "/api/scenario/{id}/actions"),
+    ("get", "/api/planning/{id}/topology"), ("post", "/api/planning/{id}/topology"),
+    ("post", "/api/planning/{id}/topology/approve"), ("post", "/api/planning/{id}/dependencies"),
+    ("get", "/api/planning/{id}/inventory"), ("post", "/api/planning/{id}/inventory/override"),
+    ("get", "/api/iac/{id}"), ("post", "/api/iac/{id}/generate"),
+    ("get", "/api/deploy/{id}/status"), ("get", "/api/deploy/{id}/records"), ("get", "/api/deploy/{id}/preflight"),
+    ("post", "/api/deploy/{id}/up"), ("post", "/api/deploy/{id}/down"), ("post", "/api/deploy/{id}/reset"),
+    ("get", "/api/poc/{id}/report"), ("post", "/api/poc/{id}/export"), ("get", "/api/poc/{id}/export/download"),
+    ("post", "/api/poc/{id}/plan"), ("get", "/api/validate/{id}/report"), ("post", "/api/validate/{id}/run"),
+    ("post", "/api/ingest/{id}/supplement"),
+]
+
+
+def test_no_route_gives_a_student_or_a_stranger_the_plan_iac_records_or_export_of_a_planted_exercise(course):
+    """High 5: whatever the route returns (JSON, Compose text, a ZIP), it answers 403 without an
+    instructor session, so nothing has to be filtered field by field."""
+    _, flag = plant("alice", "lab-a")
+    placement = store.get(SID)["environment_plan"]["objectives"][0]["flag_placement"]
+    registered = set(app.openapi()["paths"])
+    for method, template in PLAN_ROUTES:
+        assert template.replace("{id}", "{scenario_id}") in registered, template    # the list tracks real routes
+        for client in (course.alice, course.anonymous):
+            response = getattr(client, method)(template.format(id=SID), **({} if method == "get" else {"json": {}}))
+            assert response.status_code == 403, (method, template, response.status_code)
+            assert response.json()["detail"]["code"] == "instructor_required"
+            for secret in (flag, placement["path"], ".cr-exercise", "flag_placement", "exercise_note"):
+                assert secret not in response.text
+    # Every scenario-scoped route of those routers is in the list above (a new route cannot slip past).
+    from app.main import _PLAN_ROUTES
+    for path in registered:                                   # the guard covers every scenario-scoped route
+        if "{scenario_id}" in path and not path.startswith(("/api/instructor/", "/api/student/", "/api/auth/")):
+            assert path.startswith(_PLAN_ROUTES), path
+    # Students keep their own routes, and those hold neither the flag nor where it is.
+    mine = json.dumps([ok(course.alice.get("/api/student/exercise")), ok(course.alice.get("/api/student/lab"))])
+    for secret in (flag, placement["path"], placement["host"], "flag_placement", ".cr-exercise"):
+        assert secret not in mine
+    # The instructor still reads all of it.
+    assert ok(course.teach.get(f"/api/scenario/{SID}"))["environment_plan"]["objectives"][0]["flag_placement"]
+
+
+def test_a_scenario_without_a_planted_exercise_still_hides_the_placement_from_non_instructors(api):
+    """Before any exercise exists the routes stay open as before, but the placement is filtered out."""
+    for client in (api.alice, api.anonymous):
         topology = ok(client.get(f"/api/planning/{SID}/topology"))
-        scenario = ok(client.get(f"/api/scenario/{SID}")) if client.get(f"/api/scenario/{SID}").status_code == 200 else {}
-        for body in (topology, scenario):
-            assert "flag.txt" not in json.dumps(body) and "flag_placement" not in json.dumps(body)
-    assert "flag_placement" in json.dumps(ok(course.teach.get(f"/api/planning/{SID}/topology")))
+        assert "flag_placement" not in json.dumps(topology) and "flag.txt" not in json.dumps(topology)
+    assert "flag.txt" in json.dumps(ok(api.teach.get(f"/api/planning/{SID}/topology")))
+
+
+# ----------------------------------------------------------------------------- review counter-examples
+
+def test_a_stopped_lab_no_longer_scores_even_for_a_first_submission(course):
+    """High 3: the lab is stopped before any attempt. Its flag is real, but the round is over."""
+    result, flag = plant("alice", "lab-a")
+    assert ok(course.alice.get("/api/student/exercise"))["exercise"]["flag_state"] == "planted"
+
+    LIVE.clear()                                              # the lab service: no ready lab for alice any more
+    refused = submit(course.alice, flag)
+    assert refused.status_code == 409 and refused.json()["detail"]["flag_state"] == "planned"
+    LIVE[student_id("alice")] = "lab-a"
+    rounds.end_lab("lab-a")                                   # ... and the round itself is closed at stop time
+    refused = submit(course.alice, flag)
+    assert refused.status_code == 409 and flag not in refused.text
+    mine = ok(course.alice.get("/api/student/exercise"))["exercise"]
+    assert (mine["flag_state"], mine["solved"], mine["attempts"]) == ("planned", False, 0)
+    assert store_auth.list_submissions(student_id("alice")) == []
+    # The instructor cannot reveal the flag of a lab that is gone either.
+    assert course.teach.post(f"/api/instructor/exercises/{SID}/rounds/{result['round_id']}/reveal").status_code == 409
+
+    LIVE[student_id("alice")] = "another-lab"                 # a different lab is live: the old round is not it
+    assert submit(course.alice, flag).status_code == 409
+
+
+def test_the_lab_service_decides_which_lab_is_live(db, monkeypatch):
+    """rounds.live_lab_id is the lab service's own answer: ready, and not being stopped."""
+    from app import provisioning
+    monkeypatch.undo()
+    monkeypatch.setattr(provisioning, "_DB", db / "labs.db")
+    with provisioning._Txn() as c:
+        c.execute("INSERT INTO student_labs(lab_id, student_id, scenario_id, host_id, state) VALUES('L', 5, 's', 'h', 'ready')")
+    assert rounds.live_lab_id(5) == "L" and rounds.live_lab_id(6) is None
+    provisioning._update("L", stop_requested=1)
+    assert rounds.live_lab_id(5) is None
+    provisioning._update("L", stop_requested=0, state="stopping")
+    assert rounds.live_lab_id(5) is None
+
+
+def test_a_real_flag_is_never_stored_as_text_also_after_the_exercise_switched_to_a_typed_flag(course):
+    """High 4: planted, then the instructor switches to a typed flag, then the student submits the old flag."""
+    _, flag = plant("alice", "lab-a")
+    ok(course.teach.put(f"/api/instructor/exercises/{SID}", json={"flag": "FLAG{typed}"}))
+    assert ok(submit(course.alice, flag))["correct"] is False
+    assert ok(submit(course.alice, f"prefix {flag} suffix"))["correct"] is False
+    assert ok(submit(course.alice, "an ordinary guess"))["correct"] is False
+    rows = store_auth.list_submissions(student_id("alice"))
+    assert [r["submitted"] for r in rows] == [None, None, "an ordinary guess"]
+    assert all(r["submitted_digest"] and r["submitted_len"] for r in rows[:2])
+    store_auth.record_submission(student_id("alice"), SID, flag)          # the legacy seam as well
+    assert flag.encode() not in stored_bytes(course.tmp)
+
+
+def test_a_rejected_request_body_is_not_echoed_back(course):
+    """High 4: a malformed submission that holds a flag. The 422 names the problem, not the input."""
+    _, flag = plant("alice", "lab-a")
+    for body in ({"value": [flag]}, {"value": {"flag": flag}}, {"scenario_id": flag}, {"value": 5, "x": flag}):
+        response = course.alice.post("/api/student/flag", json=body)
+        assert response.status_code == 422 and flag not in response.text and "input" not in response.text
+        assert response.json()["detail"][0]["loc"]
+    response = course.teach.put(f"/api/instructor/exercises/{SID}", json={"flag": [flag], "difficulty": flag})
+    assert response.status_code == 422 and flag not in response.text
+
+
+def test_a_flag_set_through_the_older_route_before_approval_is_kept(api):
+    """High 7: the instructor set a flag with /api/auth/flag before any exercise existed, then approved."""
+    ok(api.teach.post("/api/auth/flag", json={"scenario_id": SID, "value": "FLAG{mine}"}))
+    assert store_auth.get_flag(SID) == "FLAG{mine}"
+    approve(api)
+    exercise = store_auth.get_exercise(SID)
+    assert (exercise["flag_source"], exercise["flag_set"]) == ("value", True)
+    assert store_auth.get_flag(SID) == "FLAG{mine}"
+    ok(api.teach.post(f"/api/instructor/exercises/{SID}/assign", json={"usernames": ["alice"]}))
+    assert plant("alice", "lab-a")[0] is None                 # nothing is planted for the instructor's own flag
+    assert ok(submit(api.alice, "FLAG{mine}"))["correct"] is True
+
+
+def test_only_an_instructor_session_can_approve_a_flag_placement(api):
+    """High 2: the approve route still answers anyone, but that approval plants nothing."""
+    plan = ok(api.anonymous.post(f"/api/planning/{SID}/topology/approve",
+                                 json={"approved": True, "approved_by": "teach"}))
+    assert plan["approval"]["approved"] is True
+    assert store_auth.get_exercise(SID) is None and planter.prepare(SID) is None
+    ok(api.alice.post(f"/api/planning/{SID}/topology/approve", json={"approved": True, "approved_by": "teach"}))
+    assert store_auth.get_exercise(SID) is None
+
+    saved = ok(api.teach.post(f"/api/planning/{SID}/topology/approve", json={"approved": True, "approved_by": "x"}))
+    assert saved["approval"]["approved_by"] == "teach"        # the session's name, not what the body claims
+    assert store_auth.get_exercise(SID)["flag_source"] == "planted" and planter.prepare(SID)["state"] == "ready"
+
+    ok(api.teach.post(f"/api/planning/{SID}/topology/approve", json={"approved": False}))
+    assert planter.prepare(SID)["state"] == "unsupported"     # taking the approval back takes the record back
+
+
+def test_an_edited_ir_cannot_bring_its_own_approval(api):
+    """High 2: a whole-IR save that carries an approval object. The server's own approval stays."""
+    approve(api)
+    ir = ok(api.teach.get(f"/api/scenario/{SID}"))
+    moved = ir["environment_plan"]
+    moved["objectives"][0]["flag_placement"]["host"] = "attacker"
+    moved["approval"] = {"approved": True, "approved_by": "teach", "connections_digest": connections_digest(moved),
+                         "placement_digest": profiles.placement_digest(moved)}
+    saved = ok(api.teach.put(f"/api/scenario/{SID}", json={"ir": {"environment_plan": moved}}))
+    assert saved["environment_plan"]["approval"]["placement_digest"] != profiles.placement_digest(moved)
+    prepared = planter.prepare(SID)
+    assert (prepared["state"], prepared["error_code"]) == ("unsupported", planter.E_NOT_APPROVED)
+    assert plant("alice", "lab-a")[0]["state"] == "unsupported"
+
+
+def test_scores_and_states_follow_the_exercise_revision(course):
+    """Medium 3: solved as planted, then switched to typed: not solved until the typed flag is given.
+    Switched back to planted: the old round shows as not plantable, exactly as submitting says."""
+    _, flag = plant("alice", "lab-a")
+    assert ok(submit(course.alice, flag))["solved"] is True
+    ok(course.teach.put(f"/api/instructor/exercises/{SID}", json={"flag": "FLAG{typed}"}))
+    mine = ok(course.alice.get("/api/student/exercise"))["exercise"]
+    assert (mine["solved"], mine["attempts"]) == (False, 0) and "flag_state" not in mine
+    assert [p["solved"] for p in ok(course.teach.get("/api/instructor/progress"))["progress"]
+            if p["username"] == "alice"] == [False]
+    assert ok(submit(course.alice, "FLAG{typed}"))["solved"] is True
+
+    ok(course.teach.put(f"/api/instructor/exercises/{SID}", json={"use_planted_flag": True}))
+    mine = ok(course.alice.get("/api/student/exercise"))["exercise"]
+    assert (mine["flag_state"], mine["solved"], mine["attempts"]) == ("planned", False, 0)
+    assert submit(course.alice, flag).status_code == 409      # the page and the scoring agree
+
+
+def test_the_student_objective_is_the_one_of_their_own_lab_not_of_the_latest_plan(course):
+    """High 1: the plan changes after the lab was deployed. The student's task stays their lab's task."""
+    plant("alice", "lab-a")
+    with store_auth._LOCK, store_auth._conn() as c:           # the exercise now records another objective kind
+        c.execute("UPDATE exercises SET objective_kind='exfiltration' WHERE scenario_id=?", (SID,))
+    assert ok(course.alice.get("/api/student/exercise"))["exercise"]["objective"] == {"kind": "capture_artifact"}
+    assert ok(course.bob.get("/api/student/exercise"))["exercise"]["objective"] == {"kind": "exfiltration"}
 
 
 def test_reveal_is_instructor_only_uncached_and_audited_without_the_value(course):

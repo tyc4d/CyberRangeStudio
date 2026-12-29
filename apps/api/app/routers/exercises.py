@@ -21,6 +21,7 @@ from app import store, store_auth
 from app.auth import require_user
 from app.flags import profiles, rounds
 from app.planner.approval import topology_approval_state
+from app.planner.topology import connections_digest
 
 router = APIRouter(prefix="/api/instructor", tags=["exercises"])
 student_router = APIRouter(prefix="/api/student", tags=["exercises"])
@@ -107,7 +108,12 @@ def _plan_flag(scenario_id: str) -> dict[str, Any] | None:
     view = profiles.instructor_view(ir.get("environment_plan") if isinstance(ir, dict) else None)
     if view is None:
         return None
-    return {**view, "approved": topology_approval_state(ir)["deployable"]}
+    plan = ir["environment_plan"]
+    # Approved for the flag = the deployment gate AND the server-kept record of an instructor's approval.
+    approved = topology_approval_state(ir)["deployable"] and store_auth.flag_approval_matches(
+        scenario_id, placement_digest=profiles.placement_digest(plan),
+        connections_digest=connections_digest(plan), ir_version=ir.get("ir_version"))
+    return {**view, "approved": approved, "placement_digest": profiles.placement_digest(plan)}
 
 
 @router.get("/exercises")
@@ -123,8 +129,14 @@ def exercise_flag_state(scenario_id: str, _: dict = Depends(require_user("instru
     if exercise is None:
         raise HTTPException(status_code=404, detail="exercise not found")
     names = {u["id"]: u["username"] for u in store_auth.list_users("student")}
-    return {"scenario_id": scenario_id, "flag_source": exercise["flag_source"], "plan_flag": _plan_flag(scenario_id),
-            "rounds": [{**r, "username": names.get(r["owner_id"])} for r in rounds.scenario_rounds(scenario_id)]}
+    plan_flag = _plan_flag(scenario_id)
+    current = (plan_flag or {}).get("placement_digest")
+    # Each lab keeps the placement it was deployed with. "placement" is that lab's own; "placement_current"
+    # says whether it is still what the plan shows now.
+    return {"scenario_id": scenario_id, "flag_source": exercise["flag_source"], "plan_flag": plan_flag,
+            "rounds": [{**r, "username": names.get(r["owner_id"]),
+                        "placement_current": r["placement_digest"] == current}
+                       for r in rounds.scenario_rounds(scenario_id)]}
 
 
 @router.post("/exercises/{scenario_id}/rounds/{round_id}/reveal")
@@ -166,8 +178,8 @@ def upsert_exercise(scenario_id: str, body: ExerciseBody, _: dict = Depends(requ
         if plan_flag is None or not plan_flag["flag_placement"] or not plan_flag["approved"]:
             raise HTTPException(status_code=422, detail={
                 "code": "no_placement", "message": "this scenario has no approved flag placement"})
-        planted = {"objective_id": plan_flag["objective_id"],
-                   "placement_digest": profiles.placement_digest(store.get(scenario_id)["environment_plan"])}
+        planted = {"objective_id": plan_flag["objective_id"], "objective_kind": plan_flag["kind"],
+                   "placement_digest": plan_flag["placement_digest"]}
     try:
         return store_auth.upsert_exercise(scenario_id, title=body.title, difficulty=body.difficulty,
                                           description=body.description, flag=flag, flag_source=source,
@@ -259,18 +271,19 @@ def my_exercise(user: dict = Depends(require_user("student"))):
         return {"exercise": None}
     ex = mine[-1]
     return {"exercise": {"scenario_id": ex["scenario_id"], "title": ex["title"], "difficulty": ex["difficulty"],
-                         "description": ex["description"], **_student_objective(ex),
+                         "description": ex["description"], **_student_objective(ex, user["id"]),
                          **store_auth.exercise_score(user["id"], ex["scenario_id"])}}
 
 
-def _student_objective(exercise: dict[str, Any]) -> dict[str, Any]:
+def _student_objective(exercise: dict[str, Any], student_id: int) -> dict[str, Any]:
     """What a student is told to look for: the kind of objective only. No host, path, table or state of
-    anyone else's lab. The page turns the kind into its own wording."""
+    anyone else's lab. The page turns the kind into its own wording.
+
+    The kind is the one of the student's own lab round when there is one (the lab keeps what it was
+    deployed with), otherwise the one recorded with the exercise. The editable plan is not consulted."""
     if exercise["flag_source"] != store_auth.PLANTED:
         return {}
-    ir = store.get(exercise["scenario_id"])
-    objective = profiles.scoring_objective(ir.get("environment_plan") if isinstance(ir, dict) else None) or {}
-    kind = objective.get("student_brief")
+    kind = rounds.student_objective_kind(exercise["scenario_id"], student_id) or exercise.get("objective_kind")
     return {"objective": {"kind": kind if kind in profiles.OBJECTIVE_KINDS else "capture_artifact"}}
 
 

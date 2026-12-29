@@ -75,7 +75,8 @@ def _compose_prefix(scenario_id: str, docker: str) -> tuple[list[str] | None, st
     return prefix, None
 
 
-def _run(args: list[str], timeout: int = 60, env_overrides: dict[str, str] | None = None) -> dict[str, Any]:
+def _run(args: list[str], timeout: int = 60, env_overrides: dict[str, str] | None = None,
+         input_text: str | None = None) -> dict[str, Any]:
     try:
         env = os.environ.copy()
         # Buildx records builder activity under its config directory. The worker
@@ -84,7 +85,8 @@ def _run(args: list[str], timeout: int = 60, env_overrides: dict[str, str] | Non
         env["BUILDX_CONFIG"] = "/tmp/cr-demo-buildx"
         if env_overrides:
             env.update(env_overrides)
-        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env,
+                                **({"input": input_text} if input_text is not None else {}))
         return {"returncode": result.returncode, "stdout": result.stdout[-12000:], "stderr": result.stderr[-4000:]}
     except subprocess.TimeoutExpired as exc:
         return {"returncode": 124, "stdout": (exc.stdout or "")[-12000:] if isinstance(exc.stdout, str) else "",
@@ -160,7 +162,7 @@ def allocate_host_ports(scenario_id: str, bind_ip: str = "127.0.0.1",
 def _compose_command(scenario_id: str, operation: str, extra: list[str] | None = None,
                      timeout: int = 60, *, expose: str = "internal", lan_host: str | None = None,
                      pg_password: str | None = None,
-                     host_ports: dict[str, str] | None = None) -> dict[str, Any]:
+                     host_ports: dict[str, str] | None = None, input_text: str | None = None) -> dict[str, Any]:
     blocked = vulnerable_hosts(scenario_id) if operation not in _PROJECT_ONLY_OPERATIONS else []
     if blocked:
         return {"returncode": 2, "stdout": "", "stderr":
@@ -207,14 +209,16 @@ def _compose_command(scenario_id: str, operation: str, extra: list[str] | None =
                 return {"returncode": pulled["returncode"], "stdout": pulled["stdout"],
                         "stderr": f"could not pull pinned catalogue image {image}: {pulled['stderr']}"}
     command = prefix + [operation] + (extra or [])
-    return _run(command, timeout=timeout, env_overrides=env_overrides)
+    return _run(command, timeout=timeout, env_overrides=env_overrides,
+                **({"input_text": input_text} if input_text is not None else {}))
 
 
 def compose_ps_result(scenario_id: str) -> dict[str, Any]:
     return _compose_command(scenario_id, "ps", ["--all", "--format", "json"], timeout=20)
 
 
-def exec_in_service(scenario_id: str, service_id: str, command: list[str], timeout: int = 10) -> dict[str, Any]:
+def exec_in_service(scenario_id: str, service_id: str, command: list[str], timeout: int = 10,
+                    input_text: str | None = None) -> dict[str, Any]:
     blocked = vulnerable_hosts(scenario_id)
     if blocked:
         return {"returncode": 2, "stdout": "", "stderr":
@@ -222,7 +226,8 @@ def exec_in_service(scenario_id: str, service_id: str, command: list[str], timeo
     validate_id(service_id)
     if not command or any(not isinstance(arg, str) or "\x00" in arg for arg in command):
         return {"returncode": 2, "stdout": "", "stderr": "invalid internal check command"}
-    return _compose_command(scenario_id, "exec", ["-T", service_id, *command], timeout=timeout)
+    return _compose_command(scenario_id, "exec", ["-T", service_id, *command], timeout=timeout,
+                            **({"input_text": input_text} if input_text is not None else {}))
 
 
 def probe_in_service(scenario_id: str, service_id: str, python_script: str, timeout: int = 10) -> dict[str, Any]:

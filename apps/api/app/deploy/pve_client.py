@@ -12,6 +12,8 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from app.flags.scrub import scrub_text
+
 PROTECTED_VMIDS = frozenset({501, 2001, 2002, 3001, 3002, 3003, 3004, 80000, 80001})
 VMID_MIN, VMID_MAX = 900000, 900999
 APPROVED_FINGERPRINT = "4dbfcdb1eb96af751c42d3c14e5a128a582fcff3e40b7149585fcc52619e05b7"
@@ -51,7 +53,8 @@ def redact(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [redact(item) for item in value]
     if isinstance(value, str):
-        return _SECRET_TEXT.sub("[REDACTED]", value)[:8000]
+        # Journals and error text also never keep an exercise flag (a PVE error body can echo guest output).
+        return scrub_text(_SECRET_TEXT.sub("[REDACTED]", value))[:8000]
     return value
 
 

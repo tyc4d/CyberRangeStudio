@@ -21,6 +21,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 
+from app.flags.scrub import scrub_text
+
 log = logging.getLogger(__name__)
 
 # The stages each path can reach, in order. "cleanup" is not listed: it only happens after a failure.
@@ -62,7 +64,7 @@ def _never_raises(function: Callable[..., None]) -> Callable[..., None]:
 
 def _publish(run: _Run, kind: str, **fields: Any) -> None:
     if fields.get("detail"):
-        fields["detail"] = str(fields["detail"])[:_MAX_DETAIL]
+        fields["detail"] = scrub_text(str(fields["detail"]))[:_MAX_DETAIL]
     with _lock:
         event = {"type": kind, "seq": next(_sequence), "run_id": run.run_id, "action": run.action,
                  "backend": run.backend, "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), **fields}

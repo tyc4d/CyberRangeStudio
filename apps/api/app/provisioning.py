@@ -51,6 +51,7 @@ from typing import Any, Callable
 import yaml
 
 from app import config, store, store_auth
+from app.flags.scrub import scrub_text
 
 log = logging.getLogger(__name__)
 
@@ -388,11 +389,32 @@ def _target_hint(scenario_id: str) -> dict[str, Any]:
 
 # ----------------------------------------------------------------------------- public API
 
+def ready_lab_id(student_id: int) -> str | None:
+    """The id of the student's lab that is ready and not being stopped; None otherwise. Flag scoring asks
+    this: a flag scores only while the lab it was planted in is the student's live lab."""
+    with _Txn() as c:
+        row = _live_row(c, student_id)
+    return row["lab_id"] if row and row["state"] == "ready" and not row["stop_requested"] else None
+
+
+def _prepare_flag(scenario_id: str) -> dict[str, Any] | None:
+    """What is approved for the exercise flag right now. Raises LabError when the exercise uses the planted
+    flag but its placement is not approved (any more): such a lab could never be scored, so it is not built."""
+    from app.flags import planter
+    approved = planter.prepare(scenario_id)
+    if approved is not None and approved["state"] != "ready" and approved["error_code"] == planter.E_NOT_APPROVED:
+        raise LabError("not_ready", "the exercise is not approved for labs yet; ask your instructor", 409)
+    return approved
+
+
 def start_lab(student_id: int, scenario_id: str | None = None) -> dict[str, Any]:
     """Provision the student's assigned lab. Idempotent: an existing live lab is returned as is."""
     with _Txn() as c:
         existing = _live_row(c, student_id)
     if existing:
+        if existing["state"] == "ready" and not existing["stop_requested"]:
+            # The lab may have restarted its containers since the flag was read back: prove it again.
+            _dispatch(_recheck_flag, existing["lab_id"])
         return lab_view(student_id)
     problems = service_problems()
     if problems:
@@ -400,6 +422,7 @@ def start_lab(student_id: int, scenario_id: str | None = None) -> dict[str, Any]
         raise LabError("service_unavailable", "the lab service is not available", 503)
     scenario_id = _assigned_scenario(student_id, scenario_id)
     compose = _compose_for(scenario_id)             # fail fast when the environment is not prepared
+    _prepare_flag(scenario_id)                      # ... or when the planted exercise is not approved
     deploy_mode = KALI_LAB if kali_labs_enabled() else "analysis"
     if deploy_mode == KALI_LAB:
         _target_ports(scenario_id, compose)
@@ -452,6 +475,7 @@ def _request_stop(student_id: int, reason: str) -> None:
                       "updated_at=? WHERE lab_id=?", (reason, _BOOT, now, lab_id))
             dispatch = lab_id
     if dispatch:
+        _end_flag_round(dispatch)        # from this moment the lab's flag no longer scores
         _dispatch(_teardown, dispatch)   # the terminal already refuses: the lab is no longer 'ready'
 
 
@@ -693,6 +717,9 @@ def _provision(lab_id: str) -> None:
             if (_row(lab_id) or {}).get("stop_requested"):
                 raise _StoppedEarly()
             backend = _backend()
+            # After the queue, right before the lab is built: what is approved for the flag NOW. The lab gets
+            # exactly this, whatever the plan says later; a planted exercise without approval builds no lab.
+            approved_flag = _prepare_flag(scenario_id)
             # Default deploy mode (analysis): a zero-NIC worker. No access network, no SSH.
             mode = {"deploy_mode": KALI_LAB, "target_ports": ports} if kali else {}
             outcome = backend.up(scenario_id, compose, host_id=host_id, attach_lab_network=False,
@@ -718,11 +745,12 @@ def _provision(lab_id: str) -> None:
                         outcome.update(ok=False, state="failed", isolation_failed=True,
                                        error=isolation.get("error") or "lab isolation was not confirmed")
                         break
-            # The planter's Target identity; never stored, also not when the lab failed.
-            lab_nonce = outcome.pop("lab_nonce", None)
+            # The lab's nonces pin the flag planter to this exact lab. Never stored, also not on failure.
+            lab_nonce, creation_nonce = outcome.pop("lab_nonce", None), outcome.pop("creation_nonce", None)
             if success:
                 # Still under the backend lock, after isolation is proven and before the lab is handed out.
-                outcome["flag"] = _plant_flag(row, outcome, backend, lab_nonce)
+                outcome["flag"] = _plant_flag(row, outcome, backend, lab_nonce if kali else creation_nonce,
+                                              approved_flag, compose)
     except _StoppedEarly:
         _finish(lab_id, "stopped")              # stopped before anything was created
         _promote_queue()
@@ -767,7 +795,7 @@ def _provision(lab_id: str) -> None:
         return
 
     # Failure: the backend cleans up after itself; prove nothing is left before releasing the slot.
-    error = str(outcome.get("error") or outcome.get("state") or "lab deployment failed")
+    error = scrub_text(str(outcome.get("error") or outcome.get("state") or "lab deployment failed"))
     _update(lab_id, error=error, error_code=_error_code(outcome))   # vmid stays in the audit record only
     cleanup = _cleanup(scenario_id, host_id, backend, deploy_mode=row["deploy_mode"])
     details["cleanup"] = cleanup
@@ -779,32 +807,58 @@ def _provision(lab_id: str) -> None:
     _promote_queue()
 
 
-def _plant_flag(row: dict[str, Any], outcome: dict[str, Any], backend: Any, lab_nonce: Any) -> dict[str, Any] | None:
-    """Plant the approved flag in THIS student's lab, addressed by what this ``up`` returned.
+def _plant_flag(row: dict[str, Any], outcome: dict[str, Any], backend: Any, nonce: Any,
+                approved: dict[str, Any] | None, compose: str) -> dict[str, Any] | None:
+    """Plant, in THIS student's lab, what was approved right before it was built.
 
-    A kali-lab plants in the Target VM's container (its own VMID, reservation generation and lab nonce); the
-    student's terminal still reaches only Kali. The lab is handed out whatever the result: a lab can run with
-    a flag that is failed, unsupported or unknown, and scoring then stays closed for it. State only is returned.
+    The lab is pinned by what this ``up`` returned: VMID, reservation generation, nonce (hashed at once)
+    and Compose digest. A kali-lab plants in the Target VM's container (its own VMID, generation and the lab
+    nonce); the student's terminal still reaches only Kali. The lab is handed out whatever the result: a lab
+    can run with a flag that is failed, unsupported or unknown, and scoring then stays closed for it.
     """
     try:
         from app.flags import planter
         common = {"backend": "proxmox", "scenario_id": row["scenario_id"], "lab_id": row["lab_id"],
                   "owner_kind": "student", "owner_id": int(row["student_id"]), "deploy_mode": row["deploy_mode"],
-                  "transport": backend}
+                  "transport": backend, "nonce_sha256": planter.nonce_digest(nonce),
+                  "compose_sha256": outcome.get("compose_sha256") if isinstance(outcome.get("compose_sha256"), str)
+                  else None,
+                  "services": frozenset((yaml.safe_load(compose) or {}).get("services") or {})}
         if row["deploy_mode"] == KALI_LAB:
             from app.deploy.backends.pve_access import ROLE_TARGET, kali_vm_host_ids
             context = planter.LabContext(
                 **common, role="target", vmid=outcome.get("target_vmid"),
                 host_id=kali_vm_host_ids(row["host_id"])[ROLE_TARGET],
-                generation_id=outcome.get("target_generation_id"), lab_host_id=row["host_id"],
-                lab_nonce=lab_nonce if isinstance(lab_nonce, str) else None)
+                generation_id=outcome.get("target_generation_id"), lab_host_id=row["host_id"])
         else:
             context = planter.LabContext(**common, role="worker", vmid=outcome.get("vmid"), host_id=row["host_id"],
                                          generation_id=outcome.get("generation_id"))
-        return planter.summary(planter.plant_lab(context))
+        return planter.summary(planter.plant_lab(context, approved))
     except Exception as exc:
         log.warning("lab %s flag planting failed: %s", row["lab_id"], type(exc).__name__)
         return {"round_id": None, "state": "unknown", "placement_verified": False, "error_code": "state_not_recorded"}
+
+
+def _recheck_flag(lab_id: str) -> None:
+    """Plant and read back again in a lab that is already ready, from what its round recorded."""
+    try:
+        from app.flags import planter
+        with _BACKEND_LOCK:
+            row = _row(lab_id)
+            if row is None or row["state"] != "ready" or row["stop_requested"]:
+                return
+            vmid = row["target_vmid"] if row["deploy_mode"] == KALI_LAB else row["vmid"]
+            planter.replant_lab(lab_id, transport=_backend(), vmid=vmid)
+    except Exception as exc:
+        log.warning("lab %s flag re-check failed: %s", lab_id, type(exc).__name__)
+
+
+def _end_flag_round(lab_id: str) -> None:
+    try:
+        from app.flags import rounds
+        rounds.end_lab(lab_id)
+    except Exception:
+        log.warning("could not close the flag round of lab %s", lab_id)
 
 
 def _held_reservation(backend: Any, scenario_id: str, host_id: str) -> dict[str, Any] | None:
@@ -859,11 +913,7 @@ def _cleanup(scenario_id: str, host_id: str, backend: Any = None, *, deploy_mode
 def _finish(lab_id: str, state: str) -> None:
     with _EXEC_LOCKS_GUARD:
         _EXEC_LOCKS.pop(lab_id, None)
-    try:
-        from app.flags import rounds
-        rounds.end_lab(lab_id)          # the lab is gone: its flag round stops being a live lab's round
-    except Exception:
-        log.warning("could not close the flag round of lab %s", lab_id)
+    _end_flag_round(lab_id)             # the lab is gone: its flag round stops being a live lab's round
     _update(lab_id, state=state, ended_at=time.time())
 
 

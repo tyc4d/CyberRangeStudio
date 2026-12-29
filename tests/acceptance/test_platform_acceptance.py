@@ -237,8 +237,8 @@ def planted_flag(farm, vmid):
 
 
 def test_flag_is_planted_in_each_students_target_and_scored_per_round(platform, tmp_path):
-    sid, _ = prepare(platform.api)
     teach, alice, bob = (platform.as_user(n) for n in ("teach", "alice", "bob"))
+    sid, _ = prepare(teach)                                   # an instructor session approves: that plants
     # The approved plan created the exercise; it is assigned before anyone has deployed.
     (exercise,) = ok(teach.get("/api/instructor/exercises"))["exercises"]
     assert exercise["flag_source"] == "planted" and exercise["plan_flag"]["flag_placement"]["host"] == DB
@@ -283,25 +283,54 @@ def test_flag_is_planted_in_each_students_target_and_scored_per_round(platform, 
     assert ok(alice.post("/api/student/flag", json={"value": alices}))["correct"] is False
     assert ok(alice.post("/api/student/flag", json={"value": renewed}))["solved"] is True
 
-    # No flag and no key in the IR, the generated Compose and env, the guests' files, the PVE request
-    # journal, the lab / deployment / auth records, or any API answer above.
+    # No flag, no key and no lab nonce in the IR, the generated Compose and env, the guests' files, any
+    # guest command line, the PVE request journal, the lab / deployment / auth records, the export, or any
+    # API answer above.
     key = next(iter(json.loads((tmp_path / "flag-keys.json").read_text())["keys"].values()))
-    disk = b"\n".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and p.name != "flag-keys.json")
+    with _placement_lock(platform.settings.reservation_db) as db:
+        nonces = [lab["lab_nonce"] for lab in pve_access.kali_labs(db)]
+    export = teach.post(f"/api/poc/{sid}/export", json={})
+    download = teach.get(f"/api/poc/{sid}/export/download")
+    disk = b"\n".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()
+                      and p.name not in {"flag-keys.json", "r.db"})       # r.db is the backend's own nonce store
     guest_files = json.dumps([vm.get("files", {}) for vm in farm.vms.values()])
-    kept = json.dumps([store.get(sid), farm.records, provisioning.list_live(), rounds.scenario_rounds(sid, include_superseded=True),
-                       state, ok(teach.get(f"/api/deploy/{sid}/records"))]) + guest_files
+    platform_records = json.dumps([store.get(sid), provisioning.list_live(),
+                                   rounds.scenario_rounds(sid, include_superseded=True), state, export.text,
+                                   ok(teach.get(f"/api/deploy/{sid}/records")),
+                                   ok(teach.get("/api/instructor/progress")), ok(teach.get("/api/instructor/labs"))])
+    backend_side = json.dumps([farm.records, farm.execs]) + guest_files
     for secret in (alices, bobs, renewed, key):
-        assert secret.encode() not in disk and secret not in kept
+        assert secret.encode() not in disk + download.content
+        assert secret not in platform_records and secret not in backend_side
+    for nonce in nonces:                                      # the backend uses the nonce itself; the platform keeps none
+        assert nonce.encode() not in disk and nonce not in platform_records
+
+    # And nothing a student or a stranger can call shows where the flag is.
+    placement = exercise["plan_flag"]["flag_placement"]
+    for client in (alice, bob, platform.api):
+        for method, path in (("get", f"/api/scenario/{sid}"), ("get", f"/api/planning/{sid}/topology"),
+                             ("get", f"/api/iac/{sid}"), ("post", f"/api/iac/{sid}/generate"),
+                             ("get", f"/api/deploy/{sid}/records"), ("post", f"/api/poc/{sid}/export"),
+                             ("get", f"/api/poc/{sid}/export/download")):
+            answer = getattr(client, method)(path)
+            assert answer.status_code == 403, (path, answer.status_code)
+            assert b"exercise_note" not in answer.content and b"customer_records" not in answer.content
+    for client in (alice, bob):
+        seen = json.dumps([ok(client.get("/api/student/exercise")), ok(client.get("/api/student/lab")),
+                           ok(client.get("/api/student/lab/brief"))])
+        for hint in (placement["table"], placement["column"], "flag_placement", str(placement["row_key"])):
+            assert hint not in seen
+        assert DB not in json.dumps(ok(client.get("/api/student/exercise")))
 
 
 def test_lab_runs_with_a_failed_flag_and_scoring_stays_closed(platform):
-    sid, _ = prepare(platform.api)
     teach, alice = platform.as_user("teach"), platform.as_user("alice")
+    sid, _ = prepare(teach)
     ok(teach.post(f"/api/instructor/exercises/{sid}/assign", json={"usernames": ["alice"]}))
     real = Farm.guest
 
     def read_only(self, vmid, vm, command):                  # the database refuses the write
-        if "exec" in command and "psql" in command and "BEGIN" in command[-1]:
+        if "exec" in command and "psql" in command and command[-2:] == ["-f", "-"]:
             return 1, ""
         return real(self, vmid, vm, command)
 
@@ -315,6 +344,28 @@ def test_lab_runs_with_a_failed_flag_and_scoring_stays_closed(platform):
     assert (lab["flag"]["state"], lab["flag"]["error_code"]) == ("failed", "write_failed")
     refused = alice.post("/api/student/flag", json={"value": "CR{" + "0" * 32 + "}"})
     assert refused.status_code == 409 and refused.json()["detail"]["flag_state"] == "failed"
+
+
+def test_an_approval_without_an_instructor_session_plants_nothing_and_a_stopped_lab_does_not_score(platform):
+    sid, _ = prepare(platform.api)                            # approved, but by nobody the server knows
+    teach, alice = platform.as_user("teach"), platform.as_user("alice")
+    assert ok(teach.get("/api/instructor/exercises"))["exercises"] == []
+    assign(teach, sid, "alice")                               # the instructor's own typed flag works as before
+    start_lab(alice)
+    assert platform.farm.guests == {} and platform.farm.flag_execs() == []
+    ok(alice.post("/api/student/lab/stop"))
+    assert provisioning.wait_idle(20)
+
+    ok(teach.post(f"/api/planning/{sid}/topology/approve", json={"approved": True}))
+    ok(teach.put(f"/api/instructor/exercises/{sid}", json={"use_planted_flag": True}))
+    start_lab(alice)
+    target = lab_vms(platform.farm)["target"]
+    flag = planted_flag(platform.farm, target)
+    ok(alice.post("/api/student/lab/stop"))                   # stopped before any attempt
+    assert provisioning.wait_idle(20)
+    refused = alice.post("/api/student/flag", json={"value": flag})
+    assert refused.status_code == 409 and flag not in refused.text
+    assert ok(alice.get("/api/student/exercise"))["exercise"]["flag_state"] == "planned"
 
 
 # ---------- instructor controls ----------

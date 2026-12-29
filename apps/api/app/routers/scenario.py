@@ -116,6 +116,15 @@ def put_scenario(scenario_id: str, payload: dict[str, Any]):
     ir = copy.deepcopy(current)
     ir.update(copy.deepcopy(edited))
     ir["id"] = scenario_id
+    # Approval is recorded by the approve route only. An approval object inside an edited IR is not
+    # taken over: the plan keeps the approval the server already holds (which goes stale by itself when
+    # the edit changed what was approved), or none.
+    plan, held = ir.get("environment_plan"), (current.get("environment_plan") or {}).get("approval")
+    if isinstance(plan, dict):
+        if isinstance(held, dict):
+            plan["approval"] = copy.deepcopy(held)
+        else:
+            plan.pop("approval", None)
     reconcile_graph_sources(ir, current)
     mark_entity_field_edits(ir, current)
     note = payload.get("note", "scenario edit")

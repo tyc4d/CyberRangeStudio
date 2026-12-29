@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from typing import Any
 
 from app.planner.catalogue import component_by_id
@@ -211,6 +212,32 @@ def validate_placement(plan: dict[str, Any], placement: Any) -> dict[str, Any]:
         raise PlacementError("the flag placement profile does not fit the host's deployed image")
     if any(placement.get(key) != value for key, value in expected.items()):
         raise PlacementError("the flag placement differs from its whitelisted profile")
+    return expected
+
+
+def validate_profile(placement: Any) -> dict[str, Any]:
+    """A placement a lab's round recorded at its first plant, checked against the whitelist constants only.
+
+    Used when the lab is planted again: the editable plan may have changed since, the lab has not.
+    """
+    if not isinstance(placement, dict):
+        raise PlacementError("the round has no flag placement")
+    profile = PROFILES.get(str(placement.get("profile")))
+    host = placement.get("host")
+    if (profile is None or placement.get("kind") != profile["kind"] or not isinstance(host, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", host)):
+        raise PlacementError("the round's flag placement names no whitelisted profile")
+    if profile["kind"] == "file":
+        expected = {"kind": "file", "profile": placement["profile"], "host": host, "path": profile["path"],
+                    "mode": profile["mode"]}
+    else:
+        if placement.get("table") not in SYNTHETIC_TABLES:
+            raise PlacementError("the round's flag placement names a table that is not synthetic")
+        expected = {"kind": "db_row", "profile": placement["profile"], "host": host,
+                    "database": profile["database"], "table": placement["table"], "column": profile["column"],
+                    "row_key": profile["row_key"]}
+    if any(placement.get(key) != value for key, value in expected.items()):
+        raise PlacementError("the round's flag placement differs from its whitelisted profile")
     return expected
 
 
