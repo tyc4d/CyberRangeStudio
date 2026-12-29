@@ -272,6 +272,15 @@ function FlagBox() {
   const [last, setLast] = useState<FlagResult | null>(null);
   const submit = useAction((v: string) => api.student.submitFlag(v));
   const mine = ex.data?.exercise;
+  // What the server says now wins over the result of the last submission: when the exercise changed on the server
+  // (a re-check of the lab's flag, another flag source, a reset of progress) the remembered result is dropped.
+  const serverState = mine ? `${mine.scenario_id}:${mine.flag_state ?? ""}:${mine.solved}:${mine.attempts}` : "";
+  useEffect(() => { setLast(null); }, [serverState]);
+  // The lab can change without this page doing anything, so the exercise is read again regularly.
+  useEffect(() => {
+    const timer = window.setInterval(() => { void ex.reload(true); }, 15000);
+    return () => window.clearInterval(timer);
+  }, []); // eslint-disable-line
   if (!mine) return ex.error ? <ApiNotice error={ex.error} what={t("flag.what")} onRetry={() => void ex.reload()} /> : null;
 
   const solved = last?.solved ?? mine.solved;
