@@ -28,7 +28,9 @@ FLAG_FILE_MODE = "0444"
 
 PROFILES: dict[str, dict[str, Any]] = {
     FILE_PROFILE: {
-        "kind": "file", "software": frozenset({"nginx", "httpd", "tomcat", "wordpress", "struts2", "solr"}),
+        # Only images whose catalogue entry pins the user the service runs as: the flag file and its
+        # directory must belong to exactly that user. An image without a pinned user has no file profile.
+        "kind": "file", "software": frozenset({"nginx", "httpd", "tomcat", "wordpress"}),
         "path": f"{FLAG_DIRECTORY}/{FLAG_BASENAME}", "mode": FLAG_FILE_MODE, "reset": "replant"},
     "postgres-synthetic-row-v1": {
         "kind": "db_row", "software": frozenset({"postgres"}), "engine": "postgres", "database": "postgres",
@@ -72,8 +74,18 @@ def file_placement(host: dict[str, Any]) -> dict[str, Any] | None:
     profile = PROFILES[FILE_PROFILE]
     if _software(host) not in profile["software"]:
         return None
+    uid = service_uid(host)
+    if uid is None:
+        return None
     return {"kind": "file", "profile": FILE_PROFILE, "host": host["id"], "path": profile["path"],
-            "mode": profile["mode"]}
+            "mode": profile["mode"], "uid": uid}
+
+
+def service_uid(host: dict[str, Any]) -> int | None:
+    """The numeric user the catalogue pins for this host's image, or None when it pins none."""
+    user = str(((component_by_id(host.get("image_hint")) or {}).get("container") or {}).get("user") or "")
+    uid = user.split(":")[0]
+    return int(uid) if uid.isdigit() and 0 < int(uid) < 2 ** 31 else None
 
 
 def db_row_placement(host: dict[str, Any]) -> dict[str, Any] | None:
@@ -228,8 +240,11 @@ def validate_profile(placement: Any) -> dict[str, Any]:
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", host)):
         raise PlacementError("the round's flag placement names no whitelisted profile")
     if profile["kind"] == "file":
+        uid = placement.get("uid")
+        if isinstance(uid, bool) or not isinstance(uid, int) or not 0 < uid < 2 ** 31:
+            raise PlacementError("the round's file placement names no service user")
         expected = {"kind": "file", "profile": placement["profile"], "host": host, "path": profile["path"],
-                    "mode": profile["mode"]}
+                    "mode": profile["mode"], "uid": uid}
     else:
         if placement.get("table") not in SYNTHETIC_TABLES:
             raise PlacementError("the round's flag placement names a table that is not synthetic")

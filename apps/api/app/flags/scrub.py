@@ -1,4 +1,5 @@
-"""Last line of defence: a platform flag never stays in text that is stored, journalled or returned.
+"""Last line of defence: a platform flag, and where it is planted, never stay in text that is stored,
+journalled, sent as progress or returned in an error.
 
 The planter itself never puts a flag into a result, an error or a log line. This catches the paths it
 does not own: an HTTP error body from PVE, a container log tail in failure diagnostics, a guest error
@@ -13,10 +14,14 @@ from typing import Any
 PLATFORM_FLAG = re.compile(r"CR\{[0-9a-fA-F]{8,64}\}?")
 EXACT_FLAG = re.compile(r"^CR\{[0-9a-f]{32}\}$")
 MASK = "[FLAG REDACTED]"
+# Free-form diagnostics (a guest error, a PVE error body, a container log tail) can also name the place:
+# the fixed flag directory and file, the flag column and its row key in a statement.
+PLACEMENT = re.compile(r"/tmp/\.cr-exercise[^\s\"'`,;)]*|\.cr-exercise|exercise_note|\bid\s*=\s*9001\b|\(\s*9001\s*,")
+PLACE_MASK = "[FLAG LOCATION REDACTED]"
 
 
 def scrub_text(value: str) -> str:
-    return PLATFORM_FLAG.sub(MASK, value)
+    return PLACEMENT.sub(PLACE_MASK, PLATFORM_FLAG.sub(MASK, value))
 
 
 def scrub(value: Any) -> Any:

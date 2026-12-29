@@ -62,6 +62,19 @@ async def protect_flag_placement(request: Request, call_next):
             protected = store_auth.planted_scenario_ids() & set(path.split("/"))
         except Exception:
             return JSONResponse({"detail": "could not check access"}, status_code=503)
+        segments = path.split("/")
+        if not protected and path.startswith("/api/poc/") and "export" in segments[4:5]:
+            # An export bundle holds the whole Scenario IR as files, which no JSON filter reaches. When the
+            # plan says where a flag goes, the bundle is for instructors, also before an exercise exists
+            # and after its flag source was changed.
+            from app import store
+            from app.flags.profiles import has_placement_contract
+            try:
+                ir = store.get(segments[3])
+            except Exception:
+                return JSONResponse({"detail": "could not check access"}, status_code=503)
+            protected = {segments[3]} if isinstance(ir, dict) and has_placement_contract(
+                ir.get("environment_plan")) else set()
         if protected:
             instructor = _instructor(request)
             if not instructor:

@@ -239,8 +239,15 @@ def test_starting_again_while_ready_proves_the_flag_again(farm):
     flag = flag_in(farm, lab["vmid"])
     farm.guests[lab["vmid"]].files.clear()                      # the container was recreated
     farm.fault = "lost"                                         # ... and writes do not stick this time
-    provisioning.start_lab(alice)
+    with provisioning._BACKEND_LOCK:                            # the re-check has to wait for the backend
+        provisioning.start_lab(alice)
+        provisioning.start_lab(alice)                           # asking again adds no second re-check
+        # Already now, before the re-check ran, the old read-back does not count and the old flag does not score.
+        assert store_auth.exercise_score(alice, SCN)["flag_state"] == "unknown"
+        with pytest.raises(store_auth.FlagNotReady):
+            store_auth.submit_flag(alice, SCN, flag)
     settle()
+    assert len(farm.fences) == 2                                # the first plant and exactly one re-check
     assert store_auth.exercise_score(alice, SCN)["flag_state"] == "failed"
     with pytest.raises(store_auth.FlagNotReady):
         store_auth.submit_flag(alice, SCN, flag)
@@ -261,3 +268,106 @@ def test_a_backend_error_that_holds_a_flag_is_not_kept_in_the_lab_record(farm):
     settle()
     kept = b"\n".join(p.read_bytes() for p in farm.tmp.iterdir() if p.is_file() and p.name != "flag-keys.json")
     assert leak.encode() not in kept and leak not in json.dumps(manager.records(SCN))
+
+
+# ----------------------------------------------------------------------------- second review
+
+def test_a_planted_exercise_whose_plan_has_no_flag_contract_builds_no_lab(farm):
+    """High 2: the plan was replaced by one without the contract; the exercise still says "planted"."""
+    ir = store.get(SCN)
+    for key in ("objectives", "scoring_objective_id"):
+        ir["environment_plan"].pop(key)
+    ir["environment_plan"]["approval"].pop("placement_digest")
+    store.update(SCN, ir, note="legacy plan")
+    with pytest.raises(provisioning.LabError) as refused:
+        provisioning.start_lab(student("alice"))
+    assert refused.value.code == "not_ready" and farm.reservations() == [] and farm.fences == []
+
+
+def test_the_compose_and_the_approval_of_a_lab_come_from_one_version(farm, monkeypatch):
+    """High 1: between reading the Compose and reading the approval the scenario is replaced by another
+    approved plan with the same service name. The lab is built from one version or not at all."""
+    from app.iac import generator
+    seen = []
+
+    def generated(scenario_id):
+        seen.append(store.get(scenario_id)["ir_version"])
+        if len(seen) == 2:                                    # the read inside the backend lock, first try
+            plan = plan_with(host("web", "oss-postgres", seed_data={"dataset": "synthetic-pii-v1", "synthetic": True}),
+                             "db_row")
+            plan["approval"] = {"approved": True, "connections_digest": connections_digest(plan),
+                                "placement_digest": profiles.placement_digest(plan)}
+            changed = {**store.get(scenario_id), "environment_plan": plan}
+            saved = store.update(scenario_id, changed, note="another plan", bump_version=True)
+            store_auth.record_flag_approval(SCN, placement_digest=profiles.placement_digest(plan),
+                                            connections_digest=connections_digest(plan),
+                                            ir_version=saved["ir_version"], approved_by=1)
+        return {"compose": COMPOSE + f"# generated for version {store.get(scenario_id)['ir_version']}\n", "report": {}}
+
+    monkeypatch.setattr(generator, "get_generated", generated)
+    alice = student("alice")
+    lab = start(alice)
+    up_call = next(c for c in farm.calls if c[0] == "up")
+    assert lab["state"] == "ready" and len(seen) == 3          # start, then twice inside the lock
+    # The Compose that went to up is the one of the version the approval was read with: never a mix.
+    from app.flags import rounds as flag_rounds
+    row = flag_rounds.get(lab["flag"]["round_id"])
+    assert row["ir_version"] == store.get(SCN)["ir_version"] == 2
+    assert row["compose_source_sha256"] == hashlib.sha256(
+        (COMPOSE + "# generated for version 2\n").encode()).hexdigest()
+    assert json.loads(row["placement_json"])["profile"] == "postgres-synthetic-row-v1" and up_call
+
+
+def test_a_cleanup_error_that_holds_a_flag_and_its_place_is_not_stored(farm):
+    """High 4: the backend's teardown error echoes guest output; recovery fails as well."""
+    alice = student("alice")
+    lab = start(alice)
+    flag = flag_in(farm, lab["vmid"])
+    farm.down_fail = 99
+    real_down = FlagFarm.down
+
+    def leaking_down(self, scenario_id, *, vmid, host_id):
+        self.calls.append(("down", scenario_id, host_id, vmid))
+        raise ProxmoxBackendError(f"guest said: cat /tmp/.cr-exercise/flag.txt -> {flag}")
+
+    FlagFarm.down = leaking_down
+    try:
+        provisioning.stop_lab(alice)
+        settle()
+    finally:
+        FlagFarm.down = real_down
+    (live,) = provisioning.list_live()
+    assert live["state"] == "teardown_failed" and live["error"]
+    everything = b"\n".join(p.read_bytes() for p in farm.tmp.iterdir() if p.is_file() and p.name != "flag-keys.json")
+    # The plan and the lab's own round name the place on purpose (instructor records). Lab and deployment
+    # records, and what the lab routes return, must not.
+    operational = (farm.tmp / "labs.db").read_bytes() + (farm.tmp / "deployments.db").read_bytes()
+    assert flag.encode() not in everything
+    for secret in (flag, ".cr-exercise", "flag.txt"):
+        assert secret.encode() not in operational and secret not in json.dumps(provisioning.list_live())
+        assert secret not in json.dumps(manager.records(SCN)) + json.dumps(provisioning.lab_view(alice))
+
+
+def test_a_lab_whose_cleanup_ran_out_of_attempts_can_be_retried_by_the_operator(farm):
+    """Critical 2: five failed teardowns, then the backend recovers. Nothing retried it; the operator can."""
+    alice = student("alice")
+    lab = start(alice)
+    farm.down_fail = 99
+    provisioning.stop_lab(alice)
+    settle()
+    for _ in range(provisioning._MAX_CLEANUP_ATTEMPTS + 2):
+        provisioning.sweep(reap=False)
+        settle()
+    (stuck,) = provisioning.list_live()
+    assert (stuck["state"], stuck["cleanup_attempts"]) == ("teardown_failed", provisioning._MAX_CLEANUP_ATTEMPTS)
+    downs = len([c for c in farm.calls if c[0] == "down"])
+    farm.down_fail = 0                                          # the backend works again
+    provisioning.sweep(reap=False)
+    settle()
+    assert len([c for c in farm.calls if c[0] == "down"]) == downs and provisioning.capacity()["in_use"] == 1
+
+    assert provisioning.retry_cleanup("no-such-lab") == {"found": False, "retried": False, "state": None}
+    assert provisioning.retry_cleanup(lab["lab_id"])["retried"] is True
+    settle()
+    assert provisioning.list_live() == [] and farm.reservations() == [] and provisioning.capacity()["in_use"] == 0
+    assert provisioning.retry_cleanup(lab["lab_id"])["retried"] is False          # nothing left to retry

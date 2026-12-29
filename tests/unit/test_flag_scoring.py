@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "api"))
 
 from app import store, store_auth  # noqa: E402
 from app.flags import keys, planter, profiles, rounds  # noqa: E402
-from app.flags.test_planter import LIVE, FakeTransport, context, host, plan_with  # noqa: E402
+from app.flags.test_planter import LIVE, FakeTransport, context, host, plan_with, prepared  # noqa: E402
 from app.main import app  # noqa: E402
 from app.planner.topology import connections_digest  # noqa: E402
 
@@ -73,7 +73,7 @@ def student_id(name):
 def plant(name, lab_id, transport=None):
     """A lab of this student comes up and the platform plants its flag. Returns (result, the planted flag)."""
     transport = transport or FakeTransport()
-    result = planter.plant_lab(context(transport, lab_id=lab_id, student=student_id(name)), planter.prepare(SID))
+    result = planter.plant_lab(context(transport, lab_id=lab_id, student=student_id(name)), prepared(SID))
     return result, (transport.guest.planted[-1] if transport.guest.planted else None)
 
 
@@ -215,7 +215,7 @@ def test_each_student_scores_only_with_the_flag_of_their_own_round(course):
     _, alices = plant("alice", "lab-a")
     _, bobs = plant("bob", "lab-b")
     instructor = planter.plant_lab(context(FakeTransport(), lab_id="inst-1", owner_kind="instructor", owner_id=None,
-                                           host_id="worker"), planter.prepare(SID))
+                                           host_id="worker"), prepared(SID))
     assert instructor["state"] == "planted" and len({alices, bobs}) == 2
 
     assert ok(submit(course.alice, bobs)) == {"scenario_id": SID, "correct": False, "solved": False, "attempts": 1,
@@ -528,3 +528,73 @@ def test_reveal_is_instructor_only_uncached_and_audited_without_the_value(course
         ("reveal", "revealed", student_id("alice")), ("reveal", "refused", student_id("bob"))]
     assert log[0]["actor_id"] == store_auth.get_user_by_username("teach")["id"]
     assert flag.encode() not in stored_bytes(course.tmp)
+
+
+# ----------------------------------------------------------------------------- second review
+
+def test_the_export_bundle_is_for_instructors_whenever_the_plan_names_a_flag_place(api):
+    """High 5: the ZIP holds the whole IR. Before any exercise exists, and after the flag source was
+    changed to a typed flag, it still says where a flag would go."""
+    export, download = f"/api/poc/{SID}/export", f"/api/poc/{SID}/export/download"
+    for client in (api.anonymous, api.alice):                 # no exercise yet
+        assert client.post(export, json={}).status_code == 403
+        assert client.get(download).status_code == 403
+    approve(api)
+    ok(api.teach.post(f"/api/instructor/exercises/{SID}/assign", json={"usernames": ["alice"]}))
+    ok(api.teach.put(f"/api/instructor/exercises/{SID}", json={"flag": "FLAG{typed}"}))      # typed now
+    for client in (api.anonymous, api.alice):
+        for answer in (client.post(export, json={}), client.get(download)):
+            assert answer.status_code == 403 and b"flag.txt" not in answer.content
+    assert api.teach.post(export, json={}).status_code != 403  # the instructor is not shut out by this rule
+    # Other poc routes of a scenario without a planted exercise stay as they were.
+    assert api.anonymous.get(f"/api/poc/{SID}/report").status_code != 403
+
+
+def test_operator_recovery_routes_are_instructor_only_and_audited(course, monkeypatch):
+    from app import provisioning
+
+    class Backend:
+        def __init__(self):
+            self.calls = []
+
+        def unresolved_flag_operations(self):
+            return [{"operation_id": "a" * 32, "scenario_id": SID, "host_id": "lab-s1", "vmid": 900100,
+                     "state": "uncertain", "updated_at": "then", "pid": 7, "nonce_sha256": "n" * 64,
+                     "generation_id": "g" * 32}]
+
+        def recover_flag_operation(self, operation_id, *, destroy=False):
+            self.calls.append((operation_id, destroy))
+            if operation_id != "a" * 32:
+                return {"found": False, "released": False}
+            if not destroy:
+                return {"found": True, "released": False, "reason": "no_proof", "scenario_id": SID}
+            return {"found": True, "released": True, "proof": "vm_destroyed", "scenario_id": SID}
+
+    backend = Backend()
+    provisioning.set_backend_factory(lambda: backend)
+    try:
+        for client in (course.alice, course.anonymous):
+            assert client.get("/api/instructor/flag-operations").status_code in (401, 403)
+            assert client.post(f"/api/instructor/flag-operations/{'a' * 32}/recover",
+                               json={"destroy": True}).status_code in (401, 403)
+            assert client.post("/api/instructor/labs/x/retry-cleanup").status_code in (401, 403)
+        assert backend.calls == [] and rounds.audit_log() == []
+
+        (listed,) = ok(course.teach.get("/api/instructor/flag-operations"))["operations"]
+        assert set(listed) == {"operation_id", "scenario_id", "host_id", "vmid", "state", "updated_at"}   # no nonce
+        url = f"/api/instructor/flag-operations/{'a' * 32}/recover"
+        refused = course.teach.post(url, json={})
+        assert refused.status_code == 409 and refused.json()["detail"]["reason"] == "no_proof"
+        assert ok(course.teach.post(url, json={"destroy": True, "reason": "guest agent is dead"})) == {
+            "operation_id": "a" * 32, "released": True, "proof": "vm_destroyed"}
+        assert course.teach.post(f"/api/instructor/flag-operations/{'b' * 32}/recover", json={}).status_code == 404
+        assert course.teach.post("/api/instructor/labs/nope/retry-cleanup").status_code == 404
+    finally:
+        provisioning.set_backend_factory(None)
+    teach_id = store_auth.get_user_by_username("teach")["id"]
+    log = [(e["action"], e["actor_id"], e["result"]) for e in rounds.audit_log()]
+    assert log == [("recover_flag_operation", teach_id, "refused:no_proof"),
+                   ("recover_flag_operation", teach_id, "released:vm_destroyed"),
+                   ("recover_flag_operation", teach_id, "refused:not_found"),
+                   ("retry_lab_cleanup", teach_id, "refused")]
+    assert "guest agent is dead" in rounds.audit_log()[1]["detail"]

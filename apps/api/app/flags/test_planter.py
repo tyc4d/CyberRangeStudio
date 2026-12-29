@@ -32,20 +32,23 @@ class FakeGuest:
 
     def __init__(self):
         self.files, self.rows, self.calls, self.containers = {}, {}, [], {}
+        self.uid = 101              # the user this (nginx) container runs as
         self.fault = None           # write_fails | read_fails | wrong_value | stderr | substring | truncated | lost
 
     def container_id(self, service):
-        return self.containers.get(service, f"cid-{service}")
+        return self.containers.get(service, hashlib.sha256(service.encode()).hexdigest())
 
     def run(self, service, argv, stdin=None):
         self.calls.append((service, list(argv)))
         assert not FLAG_RE.search(" ".join(argv)), "a flag was put into a command line"
         path = profiles.PROFILES[profiles.FILE_PROFILE]["path"]
-        if argv == ["sh", "-c", planter._FILE_WRITE]:
+        if argv[:4] == ["sh", "-c", planter._FILE_WRITE, "cr-flag"] and argv[4:] == [str(self.uid)]:
             assert FLAG_RE.fullmatch(stdin or "")
             return self._write(self.files, (service, path), stdin)
-        if argv == ["sh", "-c", planter._FILE_READ]:
+        if argv[:4] == ["sh", "-c", planter._FILE_READ, "cr-flag"] and argv[4:] == [str(self.uid)]:
             return self._read(self.files.get((service, path)), 22)
+        if argv[:2] == ["sh", "-c"] and argv[2] in (planter._FILE_WRITE, planter._FILE_READ):
+            return 26, "", ""                                  # another user than the one the service runs as
         if argv[0] == "psql" and argv[-2:] == ["-f", "-"]:
             return self._script(service, stdin, "postgres")
         if argv[0] == "psql" and argv[-2] == "-c":
@@ -127,11 +130,18 @@ class FakeTransport:
 
 NONCE = hashlib.sha256(b"creation-nonce").hexdigest()
 COMPOSE = "c" * 64
+SOURCE = "5" * 64                   # digest of the generated Compose that was handed to "up"
+
+
+def prepared(scenario_id, source=SOURCE):
+    """What a deploy path holds before "up": the approval, bound to the Compose it is about to deploy."""
+    approved = planter.prepare(scenario_id)
+    return approved if approved is None else {**approved, "compose_source_sha256": source}
 
 
 def plant(lab_context):
     """What both deploy paths do: fix what is approved, then plant it in the lab that came up."""
-    return planter.plant_lab(lab_context, planter.prepare(lab_context.scenario_id))
+    return planter.plant_lab(lab_context, prepared(lab_context.scenario_id))
 
 
 def host(host_id, image, **extra):
@@ -194,7 +204,7 @@ def context(transport, *, lab_id="lab-a", student=1, **changes):
     fields = dict(backend="proxmox", scenario_id=SCN, lab_id=lab_id, owner_kind="student", owner_id=student,
                   deploy_mode="analysis", role="worker", transport=transport, vmid=900100,
                   host_id=f"lab-s{student}", generation_id="a" * 32, nonce_sha256=NONCE, compose_sha256=COMPOSE,
-                  services=frozenset({"web", "db", "attacker"}))
+                  services=frozenset({"web", "db", "attacker"}), ir_version=1, compose_source_sha256=SOURCE)
     if fields["owner_kind"] == "student" and "owner_kind" not in changes:
         LIVE[student] = lab_id
     return planter.LabContext(**{**fields, **changes})
@@ -269,7 +279,9 @@ def test_commands_are_fixed_text_and_the_flag_is_never_in_a_command_line(scenari
     flag = "CR{" + "1" * 32 + "}"
     placement = profiles.scoring_objective(store.get(SCN)["environment_plan"])["flag_placement"]
     write, stdin, read = planter.guest_commands(placement, flag)
-    assert (write, stdin, read) == (["sh", "-c", planter._FILE_WRITE], flag, ["sh", "-c", planter._FILE_READ])
+    assert (write, stdin, read) == (["sh", "-c", planter._FILE_WRITE, "cr-flag", "101"], flag,
+                                    ["sh", "-c", planter._FILE_READ, "cr-flag", "101"])
+    assert placement["uid"] == 101                            # nginx's pinned user, from the catalogue
     for engine, profile in (("postgres", "postgres-synthetic-row-v1"), ("mysql", "mysql-synthetic-row-v1"),
                             ("mariadb", "mariadb-synthetic-row-v1")):
         row = {"kind": "db_row", "profile": profile, "host": "db", "table": "customer_records"}
@@ -419,9 +431,9 @@ def test_nothing_is_planted_without_approval_or_for_an_instructor_chosen_flag(sc
 
 def test_a_placement_outside_the_whitelist_is_refused_before_any_write(scenario):
     plan = store.get(SCN)["environment_plan"]
-    approved = planter.approved_placement(SCN)
+    approved = prepared(SCN)
     for change in ({"path": "/etc/cron.d/flag"}, {"profile": "host-root-v9"}, {"host": "nowhere"},
-                   {"kind": "db_row"}, {"mode": "4755"}):
+                   {"kind": "db_row"}, {"mode": "4755"}, {"uid": 0}):
         forged = {**approved, "placement": {**approved["placement"], **change}}
         transport = FakeTransport()
         result = planter.plant_and_verify(context(transport, lab_id=f"lab-{list(change)[0]}"), forged)
@@ -557,7 +569,7 @@ def test_a_container_that_was_replaced_between_write_and_read_back_is_not_plante
 def test_a_plan_approved_after_up_is_not_applied_to_the_lab_that_is_already_deployed(scenario):
     """High 1: plan A is deployed; before the first plant the scenario switches to approved plan B.
     The lab gets A's placement or nothing. It is never pointed at a service that only B has."""
-    approved_a = planter.prepare(SCN)                          # fixed before "up", with plan A (service web)
+    approved_a = prepared(SCN)                          # fixed before "up", with plan A (service web)
     scenario(plan_with(host("shop", "oss-nginx")))             # plan B, approved, places the flag on "shop"
     transport = FakeTransport()
     lab = context(transport, services=frozenset({"web", "attacker"}))       # what was really deployed: plan A
@@ -568,7 +580,7 @@ def test_a_plan_approved_after_up_is_not_applied_to_the_lab_that_is_already_depl
     # Had the caller taken the latest plan instead, the deployed Compose has no such service: refused, no write.
     other = FakeTransport()
     late = planter.plant_lab(context(other, lab_id="lab-late", services=frozenset({"web", "attacker"})),
-                             planter.prepare(SCN))
+                             prepared(SCN))
     assert (late["state"], late["error_code"]) == ("unsupported", planter.E_NOT_DEPLOYED) and other.sessions == []
 
     # Planting the first lab again (reset, re-entry) uses its own record, not plan B.
@@ -605,11 +617,12 @@ def test_an_approval_object_inside_the_ir_is_not_enough_to_plant(scenario):
     assert planter.prepare(SCN)["state"] == "ready"
 
 
-def run_script(script, tmp_path, stdin=None):
+def run_script(script, tmp_path, stdin=None, uid=None):
     """Run one of the planter's real shell scripts with /bin/sh, with the flag directory moved under tmp_path."""
     assert profiles.FLAG_DIRECTORY in script
     local = script.replace(profiles.FLAG_DIRECTORY, str(tmp_path / ".cr-exercise"))
-    done = subprocess.run(["/bin/sh", "-c", local], input=stdin, capture_output=True, text=True, timeout=20)
+    done = subprocess.run(["/bin/sh", "-c", local, "cr-flag", str(os.getuid() if uid is None else uid)],
+                          input=stdin, capture_output=True, text=True, timeout=20)
     return done.returncode, done.stdout, done.stderr
 
 
@@ -618,7 +631,10 @@ def test_the_real_file_scripts_create_safely_and_refuse_links_and_foreign_modes(
     links refused. (Another user's directory cannot be made here; the owner check is exercised by mode.)"""
     flag, directory = "CR{" + "ab" * 16 + "}", tmp_path / ".cr-exercise"
     target = directory / "flag.txt"
+    # Run as another user than the one the placement pins: nothing is created, nothing is read.
+    assert run_script(planter._FILE_WRITE, tmp_path, flag, uid=os.getuid() + 1)[0] == 26 and not directory.exists()
     assert run_script(planter._FILE_WRITE, tmp_path, flag)[0] == 0
+    assert run_script(planter._FILE_READ, tmp_path, uid=os.getuid() + 1)[0] == 26
     assert run_script(planter._FILE_READ, tmp_path) == (0, flag, "")
     assert (target.stat().st_mode & 0o777, directory.stat().st_mode & 0o777) == (0o444, 0o755)
     assert target.stat().st_uid == os.getuid() and [p.name for p in directory.iterdir()] == ["flag.txt"]
@@ -654,3 +670,101 @@ def test_the_real_file_scripts_create_safely_and_refuse_links_and_foreign_modes(
     directory.symlink_to(elsewhere)
     assert run_script(planter._FILE_WRITE, tmp_path, flag)[0] == 21
     assert run_script(planter._FILE_READ, tmp_path)[0] == 22 and list(elsewhere.iterdir()) == []
+
+
+
+# ----------------------------------------------------------------------------- second review
+
+def test_an_approval_and_a_compose_of_different_versions_are_never_mixed(scenario):
+    """High 1: the Compose that was deployed and the approval come from different versions of the scenario
+    (same service name, another image). The lab is refused before any session opens."""
+    approved = prepared(SCN)
+    for change in ({"compose_source_sha256": "0" * 64}, {"compose_source_sha256": None}, {"ir_version": 2},
+                   {"ir_version": None}):
+        transport = FakeTransport()
+        result = planter.plant_lab(context(transport, lab_id=f"lab-mix-{list(change.values())[0]}", **change), approved)
+        assert (result["state"], result["error_code"]) == ("unsupported", planter.E_VERSION_MIX), change
+        assert transport.sessions == []
+    # An approval that was never bound to a Compose (prepare() alone) is not enough either.
+    bare = FakeTransport()
+    unbound = planter.plant_lab(context(bare, lab_id="lab-unbound"), planter.prepare(SCN))
+    assert unbound["error_code"] == planter.E_VERSION_MIX and bare.sessions == []
+
+
+def test_deployment_snapshot_reads_compose_and_approval_from_one_version(scenario):
+    """High 1: the scenario changes between reading the Compose and reading the approval."""
+    reads = []
+
+    def read_then_change():
+        reads.append(store.get(SCN)["ir_version"])
+        if len(reads) == 1:                                   # another plan is approved while the Compose is read
+            scenario(plan_with(host("web", "oss-postgres", seed_data={"dataset": "synthetic-pii-v1",
+                                                                      "synthetic": True}), "db_row"))
+            changed = store.get(SCN)
+            store.update(SCN, changed, note="edit", bump_version=True)
+        return f"compose-of-read-{len(reads)}"
+
+    compose, approved = planter.deployment_snapshot(SCN, read_then_change)
+    assert compose == "compose-of-read-2" and len(reads) == 2      # the pair was read again, as one version
+    assert approved["compose_source_sha256"] == hashlib.sha256(b"compose-of-read-2").hexdigest()
+    assert approved["ir_version"] == store.get(SCN)["ir_version"]
+
+    def always_changing():
+        current = store.get(SCN)
+        store.update(SCN, current, note="edit", bump_version=True)
+        return "compose"
+
+    with pytest.raises(planter.SnapshotChanged):
+        planter.deployment_snapshot(SCN, always_changing)
+
+
+def test_a_planted_exercise_whose_plan_lost_its_flag_contract_is_not_nothing_to_plant(scenario):
+    """High 2: the plan was replaced by one without objectives. That is "not approved", never "no flag"."""
+    ir = store.get(SCN)
+    for key in ("objectives", "scoring_objective_id"):
+        ir["environment_plan"].pop(key)
+    ir["environment_plan"]["approval"].pop("placement_digest")
+    store.update(SCN, ir, note="legacy plan")
+    answer = planter.prepare(SCN)
+    assert answer is not None and (answer["state"], answer["error_code"]) == ("unsupported", planter.E_NOT_APPROVED)
+    store_auth.upsert_exercise(SCN, flag="FLAG{typed}")       # only an instructor-chosen flag means "none"
+    assert planter.prepare(SCN) is None
+
+
+def test_an_older_operations_late_result_never_overwrites_a_newer_state(scenario):
+    """High 3: a plant is running; the lab is voided meanwhile (a reset started). The plant's own result,
+    arriving later, is dropped."""
+    class VoidedMeanwhile(FakeTransport):
+        def _run(self, service_id, argv, timeout=60, input_data=None):
+            answer = super()._run(service_id, argv, timeout, input_data)
+            if input_data is None:                             # after the read-back, before the result is stored
+                planter.invalidate("lab-a")
+            return answer
+
+    result = plant(context(VoidedMeanwhile()))
+    assert (result["state"], result["placement_verified"], result["error_code"]) == ("unknown", False, planter.E_RESET)
+    assert rounds.for_lab("lab-a")["state"] == "unknown"
+    assert plant(context(FakeTransport()))["state"] == "planted"          # a new plant proves it again
+
+
+def test_reveal_is_only_for_the_live_round_of_the_current_exercise(scenario):
+    first = plant(context(FakeTransport()))
+    assert rounds.reveal(first["round_id"], actor_id=9)
+    plant(context(FakeTransport(), lab_id="lab-b"))            # a newer round replaced it
+    assert rounds.reveal(first["round_id"], actor_id=9) is None
+    second = rounds.for_lab("lab-b")
+    store_auth.upsert_exercise(SCN, flag="FLAG{typed}")        # the flag source was changed
+    assert rounds.reveal(second["round_id"], actor_id=9) is None
+    assert [entry["result"] for entry in rounds.audit_log(SCN)] == ["revealed", "refused", "refused"]
+
+
+def test_diagnostic_text_never_keeps_a_flag_or_where_it_is():
+    from app.flags.scrub import scrub, scrub_text
+    flag = "CR{" + "ab" * 16 + "}"
+    leak = (f"sh: can't create /tmp/.cr-exercise/flag.txt: denied; psql: INSERT INTO customer_records "
+            f"(id, full_name, exercise_note) VALUES (9001, 'Exercise record', '{flag}') WHERE id = 9001")
+    clean = scrub_text(leak)
+    for secret in (flag, ".cr-exercise", "flag.txt", "exercise_note", "9001"):
+        assert secret not in clean
+    assert "customer_records" in clean                         # ordinary text stays readable
+    assert ".cr-exercise" not in str(scrub({"a": [leak], leak: (leak,)}))

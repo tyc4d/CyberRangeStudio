@@ -139,13 +139,14 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "profile", "host", "path", "mode", "basis", "epistemic_status", "rationale", "evidence_refs"],
+          "required": ["kind", "profile", "host", "path", "mode", "uid", "basis", "epistemic_status", "rationale", "evidence_refs"],
           "properties": {
             "kind": { "const": "file" },
             "profile": { "type": "string", "enum": ["container-tmp-file-v1"] },
             "host": { "type": "string", "minLength": 1, "maxLength": 120 },
             "path": { "type": "string", "enum": ["/tmp/.cr-exercise/flag.txt"] },
             "mode": { "type": "string", "enum": ["0444"] },
+            "uid": { "type": "integer", "minimum": 1, "maximum": 2147483646, "description": "The user the service runs as (pinned by the catalogue). The flag file and its directory must belong to it." },
             "basis": { "type": "string", "enum": ["exercise_artifact"], "description": "A file the platform placed for the exercise; never the source's own data." },
             "epistemic_status": { "type": "string", "enum": ["composed"] },
             "rationale": { "type": "string", "maxLength": 600 },

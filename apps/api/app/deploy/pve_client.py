@@ -425,13 +425,18 @@ class PveClient:
 
     def request_owned(self, method: str, path: str, *, scenario_id: str, host_id: str,
                       backend_instance: str, data: Mapping[str, Any] | None = None,
-                      purpose: str = "") -> Any:
-        """Send an allowlisted worker write only after live ownership revalidation."""
+                      purpose: str = "", expected_description: Mapping[str, Any] | None = None) -> Any:
+        """Send an allowlisted worker write only after live ownership revalidation.
+
+        ``expected_description`` carries the caller's pinned identity into this, the LAST read of the VM
+        before the write goes out: every listed field of the live description must equal the given value
+        (None: the field must be absent). Whatever this read sees decides; a mismatch sends nothing."""
         match = re.fullmatch(r"/api2/json/nodes/pve4-bbf/qemu/(900[1-9]\d{2})/(?:status/(?:start|shutdown)|agent/(?:exec|file-write)|snapshot|snapshot/deployed/rollback)", path)
         if not match:
             raise PveError("owned write path is not allowlisted")
         vmid = int(match.group(1))
-        self._verify_owned_vmid(vmid, scenario_id, host_id, backend_instance)
+        self._verify_owned_vmid(vmid, scenario_id, host_id, backend_instance,
+                                expected_description=expected_description)
         self._owner_proof = vmid
         try:
             return self.request(method, path, data=data, purpose=purpose)
@@ -607,7 +612,7 @@ class PveClient:
         return True
 
     def _verify_owned_vmid(self, vmid: int, scenario_id: str, host_id: str,
-                           backend_instance: str) -> None:
+                           backend_instance: str, *, expected_description: Mapping[str, Any] | None = None) -> None:
         if not _worker_vmid(vmid):
             raise PveError("worker VMID is outside the product range")
         pool = self.request("GET", "/api2/json/pools/cr-range")
@@ -624,6 +629,9 @@ class PveClient:
                 or not template_identity_ok(description)
                 or description.get("backend_instance") != backend_instance):
             raise PveError("worker ownership description does not match")
+        for key, value in (expected_description or {}).items():
+            if description.get(key) != value:
+                raise PveError("worker identity changed before the write; nothing was sent")
 
     def wait_task(self, upid: str) -> dict[str, Any]:
         match = _UPID_RE.fullmatch(upid) if isinstance(upid, str) else None

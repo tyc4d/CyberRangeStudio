@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app import store, store_auth
 from app.auth import require_user
@@ -48,6 +48,12 @@ class StudentTargetBody(BaseModel):
     """Exactly one target: one student, or explicitly all of them."""
     student_id: int | None = None
     all: bool = False
+
+
+class RecoverBody(BaseModel):
+    # Tear the lab down (the ordinary, ownership-checked teardown) when the command cannot be proven finished.
+    destroy: bool = False
+    reason: str = Field(default="", max_length=200)
 
 
 class FlagSubmitBody(BaseModel):
@@ -186,6 +192,72 @@ def upsert_exercise(scenario_id: str, body: ExerciseBody, _: dict = Depends(requ
                                           proof_id=proof_id, planted=planted)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+
+
+# ---------- operator recovery (instructor only, audited) ----------
+
+def _lab_backend() -> Any:
+    from app import provisioning
+    try:
+        return provisioning._backend()
+    except Exception:
+        raise HTTPException(status_code=503, detail={"code": "backend_unavailable",
+                                                     "message": "the lab backend is not available"})
+
+
+@router.get("/flag-operations")
+def unresolved_flag_operations(_: dict = Depends(require_user("instructor"))):
+    """Flag commands whose end is not proven. Each one keeps its lab from being reset or removed."""
+    keep = ("operation_id", "scenario_id", "host_id", "vmid", "state", "updated_at")
+    return {"operations": [{key: operation.get(key) for key in keep}
+                           for operation in _lab_backend().unresolved_flag_operations()]}
+
+
+@router.post("/flag-operations/{operation_id}/recover")
+def recover_flag_operation(operation_id: str, body: RecoverBody | None = None,
+                           user: dict = Depends(require_user("instructor"))):
+    """Release one blocking flag operation, on proof only.
+
+    The backend first tries the proof again (the process exited, or no process with the operation's marker
+    is left in the same VM). With ``destroy`` it otherwise tears the lab down through the ordinary
+    teardown and releases only after the VM is proven absent. There is no release without one of these."""
+    from app import provisioning
+    body = body or RecoverBody()
+    backend = _lab_backend()
+    if not provisioning._BACKEND_LOCK.acquire(timeout=provisioning.EXEC_LOCK_WAIT):
+        raise HTTPException(status_code=503, detail={"code": "lab_busy", "message": "the lab service is busy"})
+    try:
+        try:
+            outcome = backend.recover_flag_operation(operation_id, destroy=body.destroy)
+        except Exception as exc:
+            outcome = {"found": True, "released": False, "reason": f"backend_error:{type(exc).__name__}"}
+    finally:
+        provisioning._BACKEND_LOCK.release()
+    result = ("released:" + str(outcome.get("proof"))) if outcome.get("released") else (
+        "refused:" + str(outcome.get("reason") or "not_found"))
+    rounds.audit("recover_flag_operation", actor_id=user["id"], scenario_id=outcome.get("scenario_id"),
+                 result=result, detail=f"operation={operation_id[:64]} destroy={body.destroy} reason={body.reason}")
+    if not outcome.get("found"):
+        raise HTTPException(status_code=404, detail={"code": "no_operation", "message": "no such unresolved operation"})
+    if not outcome.get("released"):
+        raise HTTPException(status_code=409, detail={"code": "not_released", "reason": outcome.get("reason"),
+                                                     "message": "the operation was not released: no proof"})
+    return {"operation_id": operation_id, "released": True, "proof": outcome.get("proof")}
+
+
+@router.post("/labs/{lab_id}/retry-cleanup")
+def retry_lab_cleanup(lab_id: str, user: dict = Depends(require_user("instructor"))):
+    """Start the teardown of a lab again after its automatic attempts ran out. It is the same verified
+    teardown: it still refuses a lab with an unresolved flag operation."""
+    from app import provisioning
+    outcome = provisioning.retry_cleanup(lab_id)
+    rounds.audit("retry_lab_cleanup", actor_id=user["id"], result="retried" if outcome["retried"] else "refused",
+                 detail=f"lab={lab_id[:64]} state={outcome.get('state')}")
+    if not outcome["found"]:
+        raise HTTPException(status_code=404, detail="lab not found")
+    if not outcome["retried"]:
+        raise HTTPException(status_code=409, detail={"code": "not_failed", "message": "the lab is not waiting for cleanup"})
+    return outcome
 
 
 @router.post("/exercises/{scenario_id}/assign")

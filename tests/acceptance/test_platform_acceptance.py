@@ -368,6 +368,51 @@ def test_an_approval_without_an_instructor_session_plants_nothing_and_a_stopped_
     assert ok(alice.get("/api/student/exercise"))["exercise"]["flag_state"] == "planned"
 
 
+def test_operator_recovers_a_lab_that_an_unfinished_flag_command_blocks(platform, tmp_path):
+    """The flag write is sent and never answered. The lab cannot be torn down by the student, by the sweep
+    or by waiting; the instructor releases it with the audited recovery, which removes the VMs first."""
+    teach, alice, farm = platform.as_user("teach"), platform.as_user("alice"), platform.farm
+    sid, _ = prepare(teach)
+    ok(teach.post(f"/api/instructor/exercises/{sid}/assign", json={"usernames": ["alice"]}))
+    farm.hang = True
+    start_lab(alice)                                          # the lab runs; its flag is unknown
+    assert ok(alice.get("/api/student/exercise"))["exercise"]["flag_state"] == "unknown"
+    vms = lab_vms(farm)
+
+    ok(alice.post("/api/student/lab/stop"))
+    assert provisioning.wait_idle(20)
+    for _ in range(provisioning._MAX_CLEANUP_ATTEMPTS + 1):   # the sweep retries, then gives up
+        provisioning.sweep(reap=False)
+        assert provisioning.wait_idle(20)
+    assert lab_vms(farm) == vms and ok(alice.get("/api/student/lab"))["state"] == "stopping"
+    (stuck,) = ok(teach.get("/api/instructor/labs"))["labs"]
+    assert (stuck["state"], stuck["cleanup_attempts"]) == ("teardown_failed", provisioning._MAX_CLEANUP_ATTEMPTS)
+    assert "flag operation" in stuck["error"] or stuck["error"]
+
+    (operation,) = ok(teach.get("/api/instructor/flag-operations"))["operations"]
+    assert operation["vmid"] == vms["target"]
+    url = f"/api/instructor/flag-operations/{operation['operation_id']}/recover"
+    assert alice.post(url, json={"destroy": True}).status_code == 403
+    assert platform.api.post(url, json={"destroy": True}).status_code == 401
+    refused = teach.post(url, json={})                        # the command still runs in the guest: no proof
+    assert refused.status_code == 409 and lab_vms(farm) == vms
+    released = ok(teach.post(url, json={"destroy": True, "reason": "guest does not answer"}))
+    assert released["proof"] == "vm_destroyed" and lab_vms(farm) == {}
+
+    ok(teach.post(f"/api/instructor/labs/{stuck['lab_id']}/retry-cleanup"))
+    assert provisioning.wait_idle(20)
+    assert ok(teach.get("/api/instructor/labs"))["labs"] == [] and ok(alice.get("/api/student/lab"))["state"] == "none"
+    with _placement_lock(platform.settings.reservation_db) as db:
+        assert _reservations(db) == [] and pve_access.kali_labs(db) == []
+    assert ok(teach.get("/api/instructor/flag-operations"))["operations"] == []
+    assert [(e["action"], e["result"]) for e in rounds.audit_log()] == [
+        ("recover_flag_operation", "refused:no_proof"), ("recover_flag_operation", "released:vm_destroyed"),
+        ("retry_lab_cleanup", "retried")]
+    flags = [value for guest in farm.guests.values() for value in guest.planted]
+    disk = b"\n".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and p.name != "flag-keys.json")
+    assert all(flag.encode() not in disk for flag in flags)
+
+
 # ---------- instructor controls ----------
 
 def rows():

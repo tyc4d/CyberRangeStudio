@@ -228,6 +228,8 @@ def _row(lab_id: str) -> dict[str, Any] | None:
 
 
 def _update(lab_id: str, **fields: Any) -> None:
+    # Whatever text is kept with a lab (a backend error, a cleanup error) never holds a flag or its place.
+    fields = {key: scrub_text(value) if isinstance(value, str) else value for key, value in fields.items()}
     fields["updated_at"] = time.time()
     cols = ", ".join(f"{k}=?" for k in fields)
     with _Txn() as c:
@@ -397,14 +399,26 @@ def ready_lab_id(student_id: int) -> str | None:
     return row["lab_id"] if row and row["state"] == "ready" and not row["stop_requested"] else None
 
 
-def _prepare_flag(scenario_id: str) -> dict[str, Any] | None:
-    """What is approved for the exercise flag right now. Raises LabError when the exercise uses the planted
-    flag but its placement is not approved (any more): such a lab could never be scored, so it is not built."""
+def _refuse_unapproved(approved: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Raises LabError when the exercise uses the planted flag but its placement is not approved (any more,
+    or the plan carries no flag contract): such a lab could never be scored, so it is not built."""
     from app.flags import planter
-    approved = planter.prepare(scenario_id)
     if approved is not None and approved["state"] != "ready" and approved["error_code"] == planter.E_NOT_APPROVED:
         raise LabError("not_ready", "the exercise is not approved for labs yet; ask your instructor", 409)
     return approved
+
+
+def _deployment_inputs(scenario_id: str) -> tuple[str, dict[str, Any] | None]:
+    """(Compose to deploy, flag approval) from ONE version of the scenario.
+
+    The Compose handed to ``up``, the plan its placement belongs to and the approval are read together; a
+    scenario that changes while they are read is read again, and one that keeps changing builds no lab."""
+    from app.flags import planter
+    try:
+        compose, approved = planter.deployment_snapshot(scenario_id, lambda: _compose_for(scenario_id))
+    except planter.SnapshotChanged:
+        raise LabError("not_ready", "the lab environment changed while it was being prepared; try again", 409) from None
+    return compose, _refuse_unapproved(approved)
 
 
 def start_lab(student_id: int, scenario_id: str | None = None) -> dict[str, Any]:
@@ -413,16 +427,15 @@ def start_lab(student_id: int, scenario_id: str | None = None) -> dict[str, Any]
         existing = _live_row(c, student_id)
     if existing:
         if existing["state"] == "ready" and not existing["stop_requested"]:
-            # The lab may have restarted its containers since the flag was read back: prove it again.
-            _dispatch(_recheck_flag, existing["lab_id"])
+            _schedule_recheck(existing["lab_id"])
         return lab_view(student_id)
     problems = service_problems()
     if problems:
         log.warning("lab service unavailable: %s", "; ".join(problems))
         raise LabError("service_unavailable", "the lab service is not available", 503)
     scenario_id = _assigned_scenario(student_id, scenario_id)
-    compose = _compose_for(scenario_id)             # fail fast when the environment is not prepared
-    _prepare_flag(scenario_id)                      # ... or when the planted exercise is not approved
+    # Fail fast when the environment is not prepared or the planted exercise is not approved.
+    compose, _ = _deployment_inputs(scenario_id)
     deploy_mode = KALI_LAB if kali_labs_enabled() else "analysis"
     if deploy_mode == KALI_LAB:
         _target_ports(scenario_id, compose)
@@ -707,19 +720,19 @@ def _provision(lab_id: str) -> None:
     outcome: dict[str, Any]
     backend = None
     try:
-        compose = _compose_for(scenario_id)
-        digest = hashlib.sha256(compose.encode("utf-8")).hexdigest()
-        ports = _target_ports(scenario_id, compose) if kali else None
-        if ports:
-            _update(lab_id, target_ports_json=json.dumps(ports))
         with _BACKEND_LOCK:
             # Waiting for the lock can take minutes (other labs build first): re-check the stop request.
             if (_row(lab_id) or {}).get("stop_requested"):
                 raise _StoppedEarly()
             backend = _backend()
-            # After the queue, right before the lab is built: what is approved for the flag NOW. The lab gets
-            # exactly this, whatever the plan says later; a planted exercise without approval builds no lab.
-            approved_flag = _prepare_flag(scenario_id)
+            # After the queue, right before the lab is built, in one read: the Compose that is deployed,
+            # the ports published from it and what is approved for the flag all belong to one version of
+            # the scenario. A planted exercise without a valid approval builds no lab.
+            compose, approved_flag = _deployment_inputs(scenario_id)
+            digest = hashlib.sha256(compose.encode("utf-8")).hexdigest()
+            ports = _target_ports(scenario_id, compose) if kali else None
+            if ports:
+                _update(lab_id, target_ports_json=json.dumps(ports))
             # Default deploy mode (analysis): a zero-NIC worker. No access network, no SSH.
             mode = {"deploy_mode": KALI_LAB, "target_ports": ports} if kali else {}
             outcome = backend.up(scenario_id, compose, host_id=host_id, attach_lab_network=False,
@@ -823,7 +836,10 @@ def _plant_flag(row: dict[str, Any], outcome: dict[str, Any], backend: Any, nonc
                   "transport": backend, "nonce_sha256": planter.nonce_digest(nonce),
                   "compose_sha256": outcome.get("compose_sha256") if isinstance(outcome.get("compose_sha256"), str)
                   else None,
-                  "services": frozenset((yaml.safe_load(compose) or {}).get("services") or {})}
+                  "services": frozenset((yaml.safe_load(compose) or {}).get("services") or {}),
+                  # The version this lab was really built from; it must be the one the approval covers.
+                  "ir_version": (approved or {}).get("ir_version"),
+                  "compose_source_sha256": hashlib.sha256(compose.encode("utf-8")).hexdigest()}
         if row["deploy_mode"] == KALI_LAB:
             from app.deploy.backends.pve_access import ROLE_TARGET, kali_vm_host_ids
             context = planter.LabContext(
@@ -839,6 +855,26 @@ def _plant_flag(row: dict[str, Any], outcome: dict[str, Any], backend: Any, nonc
         return {"round_id": None, "state": "unknown", "placement_verified": False, "error_code": "state_not_recorded"}
 
 
+_RECHECKS: set[str] = set()
+
+
+def _schedule_recheck(lab_id: str) -> None:
+    """A ready lab was asked for again: its containers may have restarted since the flag was read back.
+
+    The old read-back stops counting AT ONCE (scoring is closed), and one background job plants and reads
+    back again. Repeated requests while that job is pending add nothing."""
+    with _FUTURES_LOCK:
+        if lab_id in _RECHECKS:
+            return
+        _RECHECKS.add(lab_id)
+    try:
+        from app.flags import planter
+        planter.invalidate(lab_id, planter.E_RECHECK)
+    except Exception as exc:
+        log.warning("lab %s flag could not be voided for a re-check: %s", lab_id, type(exc).__name__)
+    _dispatch(_recheck_flag, lab_id)
+
+
 def _recheck_flag(lab_id: str) -> None:
     """Plant and read back again in a lab that is already ready, from what its round recorded."""
     try:
@@ -851,6 +887,24 @@ def _recheck_flag(lab_id: str) -> None:
             planter.replant_lab(lab_id, transport=_backend(), vmid=vmid)
     except Exception as exc:
         log.warning("lab %s flag re-check failed: %s", lab_id, type(exc).__name__)
+    finally:
+        with _FUTURES_LOCK:
+            _RECHECKS.discard(lab_id)
+
+
+def retry_cleanup(lab_id: str) -> dict[str, Any]:
+    """Operator action: give a lab whose teardown ran out of attempts a new set and start one now.
+
+    Nothing is released by this itself: the teardown is the ordinary verified one, and it still refuses a
+    lab with an unresolved flag operation."""
+    with _Txn() as c:
+        row = c.execute("SELECT * FROM student_labs WHERE lab_id=?", (lab_id,)).fetchone()
+        if row is None or row["state"] != "teardown_failed":
+            return {"found": row is not None, "retried": False, "state": row["state"] if row else None}
+        c.execute("UPDATE student_labs SET cleanup_attempts=0, boot=?, updated_at=? WHERE lab_id=?",
+                  (_BOOT, time.time(), lab_id))
+    _dispatch(_teardown, lab_id)
+    return {"found": True, "retried": True, "state": "teardown_failed"}
 
 
 def _end_flag_round(lab_id: str) -> None:

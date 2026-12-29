@@ -212,7 +212,7 @@ export interface EnvAccessRule { from?: string; to?: string; port?: number; acti
 interface FlagPlacementBase { host: string; epistemic_status: "composed"; rationale: string; evidence_refs: string[]; }
 /** Where the platform plants the exercise flag. A whitelisted profile; never a flag value or runtime state. */
 export type FlagPlacement =
-  | (FlagPlacementBase & { kind: "file"; profile: "container-tmp-file-v1"; path: string; mode: string; basis: "exercise_artifact" })
+  | (FlagPlacementBase & { kind: "file"; profile: "container-tmp-file-v1"; path: string; mode: string; uid: number; basis: "exercise_artifact" })
   | (FlagPlacementBase & { kind: "db_row"; profile: "postgres-synthetic-row-v1" | "mysql-synthetic-row-v1" | "mariadb-synthetic-row-v1";
       database: string; table: string; column: string; row_key: number; basis: "source_sensitive_data" });
 export type ObjectiveKind = "exfiltration" | "capture_artifact";

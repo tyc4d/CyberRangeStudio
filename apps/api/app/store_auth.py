@@ -104,7 +104,9 @@ def _migrate_flag_planting(c: sqlite3.Connection) -> None:
         )"""
     )
     _add_columns(c, "flag_rounds", (("objective_kind", "TEXT"), ("placement_json", "TEXT"), ("nonce_sha256", "TEXT"),
-                                    ("compose_sha256", "TEXT"), ("lab_host_id", "TEXT"), ("container_id", "TEXT")))
+                                    ("compose_sha256", "TEXT"), ("lab_host_id", "TEXT"), ("container_id", "TEXT"),
+                                    ("ir_version", "INTEGER"), ("compose_source_sha256", "TEXT")))
+
     c.execute("CREATE INDEX IF NOT EXISTS ix_flag_rounds_owner ON flag_rounds(scenario_id, owner_kind, owner_id)")
     # Who approved which flag placement. Kept here, not in the Scenario IR: an approval object that
     # arrives inside an edited IR proves nothing about who approved it.
@@ -120,6 +122,7 @@ def _migrate_flag_planting(c: sqlite3.Connection) -> None:
             round_id TEXT, subject_id INTEGER, result TEXT NOT NULL, ts REAL
         )"""
     )
+    _add_columns(c, "flag_audit", (("detail", "TEXT"),))
 
 
 # ---------- passwords ----------

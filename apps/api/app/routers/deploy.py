@@ -10,6 +10,7 @@ from app.deploy import events, manager
 from app.iac.generator import PlanError, inventory_confirmation_message, inventory_plan_blockers, validate_id
 from app.planner.approval import topology_approval_state
 
+from app import store_auth  # noqa: E402
 router = APIRouter(prefix="/api/deploy", tags=["deploy"])
 
 
@@ -143,14 +144,32 @@ async def deployment_events(websocket: WebSocket, scenario_id: str):
     except PlanError:
         await websocket.close(code=1008)
         return
-    await websocket.accept()
+    # Browsers cannot set headers on a WebSocket: the session token comes as the subprotocol
+    # "cr.bearer.<token>" beside "cr-events". Free-form failure text can name where a flag is, so:
+    # a scenario with a planted exercise is for an instructor session only (like its REST routes), and
+    # anyone else, on any scenario, gets the events without their detail text.
+    offered = list(websocket.scope.get("subprotocols") or [])
+    token = next((item[len("cr.bearer."):] for item in offered if item.startswith("cr.bearer.")), "")
+    viewer = store_auth.get_session_user(token)
+    instructor = viewer is not None and viewer["role"] == "instructor"
+    try:
+        planted = scenario_id in store_auth.planted_scenario_ids()
+    except Exception:
+        planted = True
+    if planted and not instructor:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept(subprotocol="cr-events" if "cr-events" in offered else None)
     queue, replay = events.subscribe(scenario_id)
+
+    def visible(event: dict[str, Any]) -> dict[str, Any]:
+        return event if instructor or not event.get("detail") else {**event, "detail": None}
 
     async def send() -> None:
         try:
-            await websocket.send_json({"type": "replay", "events": replay})
+            await websocket.send_json({"type": "replay", "events": [visible(event) for event in replay]})
             while True:
-                await websocket.send_json(await queue.get())
+                await websocket.send_json(visible(await queue.get()))
         except (WebSocketDisconnect, RuntimeError):
             pass  # the client has gone; the receive loop below ends for the same reason
 

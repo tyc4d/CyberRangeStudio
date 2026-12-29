@@ -46,6 +46,8 @@ E_NO_PLACEMENT = "no_supported_placement"
 E_VM_HOST = "vm_host_unsupported"
 E_PROFILE = "placement_rejected"
 E_NOT_DEPLOYED = "placement_not_deployed"
+E_VERSION_MIX = "deployment_version_mismatch"
+E_RECHECK = "recheck_pending"
 E_ISOLATION = "isolation_unconfirmed"
 E_KEY = "key_unavailable"
 E_CONTEXT = "lab_context_rejected"
@@ -84,6 +86,10 @@ class LabContext:
     compose_sha256: str | None = None  # digest of the Compose this lab runs, as the backend deployed it
     services: frozenset[str] | None = None   # services of that Compose; None when replanting from the round
     lab_host_id: str | None = None     # kali-lab: the lab's host id
+    # The one version this lab was built from: the Scenario IR version and the digest of the generated
+    # Compose the caller handed to ``up``. They must be the ones the approval snapshot was taken with.
+    ir_version: int | None = None
+    compose_source_sha256: str | None = None
 
     def __repr__(self) -> str:
         return f"LabContext({self.backend}, {self.scenario_id}, lab={self.lab_id}, role={self.role})"
@@ -94,6 +100,8 @@ class LabContext:
 
 _FILE_WRITE = (
     'set -eu; umask 077; d={d}; f="$d"/{b}; u=$(id -u); '
+    # The service user the approved placement names, and nobody else, runs this.
+    'if [ "$u" != "$1" ]; then exit 26; fi; '
     'if [ -L "$d" ]; then exit 21; fi; '
     'if [ ! -e "$d" ]; then mkdir -m 0755 "$d" || exit 21; fi; '
     'if [ -L "$d" ] || [ ! -d "$d" ]; then exit 21; fi; '
@@ -107,6 +115,7 @@ _FILE_WRITE = (
 ).format(d=profiles.FLAG_DIRECTORY, b=profiles.FLAG_BASENAME, m=profiles.FLAG_FILE_MODE)
 _FILE_READ = (
     'set -eu; d={d}; f="$d"/{b}; u=$(id -u); '
+    'if [ "$u" != "$1" ]; then exit 26; fi; '
     'if [ -L "$d" ] || [ ! -d "$d" ] || [ -L "$f" ] || [ ! -f "$f" ]; then exit 22; fi; '
     'if [ "$(stat -c %u "$d")" != "$u" ] || [ "$(stat -c %u "$f")" != "$u" ]; then exit 25; fi; '
     'if [ "$(stat -c %a "$d")" != 755 ] || [ "$(stat -c %a "$f")" != {m3} ]; then exit 24; fi; '
@@ -156,7 +165,8 @@ def guest_commands(placement: dict[str, Any], flag: str) -> tuple[list[str], str
         raise profiles.PlacementError("refusing to plant a value that is not a platform flag")
     profile = profiles.PROFILES[placement["profile"]]
     if profile["kind"] == "file":
-        return ["sh", "-c", _FILE_WRITE], flag, ["sh", "-c", _FILE_READ]
+        uid = str(int(placement["uid"]))
+        return ["sh", "-c", _FILE_WRITE, "cr-flag", uid], flag, ["sh", "-c", _FILE_READ, "cr-flag", uid]
     table = placement["table"]
     if table not in _ROW_COLUMNS or table not in profiles.SYNTHETIC_TABLES:
         raise profiles.PlacementError("the flag placement names a table that is not synthetic")
@@ -262,7 +272,11 @@ def plant_and_verify(lab_context: LabContext, approved_placement: dict[str, Any]
             exercise_revision=approved_placement["exercise_revision"], deploy_mode=context.deploy_mode,
             backend=context.backend, role=context.role, vmid=context.vmid, host_id=context.host_id,
             generation_id=context.generation_id, nonce_sha256=context.nonce_sha256,
-            compose_sha256=context.compose_sha256, lab_host_id=context.lab_host_id)
+            compose_sha256=context.compose_sha256, lab_host_id=context.lab_host_id,
+            ir_version=approved_placement.get("ir_version"),
+            compose_source_sha256=approved_placement.get("compose_source_sha256"))
+        if round_row["key_id"] is None:
+            round_row = rounds.ensure_key(round_row["round_id"])
     except keys.KeyUnavailable:
         return _unrecorded(context, approved_placement, "failed", E_KEY)
     except Exception as exc:
@@ -270,9 +284,14 @@ def plant_and_verify(lab_context: LabContext, approved_placement: dict[str, Any]
         return _unrecorded(context, approved_placement, "unknown", E_RECORD)
     round_id = round_row["round_id"]
 
+    operation = secrets.token_hex(8)
+
     def finish(state: str, code: str | None = None, container: str | None = None) -> dict[str, Any]:
         try:
-            return rounds.set_state(round_id, state, error_code=code, container_id=container)
+            # Only this operation's own result is recorded: when something newer (a reset, another plant)
+            # took the round over in the meantime, the older result is dropped, never written over it.
+            return rounds.set_state(round_id, state, error_code=code, container_id=container,
+                                    expect_operation=operation)
         except Exception as exc:
             # The guest may hold the flag, but it is not recorded: the round is not planted.
             log.warning("flag state of round %s was not recorded: %s", round_id, type(exc).__name__)
@@ -286,24 +305,28 @@ def plant_and_verify(lab_context: LabContext, approved_placement: dict[str, Any]
     given = {"vmid": context.vmid, "generation_id": context.generation_id, "nonce_sha256": context.nonce_sha256,
              "compose_sha256": context.compose_sha256, "placement_digest": approved_placement["placement_digest"],
              "role": context.role, "host_id": context.host_id, "backend": context.backend}
+    def refuse(state: str, code: str) -> dict[str, Any]:
+        rounds.set_state(round_id, state, error_code=code, operation_id=operation)
+        return rounds.view(rounds.get(round_id))
+
     if pinned != given:
-        return finish("failed", E_CONTEXT)
+        return refuse("failed", E_CONTEXT)
     try:
         stored = json.loads(round_row["placement_json"])
         placement = (profiles.validate_placement(approved_placement["plan"], stored)
                      if approved_placement.get("plan") is not None else profiles.validate_profile(stored))
         if context.services is not None and placement["host"] not in context.services:
-            return finish("unsupported", E_NOT_DEPLOYED)
+            return refuse("unsupported", E_NOT_DEPLOYED)
         flag = rounds.flag_for_planting(round_id)
         write, stdin, read = guest_commands(placement, flag)
-    except (profiles.PlacementError, ValueError, TypeError):
-        return finish("unsupported", E_PROFILE)
+    except (profiles.PlacementError, ValueError, TypeError, KeyError):
+        return refuse("unsupported", E_PROFILE)
     except keys.KeyUnavailable:
-        return finish("failed", E_KEY)
+        return refuse("failed", E_KEY)
 
     try:
         # Any earlier verification is void from here on, also across a crash of this process.
-        rounds.set_state(round_id, "planting", operation_id=secrets.token_hex(8), count_attempt=True)
+        rounds.set_state(round_id, "planting", operation_id=operation, count_attempt=True)
     except Exception:
         return finish("unknown", E_RECORD)
     sent = False
@@ -358,35 +381,40 @@ def _unrecorded(context: LabContext, approved: dict[str, Any], state: str, code:
 
 # ----------------------------------------------------------------------------- what is approved
 
-def prepare(scenario_id: str) -> dict[str, Any] | None:
+def prepare(scenario_id: str, ir: Any = None) -> dict[str, Any] | None:
     """The flag contract of a scenario as it stands approved NOW, or None when no flag is to be planted.
 
-    Call it before ``up`` and hand the result to ``plant_lab`` after it: the lab gets what was approved
-    when it was deployed, not what the plan says later.
-
-    None: no teaching plan with the flag contract, or the exercise uses a flag the instructor chose (typed
-    or marker), or there is no exercise. Otherwise ``state`` is "ready" with the placement, or
-    "unsupported" with a reason code. "ready" needs all of: the topology approval that also gates
-    deployment, and the server-kept record that an instructor session approved exactly this placement,
-    these connections and this scenario version. An approval object inside the IR is not enough.
+    None only when the scenario has no exercise or its exercise uses a flag the instructor chose (typed or
+    marker). An exercise that uses the planted flag always gets an answer: "ready" with the placement, or
+    "unsupported" with a reason code, also when its plan carries no flag contract at all.
+    "ready" needs all of: the topology approval that also gates deployment, and the server-kept record
+    that an instructor session approved exactly this placement, these connections and this scenario
+    version. The answer names that version (``ir_version``); ``deployment_snapshot`` binds it to a Compose.
     """
     from app import store, store_auth
     from app.planner.approval import topology_approval_state
     from app.planner.topology import connections_digest
 
-    ir = store.get(scenario_id)
+    ir = store.get(scenario_id) if ir is None else ir
     plan = ir.get("environment_plan") if isinstance(ir, dict) else None
     exercise = store_auth.get_exercise(scenario_id)
-    if not profiles.has_placement_contract(plan) or exercise is None or exercise["flag_source"] != store_auth.PLANTED:
+    if exercise is None or exercise["flag_source"] != store_auth.PLANTED:
         return None
+    version = ir.get("ir_version") if isinstance(ir, dict) else None
+    if not profiles.has_placement_contract(plan):
+        return {"plan": plan, "objective_id": exercise.get("objective_id"),
+                "objective_kind": exercise.get("objective_kind"), "placement_digest": None,
+                "exercise_revision": exercise["revision"], "placement": None, "ir_version": version,
+                "compose_source_sha256": None, "state": "unsupported", "error_code": E_NOT_APPROVED}
     objective = profiles.scoring_objective(plan)
     digest = profiles.placement_digest(plan)
     base = {"plan": plan, "objective_id": objective["id"] if objective else exercise.get("objective_id"),
             "objective_kind": (objective or {}).get("student_brief") or (objective or {}).get("kind"),
-            "placement_digest": digest, "exercise_revision": exercise["revision"], "placement": None}
+            "placement_digest": digest, "exercise_revision": exercise["revision"], "placement": None,
+            "ir_version": version, "compose_source_sha256": None}
     if (not topology_approval_state(ir)["deployable"] or not store_auth.flag_approval_matches(
             scenario_id, placement_digest=digest, connections_digest=connections_digest(plan),
-            ir_version=ir.get("ir_version"))):
+            ir_version=version)):
         return {**base, "state": "unsupported", "error_code": E_NOT_APPROVED}
     placement = objective.get("flag_placement") if objective else None
     if placement is None:
@@ -399,6 +427,33 @@ def prepare(scenario_id: str) -> dict[str, Any] | None:
     except profiles.PlacementError:
         return {**base, "state": "unsupported", "error_code": E_PROFILE}
     return {**base, "state": "ready", "placement": placement}
+
+
+class SnapshotChanged(Exception):
+    """The scenario changed while its deployment inputs were being read."""
+
+
+def deployment_snapshot(scenario_id: str, read_compose: Callable[[], str]) -> tuple[str, dict[str, Any] | None]:
+    """(Compose to deploy, flag approval) taken from ONE version of the scenario.
+
+    ``read_compose`` is the caller's own, fully checked way to get the generated Compose (it verifies that
+    the Compose is what the current plan generates). The scenario is read before and after it; only when
+    both reads are the same version does the pair count. So the Compose that goes to ``up``, the plan the
+    placement was validated against and the approval all belong to one (ir_version, placement digest,
+    Compose digest). A scenario that keeps changing raises SnapshotChanged: nothing is deployed from a mix.
+    """
+    from app import store
+
+    for _ in range(3):
+        before = store.get(scenario_id)
+        compose = read_compose()
+        after = store.get(scenario_id)
+        if before == after:
+            approved = prepare(scenario_id, after)
+            if approved is not None:
+                approved = {**approved, "compose_source_sha256": hashlib.sha256(compose.encode("utf-8")).hexdigest()}
+            return compose, approved
+    raise SnapshotChanged(scenario_id)
 
 
 approved_placement = prepare
@@ -420,6 +475,11 @@ def plant_lab(lab_context: LabContext, approved: dict[str, Any] | None, *,
             on_start()                 # a flag is configured: the caller's real "flag" stage starts here
         if approved["state"] != "ready" or refuse:
             return _record_unsupported(lab_context, approved, refuse or approved["error_code"])
+        if (approved.get("compose_source_sha256") is None or approved.get("ir_version") is None
+                or lab_context.compose_source_sha256 != approved["compose_source_sha256"]
+                or lab_context.ir_version != approved["ir_version"]):
+            # The lab was built from another Compose or another scenario version than the approval covers.
+            return _record_unsupported(lab_context, approved, E_VERSION_MIX)
         return plant_and_verify(lab_context, approved)
     except Exception as exc:
         log.warning("flag planting for %r failed before it started: %s", lab_context, type(exc).__name__)
@@ -444,7 +504,8 @@ def replant_lab(lab_id: str, *, transport: Any, vmid: Any = None, generation_id:
             return None
         if on_start is not None:
             on_start()
-        if not row["placement_json"] or row["state"] == "unsupported":
+        retry_refusal = row["state"] == "unsupported" and row["error_code"] == E_ISOLATION
+        if not row["placement_json"] or (row["state"] == "unsupported" and not retry_refusal):
             return rounds.view(row)
         context = LabContext(
             backend=row["backend"], scenario_id=row["scenario_id"], lab_id=lab_id, owner_kind=row["owner_kind"],
@@ -452,8 +513,10 @@ def replant_lab(lab_id: str, *, transport: Any, vmid: Any = None, generation_id:
             vmid=vmid if isinstance(vmid, int) and not isinstance(vmid, bool) else row["vmid"],
             host_id=row["host_id"], generation_id=generation_id if isinstance(generation_id, str) else row["generation_id"],
             nonce_sha256=row["nonce_sha256"], compose_sha256=row["compose_sha256"], services=None,
-            lab_host_id=row["lab_host_id"])
+            lab_host_id=row["lab_host_id"], ir_version=row["ir_version"],
+            compose_source_sha256=row["compose_source_sha256"])
         return plant_and_verify(context, {
+            "ir_version": row["ir_version"], "compose_source_sha256": row["compose_source_sha256"],
             "plan": None, "objective_id": row["objective_id"], "objective_kind": row["objective_kind"],
             "placement": json.loads(row["placement_json"]), "placement_digest": row["placement_digest"],
             "exercise_revision": row["exercise_revision"]})
@@ -469,8 +532,9 @@ def invalidate(lab_id: str | None, code: str = E_RESET) -> None:
         return
     try:
         row = rounds.for_lab_raw(lab_id)
-        if row is not None and row["ended_at"] is None and row["state"] in {"planted", "planting"}:
-            rounds.set_state(row["round_id"], "unknown", error_code=code)
+        if row is not None and row["ended_at"] is None and row["state"] in {"planted", "planting", "unknown"}:
+            # A new operation token: a plant that started earlier can no longer record its result.
+            rounds.set_state(row["round_id"], "unknown", error_code=code, operation_id=secrets.token_hex(8))
     except Exception as exc:
         log.warning("flag round of lab %s could not be invalidated: %s", lab_id, type(exc).__name__)
         raise
@@ -485,10 +549,12 @@ def _record_unsupported(context: LabContext, approved: dict[str, Any], code: str
     row = rounds.open_round(
         scenario_id=context.scenario_id, owner_kind=context.owner_kind, owner_id=context.owner_id,
         lab_id=context.lab_id, objective_id=approved["objective_id"], objective_kind=approved.get("objective_kind"),
-        placement=None, placement_digest=approved["placement_digest"],
+        placement=approved.get("placement") if code == E_ISOLATION else None,
+        placement_digest=approved["placement_digest"],
         exercise_revision=approved["exercise_revision"], deploy_mode=context.deploy_mode, backend=context.backend,
         role=context.role, vmid=context.vmid, host_id=context.host_id, generation_id=context.generation_id,
         nonce_sha256=context.nonce_sha256, compose_sha256=context.compose_sha256, lab_host_id=context.lab_host_id,
+        ir_version=approved.get("ir_version"), compose_source_sha256=approved.get("compose_source_sha256"),
         needs_key=False)
     return rounds.set_state(row["round_id"], "unsupported", error_code=code)
 

@@ -55,7 +55,8 @@ def open_round(*, scenario_id: str, owner_kind: str, owner_id: int | None, lab_i
                objective_kind: str | None, placement: dict[str, Any] | None, placement_digest: str | None,
                exercise_revision: int | None, deploy_mode: str, backend: str, role: str, vmid: int | None,
                host_id: str | None, generation_id: str | None, nonce_sha256: str | None,
-               compose_sha256: str | None, lab_host_id: str | None, needs_key: bool = True) -> dict[str, Any]:
+               compose_sha256: str | None, lab_host_id: str | None, ir_version: int | None = None,
+               compose_source_sha256: str | None = None, needs_key: bool = True) -> dict[str, Any]:
     """The round of this lab: the existing one (same lab, e.g. after a reset) or a new one.
 
     A new round records what the lab was deployed with: the approved placement itself, its digest, the
@@ -80,19 +81,35 @@ def open_round(*, scenario_id: str, owner_kind: str, owner_id: int | None, lab_i
         c.execute(
             "INSERT INTO flag_rounds(round_id,scenario_id,owner_kind,owner_id,lab_id,objective_id,objective_kind,"
             "placement_json,placement_digest,key_id,exercise_revision,deploy_mode,backend,role,vmid,host_id,"
-            "generation_id,nonce_sha256,compose_sha256,lab_host_id,state,boot,created_at,updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'planned',?,?,?)",
+            "generation_id,nonce_sha256,compose_sha256,lab_host_id,ir_version,compose_source_sha256,state,boot,"
+            "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'planned',?,?,?)",
             (round_id, scenario_id, owner_kind, owner_id, lab_id, objective_id, objective_kind,
              json.dumps(placement, sort_keys=True) if placement is not None else None, placement_digest, key_id,
              exercise_revision, deploy_mode, backend, role, vmid, host_id, generation_id, nonce_sha256,
-             compose_sha256, lab_host_id, _BOOT, now, now))
+             compose_sha256, lab_host_id, ir_version, compose_source_sha256, _BOOT, now, now))
         return dict(c.execute("SELECT * FROM flag_rounds WHERE round_id=?", (round_id,)).fetchone())
 
 
+def ensure_key(round_id: str) -> dict[str, Any]:
+    """Give a round that was first recorded without a key (nothing could be planted then) its key."""
+    with store_auth._LOCK, _connection() as c:
+        row = c.execute("SELECT * FROM flag_rounds WHERE round_id=?", (round_id,)).fetchone()
+        if row["key_id"] is None:
+            first = c.execute("SELECT 1 FROM flag_rounds WHERE key_id IS NOT NULL LIMIT 1").fetchone() is None
+            c.execute("UPDATE flag_rounds SET key_id=? WHERE round_id=?",
+                      (keys.active_key(may_create=first)[0], round_id))
+            row = c.execute("SELECT * FROM flag_rounds WHERE round_id=?", (round_id,)).fetchone()
+        return dict(row)
+
+
 def set_state(round_id: str, state: str, *, error_code: str | None = None, operation_id: str | None = None,
-              count_attempt: bool = False, container_id: str | None = None) -> dict[str, Any]:
+              count_attempt: bool = False, container_id: str | None = None,
+              expect_operation: str | None = None) -> dict[str, Any]:
     """Record a state. ``planted`` is only ever set by the planter after an exact read-back; every other
-    state clears the verification, so a stale ``planted`` can never survive a restart of the lab."""
+    state clears the verification, so a stale ``planted`` can never survive a restart of the lab.
+
+    ``operation_id`` claims the round for a new operation. ``expect_operation`` records a result only if
+    that operation still holds the round: an older operation's late result changes nothing."""
     if state not in STATES:
         raise ValueError(f"unknown flag state {state!r}")
     now = time.time()
@@ -100,9 +117,10 @@ def set_state(round_id: str, state: str, *, error_code: str | None = None, opera
     with store_auth._LOCK, _connection() as c:
         c.execute("UPDATE flag_rounds SET state=?, placement_verified=?, verified_at=?, error_code=?, "
                   "operation_id=COALESCE(?, operation_id), boot=?, plant_count=plant_count+?, updated_at=?, "
-                  "container_id=? WHERE round_id=?",
+                  "container_id=? WHERE round_id=? AND (? IS NULL OR operation_id IS ?) AND ended_at IS NULL",
                   (state, int(verified), now if verified else None, error_code, operation_id, _BOOT,
-                   int(count_attempt), now, container_id if verified else None, round_id))
+                   int(count_attempt), now, container_id if verified else None, round_id,
+                   expect_operation, expect_operation))
         return view(c.execute("SELECT * FROM flag_rounds WHERE round_id=?", (round_id,)).fetchone())
 
 
@@ -223,8 +241,12 @@ def reveal(round_id: str, *, actor_id: int) -> str | None:
     """The flag of a planted round, for an instructor. Audited without the value; None when not revealable."""
     row = get(round_id)
     flag = None
+    # Only the flag of a lab that is live now and belongs to the exercise as it is now: not an ended round,
+    # not one a newer round replaced, not one planted before the flag source was changed.
+    exercise = store_auth.get_exercise(row["scenario_id"]) if row is not None else None
     if (row is not None and _effective_state(row) == "planted" and row["placement_verified"]
-            and row["ended_at"] is None):
+            and row["ended_at"] is None and row["superseded_at"] is None and exercise is not None
+            and exercise["flag_source"] == store_auth.PLANTED and exercise["revision"] == row["exercise_revision"]):
         try:
             flag = _flag_of(row)
         except keys.KeyUnavailable:
@@ -235,6 +257,16 @@ def reveal(round_id: str, *, actor_id: int) -> str | None:
                   (actor_id, row["scenario_id"] if row else None, round_id, row["owner_id"] if row else None,
                    "revealed" if flag else "refused", time.time()))
     return flag
+
+
+def audit(action: str, *, actor_id: int, result: str, scenario_id: str | None = None, round_id: str | None = None,
+          subject_id: int | None = None, detail: str | None = None) -> None:
+    """One line of the operator audit trail. Identifiers and outcomes only; never a flag, never guest text."""
+    from app.flags.scrub import scrub_text
+    with store_auth._LOCK, _connection() as c:
+        c.execute("INSERT INTO flag_audit(action,actor_id,scenario_id,round_id,subject_id,result,ts,detail) "
+                  "VALUES(?,?,?,?,?,?,?,?)", (action, actor_id, scenario_id, round_id, subject_id, result, time.time(),
+                                              scrub_text(detail)[:200] if detail else None))
 
 
 def audit_log(scenario_id: str | None = None) -> list[dict[str, Any]]:

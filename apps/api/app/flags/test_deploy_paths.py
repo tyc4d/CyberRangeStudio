@@ -15,19 +15,18 @@ from app import config, store, store_auth
 from app.deploy import events, manager, pve_client
 from app.deploy.backends import proxmox, pve_access
 from app.deploy.backends.proxmox import (FlagOperationUnresolved, ProxmoxBackend, ProxmoxBackendError,
-                                         _active_flag_operation, _placement_lock, _reservation,
-                                         _write_flag_operation)
+                                         _active_flag_operation, _placement_lock, _reservation)
 from app.deploy.backends.test_kali_lab import KALI, LAB, SCN, Farm, up
 from app.deploy.pve_client import PROTECTED_VMIDS, PveClient, PveError, PveSettings, _request_summary
 from app.flags import planter, profiles, rounds
-from app.flags.test_planter import FLAG_RE, FakeGuest, host, plan_with
+from app.flags.test_planter import FLAG_RE, SOURCE, FakeGuest, host, plan_with, prepared
 from app.planner.topology import connections_digest
 
 TARGET_HOST = pve_access.kali_vm_host_ids(LAB)[pve_access.ROLE_TARGET]
 KALI_HOST = pve_access.kali_vm_host_ids(LAB)[pve_access.ROLE_ATTACKER]
 FLAG = "CR{" + "ab" * 16 + "}"
-WRITE = ["sh", "-c", planter._FILE_WRITE]
-READ = ["sh", "-c", planter._FILE_READ]
+WRITE = ["sh", "-c", planter._FILE_WRITE, "cr-flag", "101"]
+READ = ["sh", "-c", planter._FILE_READ, "cr-flag", "101"]
 
 
 def sha(value):
@@ -35,46 +34,82 @@ def sha(value):
 
 
 class FlagFarm(Farm):
-    """Farm whose guests also run the planter's ``docker compose exec`` commands, per VM.
+    """Farm whose guests also answer the planter's guest commands, per VM.
 
-    ``hang`` makes the next flag command never report an exit (the connection to PVE is lost while it
-    runs); ``exited`` says which guest pids have finished since; ``cut`` marks output as truncated."""
+    ``hang``: the next flag command never reports an exit (PVE stops answering for its pid).
+    ``alive``: operation markers of processes that still run in a guest (what the process scan finds).
+    ``cut``: QGA marks output as truncated. ``no_pid``: the next flag command gets a reply without a pid.
+    ``before_write``: runs right before a flag command's last ownership read (a change in that instant)."""
 
     def __init__(self, settings):
         super().__init__(settings)
         self.guests: dict[int, FakeGuest] = {}
         self.stdin: str | None = None
-        self.hang, self.cut = False, False
+        self.hang, self.cut, self.no_pid, self.scan_fails = False, False, False, False
         self.hung: set[int] = set()
+        self.alive: set[str] = set()
+        self.flag_pids: set[int] = set()
+        self.before_write = None
+        self.exit_codes: dict[int, int] = {}
+
+    def is_flag_command(self, command):
+        return command[:1] == ["/usr/bin/timeout"] and "exec" in command
+
+    def request_owned(self, method, path, *, data=None, **kwargs):
+        if path.endswith("/agent/exec") and self.is_flag_command((data or {}).get("command", [])) and self.before_write:
+            hook, self.before_write = self.before_write, None
+            hook()
+        return super().request_owned(method, path, data=data, **kwargs)
 
     def answer(self, method, path, params, data, record):
+        flag_command = path.endswith("/agent/exec") and self.is_flag_command(data["command"])
         if path.endswith("/agent/exec"):
             self.stdin = data.get("input-data")
         if path.endswith("/agent/exec-status") and int(params["pid"]) in self.hung:
             raise PveError("PVE request failed: timed out")
         result = super().answer(method, path, params, data, record)
-        if path.endswith("/agent/exec") and self.hang and "exec" in data["command"]:
+        if flag_command and self.no_pid:
+            self.no_pid = False
+            return {}
+        if flag_command:
+            self.flag_pids.add(result["pid"])
+        if flag_command and self.hang:
             self.hang = False
             self.hung.add(result["pid"])
-        if path.endswith("/agent/exec-status") and self.cut:
-            result["out-truncated"] = True
+            self.alive.add(data["command"][data["command"].index("-e") + 1].split("=", 1)[1])
+        if path.endswith("/agent/exec-status"):
+            if self.cut and int(params["pid"]) in self.flag_pids:
+                result["out-truncated"] = True
+            if int(params["pid"]) in self.exit_codes:
+                result["exitcode"] = self.exit_codes[int(params["pid"])]
         return result
 
     def guest(self, vmid, vm, command):
-        if command[:1] == ["/usr/bin/timeout"]:
-            assert command[1] == "-k" and command[4:6] == ["/usr/bin/docker", "compose"], command[:6]
-            inner = command[4:]
-            if "exec" in inner:
-                at = inner.index("exec")
-                assert inner[at + 1] == "-T"
-                code, out, _ = self.guests.setdefault(vmid, FakeGuest()).run(inner[at + 2], inner[at + 3:], self.stdin)
-                return code, out
-            if inner[-3:-1] == ["ps", "-q"]:
-                return 0, self.guests.setdefault(vmid, FakeGuest()).container_id(inner[-1]) + "\n"
+        guest = self.guests.get(vmid) or FakeGuest()          # a guest is only recorded once a flag command ran in it
+        if command[:1] == ["/usr/bin/sha256sum"]:
+            return 0, hashlib.sha256(vm["files"][command[1]].encode()).hexdigest() + "  " + command[1] + "\n"
+        if command[:2] == ["/usr/bin/docker", "compose"] and command[-3:-1] == ["ps", "-q"]:
+            return 0, guest.container_id(command[-1]) + "\n"
+        if command[:2] == ["/usr/bin/docker", "inspect"]:
+            service = next((name for name in ("web", "api", "db", "attacker", "portal", "composed_pii_db")
+                            if guest.container_id(name) == command[-1]), None)
+            project = json.loads(vm["config"]["description"])["scenario_id"]
+            return (0, f"cr-demo-{project}|{service}|true\n") if service else (1, "")
+        if command[:3] == ["/bin/sh", "-c", proxmox._FLAG_PROCESS_SCAN]:
+            if self.scan_fails:
+                return 1, ""
+            return 0, ("alive\n" if command[4] + command[5] in self.alive else "gone\n")
+        if self.is_flag_command(command):
+            assert command[1] == "-k" and command[4:8] == ["/usr/bin/docker", "exec", "-i", "-e"], command[:8]
+            assert command[8].startswith("CR_FLAG_OP=")
+            service = next(name for name in ("web", "api", "db", "attacker", "portal", "composed_pii_db")
+                           if guest.container_id(name) == command[9])
+            code, out, _ = self.guests.setdefault(vmid, guest).run(service, command[10:], self.stdin)
+            return code, out
         return super().guest(vmid, vm, command)
 
     def flag_execs(self):
-        return [vmid for vmid, command in self.execs if command[:1] == ["/usr/bin/timeout"] and "exec" in command]
+        return [vmid for vmid, command in self.execs if self.is_flag_command(command)]
 
 
 def settings_for(tmp_path):
@@ -120,14 +155,16 @@ def test_kali_up_returns_the_targets_own_generation_and_the_lab_nonce(lab):
 def test_fence_runs_compose_exec_in_the_target_vm_only_and_the_flag_travels_on_stdin(lab):
     backend, farm, result = lab
     with backend.fenced_guest_session(SCN, **identity(result)) as guest:
-        assert guest.container_id("web") == "cid-web"
+        assert guest.container_id("web") == hashlib.sha256(b"web").hexdigest()
         assert guest.run("web", WRITE, 30, input_data=FLAG)["exitcode"] == 0
         answer = guest.run("web", READ, 30)
         assert (answer["stdout"], answer["truncated"]) == (FLAG + "\n", False)
     assert farm.flag_execs() == [result["target_vmid"]] * 2 and list(farm.guests) == [result["target_vmid"]]
-    command = next(command for _, command in farm.execs if "exec" in command)
-    assert command[:4] == ["/usr/bin/timeout", "-k", "5", "30"]            # a hard stop inside the guest
-    assert command[command.index("exec"):][:3] == ["exec", "-T", "web"]
+    command = next(command for _, command in farm.execs if farm.is_flag_command(command))
+    assert command[:4] == ["/usr/bin/timeout", "-k", "5", "30"]            # a time limit on the client in the guest
+    # One container, by its id, with the operation's marker in the command's environment.
+    assert command[4:8] == ["/usr/bin/docker", "exec", "-i", "-e"] and command[8].startswith("CR_FLAG_OP=")
+    assert command[9] == farm.guests[result["target_vmid"]].container_id("web")
     # No command line holds the flag, and the PVE request journal keeps a hash and a length only.
     assert FLAG not in json.dumps(farm.execs) and FLAG not in json.dumps(farm.records)
     assert _active_flag_operation(backend.settings.reservation_db, result["target_vmid"]) is None
@@ -202,13 +239,14 @@ def test_teardown_waits_for_the_fence_so_write_and_read_back_are_one_operation(l
 def kali_context(backend, result, lab_id="lab-k", **changes):
     return planter.LabContext(
         backend="proxmox", scenario_id=SCN, lab_id=lab_id, owner_kind="student", owner_id=1, deploy_mode="kali-lab",
-        transport=backend, services=frozenset({"web", "attacker"}), **identity(result, **changes))
+        transport=backend, services=frozenset({"web", "attacker"}), ir_version=1, compose_source_sha256=SOURCE,
+        **identity(result, **changes))
 
 
 def test_a_kali_lab_flag_is_planted_in_the_target_and_reset_is_reported_unsupported(lab, tmp_path, monkeypatch):
     backend, farm, result = lab
     install_planted_scenario(tmp_path, monkeypatch, SCN)
-    planted = planter.plant_lab(kali_context(backend, result), planter.prepare(SCN))
+    planted = planter.plant_lab(kali_context(backend, result), prepared(SCN))
     assert planted["state"] == "planted" and list(farm.guests) == [result["target_vmid"]]
     assert rounds.for_lab("lab-k")["reset_supported"] is False
 
@@ -218,68 +256,150 @@ def test_a_kali_lab_flag_is_planted_in_the_target_and_reset_is_reported_unsuppor
     # The Kali VM as "target" is refused by the backend; nothing is written into it.
     wrong = planter.plant_lab(
         kali_context(backend, result, "lab-k2", vmid=result["vmid"], host_id=KALI_HOST,
-                     generation_id=result["generation_id"]), planter.prepare(SCN))
+                     generation_id=result["generation_id"]), prepared(SCN))
     assert (wrong["state"], wrong["error_code"]) == ("failed", planter.E_CONTEXT)
     assert result["vmid"] not in farm.guests
 
 
 # ----------------------------------------------------------------------------- critical 2: unfinished commands
 
-def test_a_command_that_did_not_return_blocks_teardown_and_new_sessions_until_it_is_proven_finished(lab, tmp_path,
-                                                                                                    monkeypatch):
+def hung_lab(lab, tmp_path, monkeypatch):
+    """A kali-lab whose flag write was sent and never answered. Returns (backend, farm, result, operation)."""
     backend, farm, result = lab
     install_planted_scenario(tmp_path, monkeypatch, SCN)
-    target = result["target_vmid"]
-    farm.hang = True                                          # PVE stops answering while the write runs
-    unknown = planter.plant_lab(kali_context(backend, result), planter.prepare(SCN))
+    farm.hang = True
+    unknown = planter.plant_lab(kali_context(backend, result), prepared(SCN))
     assert (unknown["state"], unknown["placement_verified"]) == ("unknown", False)
-    operation = _active_flag_operation(backend.settings.reservation_db, target)
+    operation = _active_flag_operation(backend.settings.reservation_db, result["target_vmid"])
     assert operation["state"] == "uncertain" and operation["pid"] in farm.hung
+    return backend, farm, result, operation
 
-    # Nothing treats the lab as free: no retry and no new flag session while the command may still run.
-    writes = len(farm.flag_execs())
-    again = planter.replant_lab("lab-k", transport=backend)
+
+def lab_is_untouched(backend, farm, result):
+    with _placement_lock(backend.settings.reservation_db) as db:
+        return (result["vmid"] in farm.vms and result["target_vmid"] in farm.vms
+                and _reservation(db, result["vmid"]) is not None and _reservation(db, result["target_vmid"]) is not None
+                and pve_access.kali_lab(db, SCN, LAB)["state"] == "active")
+
+
+def test_an_unfinished_command_blocks_every_way_to_reuse_or_remove_the_lab(lab, tmp_path, monkeypatch):
+    backend, farm, result, _ = hung_lab(lab, tmp_path, monkeypatch)
+    target, writes = result["target_vmid"], len(farm.flag_execs())
+
+    again = planter.replant_lab("lab-k", transport=backend)   # no retry
     assert (again["state"], again["error_code"]) == ("unknown", planter.E_UNRESOLVED)
-    with pytest.raises(FlagOperationUnresolved):
+    with pytest.raises(FlagOperationUnresolved):               # no new session
         with backend.fenced_guest_session(SCN, **identity(result)):
             pass
-    assert len(farm.flag_execs()) == writes
+    stopped = backend.down_kali_lab(SCN, host_id=LAB)         # no teardown: BOTH VMs, the lab and its subnet stay
+    assert stopped["ok"] is False and "flag operation" in json.dumps(stopped)
+    assert lab_is_untouched(backend, farm, result)
+    with pytest.raises(ProxmoxBackendError, match="flag operation"):       # no single-VM teardown
+        backend.down(SCN, vmid=target, host_id=TARGET_HOST)
+    assert backend.recover_down(SCN, host_id=TARGET_HOST)["ok"] is False
+    with pytest.raises(ProxmoxBackendError, match="flag operation"):       # nor the path every reaper ends in
+        backend._shutdown_and_destroy_owned(target, SCN, TARGET_HOST, creation_nonce="any")
+    with pytest.raises(ProxmoxBackendError):                   # no reset
+        backend.reset(SCN, vmid=target, host_id=TARGET_HOST)
+    assert len(farm.flag_execs()) == writes and lab_is_untouched(backend, farm, result)
 
-    farm.hung.clear()                                         # QGA answers again: the process has exited
-    assert backend.resolve_flag_operation(target) is None
-    assert planter.replant_lab("lab-k", transport=backend)["state"] == "planted"
-
-    # The same for teardown: refused, both VMs and the reservations stay, until the command is finished.
-    farm.hang = True
-    assert planter.replant_lab("lab-k", transport=backend)["state"] == "unknown"
-    stopped = backend.down_kali_lab(SCN, host_id=LAB)
-    assert stopped["ok"] is False and target in farm.vms and "flag operation" in json.dumps(stopped)
-    with _placement_lock(backend.settings.reservation_db) as db:
-        assert _reservation(db, target) is not None
-    farm.hung.clear()
-    assert backend.down_kali_lab(SCN, host_id=LAB)["ok"] is True and target not in farm.vms
+    # A new API process sees the same block (the record is on disk).
+    reborn = ProxmoxBackend(backend.settings, client=farm, kali=KALI)
+    assert reborn.down_kali_lab(SCN, host_id=LAB)["ok"] is False and lab_is_untouched(reborn, farm, result)
 
 
-def test_an_operation_without_a_pid_is_only_finished_after_the_guest_side_time_limit(lab):
-    """The API died between sending the command and learning its pid."""
+def test_time_alone_never_releases_an_operation(lab, tmp_path, monkeypatch):
+    """The reply to the command was lost (no pid), or its status can never be read again. A day later the
+    lab is still blocked: waiting proves nothing."""
     backend, farm, result = lab
-    database, target = backend.settings.reservation_db, result["target_vmid"]
+    install_planted_scenario(tmp_path, monkeypatch, SCN)
+    farm.no_pid, farm.scan_fails = True, True                 # the reply had no pid; the guest cannot be asked
+    outcome = planter.plant_lab(kali_context(backend, result), prepared(SCN))
+    assert (outcome["state"], outcome["placement_verified"]) == ("unknown", False)
+    operation = _active_flag_operation(backend.settings.reservation_db, result["target_vmid"])
+    assert operation["state"] == "uncertain" and operation["pid"] is None
 
-    def crashed(deadline_at):
-        _write_flag_operation(database, "DELETE FROM pve_flag_operations", ())
-        _write_flag_operation(
-            database, "INSERT INTO pve_flag_operations(operation_id, scenario_id, host_id, vmid, generation_id, state, "
-            "pid, deadline_at, updated_at) VALUES('op', ?, ?, ?, ?, 'running', NULL, ?, 'then')",
-            (SCN, TARGET_HOST, target, result["target_generation_id"], deadline_at))
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 86400)
+    assert backend.resolve_flag_operation(result["target_vmid"]) is not None
+    assert backend.down_kali_lab(SCN, host_id=LAB)["ok"] is False and lab_is_untouched(backend, farm, result)
 
-    crashed(time.time() + 60)
-    assert backend.resolve_flag_operation(target)["operation_id"] == "op"
-    assert backend.down_kali_lab(SCN, host_id=LAB)["ok"] is False and target in farm.vms
-    crashed(time.time() - 1)                                  # just past the limit: still inside the margin
+
+def test_a_command_ended_by_the_time_limit_or_by_a_signal_is_not_finished(lab, tmp_path, monkeypatch):
+    """The wrapper returned 124: the docker client was stopped, the work in the container may go on."""
+    backend, farm, result = lab
+    install_planted_scenario(tmp_path, monkeypatch, SCN)
+    real = farm.answer
+
+    def limit_hit(method, path, params, data, record):
+        answer = real(method, path, params, data, record)
+        if path.endswith("/agent/exec") and farm.is_flag_command(data["command"]):
+            farm.exit_codes[answer["pid"]] = 124
+            farm.alive.add(data["command"][8].split("=", 1)[1])
+        return answer
+
+    farm.answer = limit_hit
+    outcome = planter.plant_lab(kali_context(backend, result), prepared(SCN))
+    assert (outcome["state"], outcome["error_code"]) == ("unknown", planter.E_TIMEOUT)
+    assert _active_flag_operation(backend.settings.reservation_db, result["target_vmid"])["state"] == "uncertain"
+    assert backend.down_kali_lab(SCN, host_id=LAB)["ok"] is False and lab_is_untouched(backend, farm, result)
+
+
+def test_an_operation_is_released_only_by_proof_from_the_same_vm(lab, tmp_path, monkeypatch):
+    backend, farm, result, operation = hung_lab(lab, tmp_path, monkeypatch)
+    target = result["target_vmid"]
+
+    # The same pid reports an exit, but the VM behind the VMID is another one now: no release.
+    farm.hung.clear()
+    original = farm.vms[target]["config"]["description"]
+    describe(farm, target, lab_nonce="f" * 32)
     assert backend.resolve_flag_operation(target) is not None
-    crashed(time.time() - proxmox._FLAG_OPERATION_MARGIN - 1)
+    farm.vms[target]["config"]["description"] = original
+
+    # The pid can never be asked again, but a scan of the same VM finds no process of that operation.
+    farm.hung.add(operation["pid"])
+    assert backend.resolve_flag_operation(target) is not None  # the scan still finds the marker: alive
+    farm.alive.clear()
     assert backend.resolve_flag_operation(target) is None
+    rows = proxmox._flag_operation_rows(backend.settings.reservation_db, "operation_id=?", (operation["operation_id"],))
+    assert rows[0]["state"] == "done"
+    assert planter.replant_lab("lab-k", transport=backend)["state"] == "planted"
     assert backend.down_kali_lab(SCN, host_id=LAB)["ok"] is True and target not in farm.vms
+
+
+def test_operator_recovery_releases_on_proof_or_after_a_proven_teardown_and_never_otherwise(lab, tmp_path,
+                                                                                         monkeypatch):
+    backend, farm, result, operation = hung_lab(lab, tmp_path, monkeypatch)
+    target, op_id = result["target_vmid"], operation["operation_id"]
+    farm.scan_fails = True                                    # nothing in the guest can be proven any more
+    assert [o["operation_id"] for o in backend.unresolved_flag_operations()] == [op_id]
+
+    refused = backend.recover_flag_operation(op_id)           # no proof, no teardown asked: nothing happens
+    assert refused == {"found": True, "released": False, "operation_id": op_id, "vmid": target,
+                       "scenario_id": SCN, "reason": "no_proof"}
+    assert lab_is_untouched(backend, farm, result)
+    assert backend.recover_flag_operation("0" * 32) == {"found": False, "released": False}
+
+    real_destroy = backend._shutdown_and_destroy_owned
+
+    def target_will_not_stop(vmid, *args, **kwargs):          # the teardown itself cannot be confirmed
+        if vmid == target:
+            raise ProxmoxBackendError("owned worker did not stop")
+        return real_destroy(vmid, *args, **kwargs)
+
+    monkeypatch.setattr(backend, "_shutdown_and_destroy_owned", target_will_not_stop)
+    stuck = backend.recover_flag_operation(op_id, destroy=True)
+    assert (stuck["released"], stuck["reason"]) == (False, "removal_not_confirmed")
+    assert _active_flag_operation(backend.settings.reservation_db, target) is not None and target in farm.vms
+    assert backend._flag_teardown_authorized == set()         # the permission never outlives the one call
+
+    monkeypatch.setattr(backend, "_shutdown_and_destroy_owned", real_destroy)
+    done = backend.recover_flag_operation(op_id, destroy=True)
+    assert (done["released"], done["proof"]) == (True, "vm_destroyed")
+    assert target not in farm.vms and result["vmid"] not in farm.vms
+    with _placement_lock(backend.settings.reservation_db) as db:           # capacity and the subnet are free again
+        assert proxmox._reservations(db) == [] and pve_access.kali_labs(db) == []
+    assert backend.unresolved_flag_operations() == []
 
 
 # ----------------------------------------------------------------------------- high 6 / high 4: transport
@@ -292,7 +412,7 @@ def test_output_that_qga_cut_off_is_reported_and_never_counts_as_a_read_back(lab
         guest.run("web", WRITE, 30, input_data=FLAG)
         assert guest.run("web", READ, 30)["truncated"] is True
     farm.guests.clear()
-    outcome = planter.plant_lab(kali_context(backend, result), planter.prepare(SCN))
+    outcome = planter.plant_lab(kali_context(backend, result), prepared(SCN))
     assert (outcome["state"], outcome["placement_verified"], outcome["error_code"]) == (
         "failed", False, planter.E_TRUNCATED)
 
@@ -376,6 +496,7 @@ def pve(monkeypatch, tmp_path):
                            token_secret="unit-test", mode="live", reservation_db=str(tmp_path / "pve.db"))
     backend = ProxmoxBackend(settings, client=Mock(records=[]))
     backend.guest, backend.describe, backend.exited, backend.hang = FakeGuest(), {}, False, False
+    backend.alive, backend.held_compose = False, None
     digest = hashlib.sha256(proxmox._normalize_compose(COMPOSE, SCENARIO)[0].encode()).hexdigest()
 
     durable = {}
@@ -399,16 +520,21 @@ def pve(monkeypatch, tmp_path):
         {"description": f"compose_sha256={digest}"})}
 
     def guest_exec(vmid, command, input_data=None, on_pid=None, **_):
+        quiet = {"exitcode": 0, "stderr": "", "truncated": False}
+        if command[:1] == ["/usr/bin/sha256sum"]:
+            return {**quiet, "stdout": f"{backend.held_compose or digest}  {command[1]}\n"}
+        if command[:2] == ["/usr/bin/docker", "compose"] and command[-3:-1] == ["ps", "-q"]:
+            return {**quiet, "stdout": backend.guest.container_id(command[-1]) + "\n"}
+        if command[:2] == ["/usr/bin/docker", "inspect"]:
+            return {**quiet, "stdout": f"cr-demo-{SCENARIO}|web|true\n"}
+        if command[:3] == ["/bin/sh", "-c", proxmox._FLAG_PROCESS_SCAN]:
+            return {**quiet, "stdout": "alive\n" if backend.alive else "gone\n"}
         if command[:1] != ["/usr/bin/timeout"]:
             return {"exitcode": 0}
-        inner = command[4:]
-        if inner[-3:-1] == ["ps", "-q"]:
-            return {"exitcode": 0, "stdout": backend.guest.container_id(inner[-1]) + "\n", "stderr": ""}
-        at = inner.index("exec")
         if backend.hang:
-            backend.hang = False
+            backend.hang, backend.alive = False, True
             raise ProxmoxBackendError("guest process exceeded timeout")
-        code, out, err = backend.guest.run(inner[at + 2], inner[at + 3:], input_data)
+        code, out, err = backend.guest.run("web", command[10:], input_data)
         return {"exitcode": code, "stdout": out, "stderr": err, "truncated": False}
 
     ps = {"exitcode": 0, "stdout": json.dumps({"Service": "web", "State": "running", "Health": "healthy"})}
@@ -437,6 +563,12 @@ def stages():
 def flag_commands(backend):
     return [call.args[1] for call in backend._guest_exec.call_args_list
             if call.args[1][:1] == ["/usr/bin/timeout"] and "exec" in call.args[1]]
+
+
+def expected_identities(backend):
+    """What each flag command carried into the backend's last ownership read."""
+    return [call.kwargs.get("expected_description") for call in backend._guest_exec.call_args_list
+            if call.args[1][:1] == ["/usr/bin/timeout"]]
 
 
 def everything_kept(tmp_path, *extra):
@@ -567,9 +699,8 @@ def test_after_a_planting_timeout_reset_and_down_are_refused_until_the_command_i
     # Only the write that hung was ever sent; nothing retried it.
     assert len(flag_commands(pve)) == 1 and rounds.get(up_result["flag"]["round_id"])["state"] == "unknown"
 
-    # The guest-side time limit is long past and no pid was learned: the command is finished.
-    _write_flag_operation(pve.settings.reservation_db, "UPDATE pve_flag_operations SET deadline_at=?",
-                          (time.time() - proxmox._FLAG_OPERATION_MARGIN - 1,))
+    # Only proof releases it: a scan of the same worker finds no process of that operation any more.
+    pve.alive = False
     reset = manager.do_reset(SCENARIO)
     assert reset["ok"] is True and reset["flag"]["state"] == "planted"
 
@@ -602,7 +733,7 @@ def test_a_plan_approved_after_up_started_is_not_what_gets_planted(pve, tmp_path
     pve.up = up_then_reapprove
     result = manager.do_up(SCENARIO)
     assert result["flag"]["state"] == "planted"
-    assert {command[command.index("exec") + 2] for command in flag_commands(pve)} == {"web"}
+    assert {command[9] for command in flag_commands(pve)} == {pve.guest.container_id("web")}
     assert profiles.scoring_objective(store.get(SCENARIO)["environment_plan"])["flag_placement"]["host"] == "shop"
 
 
@@ -704,3 +835,183 @@ def test_local_re_entry_with_lost_isolation_writes_nothing_and_voids_the_read_ba
 def test_local_teardown_takes_the_same_lock_as_planting(local):
     manager.do_up(SCENARIO)
     assert manager.do_down(SCENARIO)["ok"] is True and local.downs == [True]
+
+
+# ----------------------------------------------------------------------------- second review
+
+@pytest.mark.parametrize("change", [{"creation_nonce": "0" * 12}, {"lab_nonce": "f" * 32}, {"lab_role": "attacker"},
+                                    {"compose_sha256": "f" * 64}, {"lab_host_id": "lab-s999"}])
+def test_a_change_seen_only_by_the_last_ownership_read_still_sends_nothing(lab, change):
+    """Critical 1: every earlier check passed; the VM changes just before the write's last read of it.
+    That read carries the pinned identity, so the write is refused: zero writes, no flag in the guest."""
+    backend, farm, result = lab
+    target = result["target_vmid"]
+    farm.before_write = lambda: describe(farm, target, **change)
+    with pytest.raises((ProxmoxBackendError, PveError)):
+        with backend.fenced_guest_session(SCN, **identity(result)) as guest:
+            guest.run("web", WRITE, 30, input_data=FLAG)
+    assert farm.flag_execs() == [] and farm.guests == {}
+    # A write that was refused before it was sent leaves nothing to wait for.
+    assert _active_flag_operation(backend.settings.reservation_db, target)["pid"] is None
+
+
+def test_every_flag_command_carries_the_pinned_identity_to_the_last_read(pve):
+    manager.do_up(SCENARIO)
+    carried = expected_identities(pve)
+    assert len(carried) == 2 and all(item["creation_nonce"] and item["compose_sha256"] for item in carried)
+    assert all(item["lab_role"] is None and item["lab_nonce"] is None for item in carried)    # a plain worker
+
+
+def test_the_compose_file_the_guest_really_holds_must_be_the_pinned_one(lab, pve):
+    """Critical 1: the VM description still names the approved digest; the file in the guest was changed."""
+    backend, farm, result = lab
+    farm.vms[result["target_vmid"]]["files"]["/opt/cr-runtime/docker-compose.yml"] += "\n# one more line\n"
+    with pytest.raises(ProxmoxBackendError, match="Compose file"):
+        with backend.fenced_guest_session(SCN, **identity(result)) as guest:
+            guest.run("web", WRITE, 30, input_data=FLAG)
+    assert farm.flag_execs() == []
+
+    pve.held_compose = "e" * 64                               # the same on the instructor path
+    outcome = manager.do_up(SCENARIO)
+    assert (outcome["flag"]["state"], outcome["flag"]["error_code"]) == ("failed", planter.E_CONTEXT)
+    assert flag_commands(pve) == []
+
+
+def test_identity_queries_with_an_abnormal_reply_are_refused(lab, tmp_path, monkeypatch):
+    """High 6: the container lookup comes back truncated, noisy, or in the wrong shape."""
+    backend, farm, result = lab
+    install_planted_scenario(tmp_path, monkeypatch, SCN)
+    real = Farm.answer
+
+    def noisy_lookup(self, method, path, params, data, record):
+        answer = real(self, method, path, params, data, record)
+        if path.endswith("/agent/exec-status") and self.lookup_pids and int(params["pid"]) in self.lookup_pids:
+            answer.update(self.lookup_reply)
+        if path.endswith("/agent/exec") and data["command"][-3:-1] == ["ps", "-q"]:
+            self.lookup_pids.add(answer["pid"])
+        return answer
+
+    monkeypatch.setattr(Farm, "answer", noisy_lookup)
+    farm.lookup_pids = set()
+    for index, reply in enumerate(({"out-truncated": True}, {"err-data": "warning: something"}, {"exitcode": 1},
+                                   {"out-data": "abc\n"}, {"out-data": "a" * 64 + "\n" + "b" * 64 + "\n"},
+                                   {"signal": 9})):
+        farm.lookup_reply = reply
+        outcome = planter.plant_lab(kali_context(backend, result, f"lab-noisy-{index}"), prepared(SCN))
+        assert outcome["state"] != "planted" and outcome["placement_verified"] is False, reply
+        assert farm.flag_execs() == [], reply
+
+
+def test_a_plant_that_slips_in_before_a_reset_cannot_leave_planted_behind(pve):
+    """High 3: the review's order of events. A re-plant proves the flag, the reset then rolls back and
+    fails. The reset voids the read-back under the backend's own lock, after the re-plant, so the round
+    ends unknown; and nothing can plant between the void and the rollback (same lock)."""
+    first = manager.do_up(SCENARIO)
+    lab_id = first["deployment_record"]["details"]["flag_lab_id"]
+    real_reset, order = pve.reset, []
+
+    def replant_then_reset(scenario_id, **kwargs):
+        order.append(planter.replant_lab(lab_id, transport=pve)["state"])     # the plant that slipped in
+        hook = kwargs["before_rollback"]
+
+        def void_and_note():
+            hook()
+            order.append(rounds.for_lab(lab_id)["state"])
+        return real_reset(scenario_id, **{**kwargs, "before_rollback": void_and_note})
+
+    def rolled_back_then_dead(*args, **kwargs):
+        pve.guest.files.clear()
+        raise PveError("agent timeout")
+
+    pve.reset = replant_then_reset
+    pve._wait_qga.side_effect = rolled_back_then_dead
+    assert manager.do_reset(SCENARIO)["ok"] is False
+    assert order == ["planted", "unknown"]
+    assert rounds.for_lab(lab_id)["state"] == "unknown" and pve.guest.planted == []
+
+
+def test_the_void_runs_inside_the_backend_lock_and_not_when_the_reset_is_refused(pve, monkeypatch):
+    first = manager.do_up(SCENARIO)
+    lab_id = first["deployment_record"]["details"]["flag_lab_id"]
+    locked = []
+    real_invalidate = planter.invalidate
+
+    def invalidate(*args, **kwargs):
+        import sqlite3
+        probe = sqlite3.connect(pve.settings.reservation_db, timeout=0.1)
+        try:
+            probe.execute("BEGIN IMMEDIATE")
+            locked.append(False)
+        except sqlite3.OperationalError:
+            locked.append(True)                               # the placement lock is held around the void
+        finally:
+            probe.close()
+        return real_invalidate(*args, **kwargs)
+
+    monkeypatch.setattr(planter, "invalidate", invalidate)
+    assert manager.do_reset(SCENARIO)["flag"]["state"] == "planted" and locked == [True]
+
+    monkeypatch.setattr(proxmox, "_active_probe_for_worker", lambda *_: {"state": "running", "operation_id": "p"})
+    assert manager.do_reset(SCENARIO)["ok"] is False          # refused before anything changed
+    assert locked == [True] and rounds.for_lab(lab_id)["state"] == "planted"
+
+
+def test_instructor_re_entry_with_unconfirmed_isolation_voids_the_read_back(pve, monkeypatch):
+    first = manager.do_up(SCENARIO)
+    lab_id = first["deployment_record"]["details"]["flag_lab_id"]
+    monkeypatch.setattr(manager, "host_isolation_report", lambda sid: {"checked": True, "isolated": False,
+                                                                       "error": "bridge has an address"})
+    again = manager.do_up(SCENARIO)
+    assert again["ok"] is False
+    assert (rounds.for_lab(lab_id)["state"], rounds.for_lab(lab_id)["placement_verified"]) == ("unknown", False)
+
+
+def test_the_deploy_events_socket_follows_the_role_rules(pve, tmp_path, monkeypatch):
+    """High 5: failure text can name where the flag is. A planted scenario's events are for an instructor
+    session; anyone else, on any scenario, gets no failure text."""
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+    from app import main, net_guard
+    monkeypatch.setattr(net_guard, "source_allowed", lambda host: True)
+    for name, role in (("teach", "instructor"), ("alice", "student")):
+        store_auth.create_user(name, "pw", role)
+    tokens = {name: store_auth.create_session(store_auth.get_user_by_username(name)["id"])["token"]
+              for name in ("teach", "alice")}
+    place = "/tmp/.cr-exercise/flag.txt"
+    pve.up = Mock(return_value={"ok": False, "state": "failed", "vmid": VMID,
+                                "error": f"psql: could not read {place}: {FLAG}"})
+    manager.do_up(SCENARIO)                                   # SCENARIO has a planted exercise
+    manager.record("plain", "up", "failed", {})
+    with events.run("plain", "up", "proxmox") as finish:      # a scenario without any exercise
+        events.close(False, f"cannot open {place}; table customer_records")
+        finish({"ok": False, "state": "failed", "error": "see above"})
+
+    client = TestClient(main.app)
+
+    def replay(scenario_id, token=None):
+        protocols = ["cr-events"] + ([f"cr.bearer.{token}"] if token else [])
+        with client.websocket_connect(f"/api/deploy/{scenario_id}/events", subprotocols=protocols) as socket:
+            assert socket.accepted_subprotocol == "cr-events"
+            return json.dumps(socket.receive_json())
+
+    for token in (None, tokens["alice"], "not-a-session"):
+        with pytest.raises(WebSocketDisconnect):
+            replay(SCENARIO, token)
+        text = replay("plain", token)
+        assert "cr-exercise" not in text and "customer_records" not in text and '"stage"' in text
+    seen = replay(SCENARIO, tokens["teach"])
+    assert '"failed"' in seen and FLAG not in seen and "cr-exercise" not in seen      # scrubbed for everyone
+    assert "customer_records" in replay("plain", tokens["teach"])                     # an instructor keeps the text
+
+
+def test_local_lab_first_refused_for_isolation_is_planted_once_isolation_is_confirmed(local):
+    """Medium 2: nothing was written while isolation was unconfirmed; the same lab is planted on re-entry
+    after it is confirmed, with the placement that was approved when it was deployed."""
+    local.isolation = {"isolated": False, "checked": False}
+    first = manager.do_up(SCENARIO)
+    assert (first["flag"]["state"], first["flag"]["error_code"]) == ("unsupported", planter.E_ISOLATION)
+    assert local.guest.calls == []
+    local.isolation = {"isolated": True, "checked": True}
+    again = manager.do_up(SCENARIO)
+    assert again["already_running"] is True and again["flag"]["state"] == "planted"
+    assert again["flag"]["round_id"] == first["flag"]["round_id"]
