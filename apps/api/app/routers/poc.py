@@ -12,13 +12,20 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from app.auth import require_user
+from app.auth import require_instructor
 from app.iac.generator import PlanError
 from app.poc import service
 from app.poc.export import ExportError
 from app.poc.runner import runner as poc_runner
 
-router = APIRouter(prefix="/api/poc", tags=["poc"])
+def _no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+# Every route here is instructor only and never cached: plans, run status, reports, traces
+# and bundles all carry source quotes, output or evidence.
+router = APIRouter(prefix="/api/poc", tags=["poc"],
+                   dependencies=[Depends(require_instructor), Depends(_no_store)])
 
 
 class ExecuteRequest(BaseModel):
@@ -87,14 +94,13 @@ def poc_report(scenario_id: str):
 
 
 @router.get("/{scenario_id}/trace")
-def poc_trace(scenario_id: str, response: Response, _: dict = Depends(require_user("instructor"))):
+def poc_trace(scenario_id: str):
     """Per action: planned target, the selected run's own recorded target and quotes, evidence list.
 
     Instructor only: it carries source quotes and run records. Read-only; never cached.
     """
     from app.poc import trace
 
-    response.headers["Cache-Control"] = "no-store"
     try:
         return trace.build_trace(scenario_id)
     except KeyError:
@@ -102,12 +108,10 @@ def poc_trace(scenario_id: str, response: Response, _: dict = Depends(require_us
 
 
 @router.get("/{scenario_id}/trace/evidence")
-def poc_trace_evidence(scenario_id: str, action_id: str, index: int, run_id: str, sha256: str,
-                       response: Response, _: dict = Depends(require_user("instructor"))):
+def poc_trace_evidence(scenario_id: str, action_id: str, index: int, run_id: str, sha256: str):
     """Content of one evidence file of the run and file hash named (hash-checked; no caller path)."""
     from app.poc import trace
 
-    response.headers["Cache-Control"] = "no-store"
     try:
         return trace.read_evidence(scenario_id, action_id, index, run_id, sha256)
     except KeyError:

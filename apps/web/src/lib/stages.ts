@@ -3,6 +3,7 @@ import { openCardCount } from "../pages/MissingPage";
 import { isPlanApproved } from "./plan";
 import type { Runtime } from "./scenario";
 import { t } from "../i18n";
+import { currentLevels } from "./report";
 
 export type StageState = { dot: "" | "done" | "warn" | "err"; text?: string; title: string };
 
@@ -28,7 +29,7 @@ export function stageState(key: string, ir: ScenarioIR | null, runtime: Runtime 
       if (runtime.deployState === "running") return { dot: "done", text: t("stageState.runningShort"), title: t("stageState.running") };
       return ir.deployments?.length ? { dot: "done", title: t("stageState.hasDeploys") } : { dot: "", title: t("stageState.notRunning") };
     case "report": {
-      const lv = runtime.levels ?? ir.validation?.levels;
+      const lv = runtime.levels ?? currentLevels(ir.validation);
       if (!lv) return todo;
       const all = [lv.env_build, lv.behavior_repro, lv.full_chain];
       if (all.includes("FAIL")) return { dot: "err", title: t("stageState.fail") };

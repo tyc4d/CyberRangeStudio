@@ -66,21 +66,10 @@ def _predecessors(action_id: str, ir: dict[str, Any]) -> list[str]:
 
 
 def _service_for(action: dict[str, Any], ir: dict[str, Any]) -> dict[str, Any] | None:
-    host_ref = action.get("target_host_ref")
-    services = [s for s in ir.get("services", []) or [] if isinstance(s, dict)]
-    host = next((h for h in ir.get("hosts", []) or []
-                 if isinstance(h, dict) and h.get("id") == host_ref), None)
-    ref_ids = {str(r) for r in ((host or {}).get("service_refs") or [])}
-    # canonical resolution: the target host's service_refs, OR a service whose host_ref matches
-    scoped = [s for s in services
-              if not host_ref or s.get("host_ref") == host_ref or str(s.get("id")) in ref_ids]
-    if not scoped:
-        return None
-    # Prefer a service that carries a CVE / is a substitute marker, else the first.
-    for s in scoped:
-        if s.get("cve"):
-            return s
-    return scoped[0]
+    """The one scenario service this action concerns (shared rule: traceability.choose_service)."""
+    from app.traceability import choose_service
+
+    return choose_service(ir, action)
 
 
 def _build_item(action: dict[str, Any], ir: dict[str, Any]) -> dict[str, Any]:
@@ -226,22 +215,17 @@ def discover(scenario_id: str) -> dict[str, Any]:  # m9-discovery
 
 
 def _compose_service_ref(ir: dict[str, Any], item: dict[str, Any]) -> str:
-    """Map the IR service to the ACTUAL compose/environment host id the target uses.
+    """The plan host (compose service) the action's target is deployed as.
 
     The runner/guard target a deployed compose service, which the IaC generator keys by the
-    environment-plan host id — NOT the IR service id. Passing the raw IR service id makes the
-    guard reject a service that does not exist (#8).
+    environment-plan host id, NOT the IR service id (#8). The IR host is mapped with the
+    planner's own id folding. When that gives no single plan host the answer is empty and
+    the ownership guard refuses the run; no host is guessed.
     """
-    ep = ir.get("environment_plan") or {}
-    hosts = [h for h in (ep.get("hosts") or []) if isinstance(h, dict)]
-    host_ids = {h.get("id") for h in hosts}
+    from app.traceability import plan_host_id
+
     svc = _service_by_id(ir, item.get("service_ref"))
-    host_ref = (svc or {}).get("host_ref") or item.get("target_host_ref")
-    if host_ref in host_ids:
-        return str(host_ref)
-    if len(hosts) == 1:
-        return str(hosts[0].get("id"))
-    return str(item.get("service_ref") or host_ref or "")
+    return plan_host_id(ir, (svc or {}).get("host_ref") or item.get("target_host_ref")) or ""
 
 
 def _topo_order(ids: list[str], preds: dict[str, list[str]]) -> list[str]:

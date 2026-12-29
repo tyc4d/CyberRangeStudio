@@ -24,6 +24,8 @@ def latest_execute_job(scenario_id: str) -> dict[str, Any] | None:
     """
     from app.poc import store
 
+    if not store.exists():
+        return None  # nothing was ever stored; a read creates no database
     with store._LOCK:
         db = store._conn()
         try:

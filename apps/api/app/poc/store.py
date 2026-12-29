@@ -11,6 +11,7 @@ import json
 import sqlite3
 import threading
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from app import config
@@ -154,7 +155,14 @@ def save_plan(scenario_id: str, plan: dict[str, Any]) -> None:
             c.close()
 
 
+def exists() -> bool:
+    """False before anything was stored. A read then answers "nothing" and creates no file."""
+    return Path(_DB).exists()
+
+
 def get_plan(scenario_id: str) -> Optional[dict[str, Any]]:
+    if not exists():
+        return None
     with _LOCK:
         c = _conn()
         try:
@@ -253,6 +261,8 @@ def save_run(scenario_id: str, result: dict[str, Any]) -> int:
 
 
 def get_runs(scenario_id: str) -> list[dict[str, Any]]:
+    if not exists():
+        return []
     with _LOCK:
         c = _conn()
         try:

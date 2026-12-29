@@ -51,7 +51,7 @@ export function SubstituteLimit({ target }: { target?: TraceTarget | null }) {
   );
 }
 export const sameTarget = (a?: TraceTarget | null, b?: TraceTarget | null) =>
-  !!a && !!b && a.kind === b.kind && a.deployed === b.deployed && a.original === b.original && a.version === b.version;
+  !!a && !!b && a.kind === b.kind && a.deployed === b.deployed && a.original === b.original && a.version === b.version && a.chosen_by === b.chosen_by;
 
 /** The button that opens the trace. One click from any row. */
 export function TraceButton({ name, onClick }: { name: string; onClick: () => void }) {

@@ -102,29 +102,49 @@ def plan_host_id(ir: dict[str, Any], host_ref: Any) -> str | None:
     return folded[0] if len(folded) == 1 else None
 
 
-def resolve_service(ir: dict[str, Any], action: dict[str, Any],
-                    service_ref: str | None = None) -> dict[str, Any] | None:
-    """The scenario service a step concerns, only when exactly one enabled, placed service fits.
+def fitting_services(ir: dict[str, Any], action: dict[str, Any]) -> list[dict[str, Any]]:
+    """Scenario services a step can concern: on the step's own host, enabled in the lab and placed.
 
-    A step with no host has no service. A service the lab does not run, or one that could
-    not be placed, is never offered. ``service_ref`` (the plan's choice) is kept only when
-    it is one of the fitting services.
+    A step with no host has none. A service the lab does not run, or one that could not be
+    placed, is never offered.
     """
     host_ref = action.get("target_host_ref")
     if not isinstance(host_ref, str) or not host_ref:
-        return None
+        return []
     host = next((h for h in ir.get("hosts") or [] if isinstance(h, dict) and h.get("id") == host_ref), None)
     listed = {str(ref) for ref in ((host or {}).get("service_refs") or [])}
-    fitting = [s for s in ir.get("services") or []
-               if isinstance(s, dict) and s.get("id")
-               and (s.get("host_ref") == host_ref or str(s.get("id")) in listed)
-               and s.get("lab_enabled") is not False and s.get("placement") != "conflict"]
-    chosen = [s for s in fitting if s.get("id") == service_ref] if service_ref else []
-    if not chosen:
-        chosen = fitting if len(fitting) == 1 else []
-    if len(chosen) != 1:
+    return [s for s in ir.get("services") or []
+            if isinstance(s, dict) and s.get("id")
+            and (s.get("host_ref") == host_ref or str(s.get("id")) in listed)
+            and s.get("lab_enabled") is not False and s.get("placement") != "conflict"]
+
+
+def choose_service(ir: dict[str, Any], action: dict[str, Any]) -> dict[str, Any] | None:
+    """The one service a step concerns. The plan, the runner and the trace all use this.
+
+    One fitting service: that one. Several: the single one that carries a CVE. Otherwise
+    none; the first in the list is never taken as the answer.
+    """
+    fitting = fitting_services(ir, action)
+    if len(fitting) == 1:
+        return fitting[0]
+    with_cve = [s for s in fitting if s.get("cve")]
+    return with_cve[0] if len(with_cve) == 1 else None
+
+
+def resolve_service(ir: dict[str, Any], action: dict[str, Any],
+                    service_ref: str | None = None) -> dict[str, Any] | None:
+    """The service to show for a step. ``service_ref`` is a choice already made (by the plan).
+
+    A given choice that no longer fits the step is a conflict: the answer is None, and the
+    step is not quietly pointed at another service.
+    """
+    if service_ref:
+        service = next((s for s in fitting_services(ir, action) if s.get("id") == service_ref), None)
+    else:
+        service = choose_service(ir, action)
+    if service is None:
         return None
-    service = chosen[0]
     out: dict[str, Any] = {"id": str(service["id"]), "name": str(service.get("name") or service["id"])}
     if service.get("version"):
         out["version"] = str(service["version"])

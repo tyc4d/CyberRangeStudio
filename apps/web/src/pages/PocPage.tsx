@@ -37,12 +37,12 @@ function Bool({ v }: { v?: boolean }) {
   return <span className={v ? "status-PASS" : "status-FAIL"}>{v ? "✓" : "✗"}</span>;
 }
 
-function Section({ n, title, desc, children }: { n: string; title: string; desc: string; children: ReactNode }) {
+function Section({ n, title, desc, children }: { n: string; title: string; desc?: string; children: ReactNode }) {
   return (
     <div className="card flush">
       <div className="card-head"><span className="muted mono">{n}</span><h2>{title}</h2></div>
       <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
-        <p className="desc" style={{ margin: 0, maxWidth: "72ch" }}>{desc}</p>
+        {desc && <p className="desc" style={{ margin: 0, maxWidth: "72ch" }}>{desc}</p>}
         {children}
       </div>
     </div>
@@ -88,6 +88,13 @@ function PlannedTarget({ step, item }: { step?: StepTrace; item?: ValidationItem
 const EXPECT: Partial<Record<ValidationItem["strategy"], MsgKey>> = {
   poc_exec: "poc.expect.poc_exec", config_check: "poc.expect.config_check", log_check: "poc.expect.log_check",
 };
+/** The part of a check's expectation that is about THIS step (the planner's reason), without the sentence every
+ *  check of the same kind shares. Shown as the planner wrote it. */
+const ownReason = (it: ValidationItem): string | null => {
+  if (it.strategy !== "config_check") return null;
+  const m = it.expected_evidence.match(/\(.*not a.* exploit\): (.+)$/s);
+  return m ? m[1].trim() : null;
+};
 
 /** The plan, one row per step. Runnable steps are ticked here; the reason a step cannot run is said once. */
 function PlanTable({ plan, actionName, steps, onTrace, selected, onToggle, onAll }: {
@@ -96,11 +103,14 @@ function PlanTable({ plan, actionName, steps, onTrace, selected, onToggle, onAll
 }) {
   const runnable = plan.items.filter((it) => it.strategy === "poc_exec");
   const all = runnable.length > 0 && runnable.every((it) => selected.has(it.action_id));
+  const kinds = [...new Set(plan.items.map((it) => it.strategy))].filter((k) => EXPECT[k]);
   return (
     <div style={{ overflowX: "auto" }}>
+      {/* The one select-all control sits outside the table, so it is there at every width. */}
+      {runnable.length > 1 && <div className="row" style={{ marginBottom: 8 }}><button className="small" data-testid="poc-select-all" onClick={() => onAll(!all)}>{all ? t("poc.exec.selectNone") : t("poc.exec.selectAll")}</button></div>}
       <table className="tbl tbl-stack">
         <thead><tr>
-          <th style={{ width: 36 }}>{runnable.length > 0 && <input type="checkbox" aria-label={t("poc.exec.selectAll")} checked={all} onChange={() => onAll(!all)} />}</th>
+          <th style={{ width: 36 }}><span className="sr-only">{t("poc.exec.selectCol")}</span></th>
           <th>{t("poc.col.action")}</th><th>{t("poc.col.strategy")}</th><th>{t("poc.col.cve")}</th>
           <th>{t("poc.col.target")}</th><th>{t("poc.col.evidence")}</th><th><span className="sr-only">{t("tr.open")}</span></th>
         </tr></thead>
@@ -117,13 +127,15 @@ function PlanTable({ plan, actionName, steps, onTrace, selected, onToggle, onAll
                 </td>
                 <td className="mono" data-label={t("poc.col.cve")}>{it.cve ?? "—"}</td>
                 <td data-label={t("poc.col.target")}><PlannedTarget step={steps.get(it.action_id)} item={it} /></td>
-                <td style={{ fontSize: 14 }} data-label={t("poc.col.evidence")}>{EXPECT[it.strategy] ? t(EXPECT[it.strategy]!) : "—"}</td>
+                <td style={{ fontSize: 14 }} data-label={t("poc.col.evidence")}>{ownReason(it) ?? (EXPECT[it.strategy] ? t("poc.expect.shared") : "—")}</td>
                 <td>{steps.has(it.action_id) && <TraceButton name={name} onClick={() => onTrace(it.action_id)} />}</td>
               </tr>
             );
           })}
         </tbody>
       </table>
+      {/* What each kind of check must show, said once for the table instead of in every row. */}
+      {kinds.map((k) => <div key={k} className="muted" style={{ fontSize: 13, marginTop: 6 }}>{t(STRATEGY[k])}: {t(EXPECT[k]!)}</div>)}
     </div>
   );
 }
@@ -191,9 +203,14 @@ function LiveCard({ name, stages }: { name: string; stages?: Partial<ExecutionRe
   );
 }
 
-/** The trace entry of exactly this result, or nothing: a trace of another batch must not label this card. */
-const pocOf = (r: ExecutionResult, step?: StepTrace) =>
-  step?.poc?.state === "run" && step.poc.started_at === r.started_at && step.poc.ended_at === r.ended_at ? step.poc : undefined;
+/** Hash of a result's own log file: the identity of that one run. */
+const logHash = (r: ExecutionResult) => r.evidence?.find((e) => e.kind === "log" && e.path === r.logs_path)?.sha256;
+/** The trace entry of exactly this result, or nothing. The two are the same run only when they carry the same log
+ *  hash; the same step, or the same times, is not enough. A trace of another batch never labels or opens from this card. */
+const pocOf = (r: ExecutionResult, step?: StepTrace) => {
+  const h = logHash(r);
+  return step?.poc?.state === "run" && !!h && step.poc.log_sha256 === h ? step.poc : undefined;
+};
 const OWNERSHIP: Record<NonNullable<TracePoc["ownership"]>, { key: MsgKey; cls: string } | null> = {
   verified: { key: "poc.exec.ownership", cls: "muted" }, failed: { key: "poc.exec.ownershipNo", cls: "status-FAIL" },
   not_checked: { key: "poc.exec.ownershipSkipped", cls: "muted" }, unknown: null,
@@ -206,7 +223,7 @@ function WhyStopped({ poc, reason, actionName }: { poc?: TracePoc; reason?: stri
 }
 
 /** One executed step: the status after the evidence check when this result has one, else the runner's own report, labelled as such. */
-function ResultCard({ r, name, step, onTrace, actionName }: { r: ExecutionResult; name: string; step?: StepTrace; onTrace?: () => void; actionName: Map<string, string> }) {
+function ResultCard({ r, name, step, onTrace, onReload, actionName }: { r: ExecutionResult; name: string; step?: StepTrace; onTrace: () => void; onReload: () => void; actionName: Map<string, string> }) {
   const poc = pocOf(r, step);
   const owner = poc?.ownership ? OWNERSHIP[poc.ownership] : r.target_ownership_verified ? OWNERSHIP.verified : null;
   return (
@@ -217,8 +234,10 @@ function ResultCard({ r, name, step, onTrace, actionName }: { r: ExecutionResult
           {!poc && <span className="muted" style={{ fontSize: 13 }}>{t("poc.exec.reported")}</span>}
           <PocPill status={poc ? poc.status : r.status} />
         </span>
-        {step && onTrace && <TraceButton name={name} onClick={onTrace} />}
+        {poc && <TraceButton name={name} onClick={onTrace} />}
       </div>
+      {/* The trace on hand is for another run of this step (or none). It is not opened from here. */}
+      {step && !poc && <div className="row status-PARTIAL" style={{ fontSize: 14 }} data-testid="poc-result-unmatched">{t("tr.card.unmatched")} <button className="small" onClick={onReload}>{t("tr.ev.reload")}</button></div>}
       {poc && poc.reported_status && poc.reported_status !== poc.status && (
         <div className="status-PARTIAL" style={{ fontSize: 14 }}>{t("tr.result.differs", { reported: statusLabel(poc.reported_status), status: statusLabel(poc.status) })}</div>
       )}
@@ -239,12 +258,17 @@ function EvidenceContent({ scenarioId, actionId, runId, item, shownReason, onSta
   scenarioId: string; actionId: string; runId: string; item: TraceEvidenceItem; shownReason?: string; onStale: () => void;
 }) {
   const load = useLoad(() => api.poc.traceEvidence(scenarioId, actionId, item.index, runId, item.sha256 ?? ""), [scenarioId, actionId, runId, item.index, item.sha256]);
-  if (load.loading) return <div className="muted">{t("tr.ev.loading")}</div>;
   const d = load.data;
   // The answer must be for the run, position, kind and file the trace listed. Anything else is another run's file.
   const mine = !!d && d.run_id === runId && d.action_id === actionId && d.index === item.index && d.kind === item.kind && d.sha256 === item.sha256;
-  if (load.error?.status === 409 || (d && !mine))
-    return <Notice kind="warn" action={<button className="small" onClick={onStale}>{t("tr.ev.reload")}</button>}>{t("tr.ev.stale")}</Notice>;
+  const conflict = load.error?.status === 409;
+  // 409 has two meanings: this file cannot be shown at all, or the selected run is no longer this one.
+  const unavailable = conflict && /"code":\s*"unavailable"/.test(load.error?.detail ?? "");
+  const stale = (conflict && !unavailable) || (!!d && !mine);
+  useEffect(() => { if (stale) onStale(); }, [stale]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (load.loading) return <div className="muted">{t("tr.ev.loading")}</div>;
+  if (unavailable) return <div className="status-FAIL" style={{ fontSize: 14 }}>{t("tr.ev.unreadable")}</div>;
+  if (stale) return <div className="status-PARTIAL" style={{ fontSize: 14 }}>{t("tr.ev.otherRun")}</div>;
   if (load.error || !d) return <ApiNotice error={load.error} what={t("tr.ev.what")} onRetry={() => load.reload()} />;
   return (
     <>
@@ -265,8 +289,11 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
   const p = step.poc;
   const run = p?.state === "run" ? p : undefined;
   const rec = run?.recorded ?? undefined;
-  // One line instead of two only when the run's own record says the same thing as today's plan.
-  const same = !!rec && !run?.scenario_changed && rec.host_ref === step.planned.host_ref && sameTarget(rec.target, step.planned.target);
+  const [stale, setStale] = useState(false);
+  // One line instead of two only when the run's whole record says the same thing as today's plan:
+  // host, product, version, who chose a substitute, and service.
+  const same = !!rec && !run?.scenario_changed && rec.host_ref === step.planned.host_ref
+    && sameTarget(rec.target, step.planned.target) && (rec.service?.id ?? null) === (step.planned.service?.id ?? null);
   // What the run was aimed at is "tested" only when the payload got there.
   const runLabel: MsgKey = run?.tested ? "tr.runTarget.tested" : run?.ownership === "verified" ? "tr.runTarget.owned" : "tr.runTarget.aimed";
   return (
@@ -283,7 +310,8 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
             {step.not_executable_reason && <div className="muted" style={{ fontSize: 14 }}>{step.not_executable_reason}</div>}</dd>
           {step.required_predecessors.length > 0 && <><dt>{t("tr.needs")}</dt><dd>{joinList(step.required_predecessors.map((id) => actionName.get(id) ?? id))}</dd></>}
         </dl>
-        {!run && <SubstituteLimit target={step.planned.target} />}
+        {/* The plan's own limit and chooser, unless the run below says exactly the same. */}
+        {!same && <SubstituteLimit target={step.planned.target} />}
       </TraceSection>
 
       <TraceSection title={t("tr.h.run")}>
@@ -302,6 +330,8 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
               </dl>
               <SubstituteLimit target={rec ? rec.target : undefined} />
               <div>{run.tested ? t("tr.result.delivered") : t("tr.result.notDelivered")}</div>
+              {/* The six stages, readable here too: the result card is on screen only right after a run. */}
+              <details><summary className="muted" style={{ cursor: "pointer", fontSize: 13 }}>{t("poc.exec.stages")}</summary><div style={{ marginTop: 6 }}><Stages stages={run.stages} /></div></details>
               {run.reported_status && run.reported_status !== run.status && (
                 <div className="status-PARTIAL">{t("tr.result.differs", { reported: statusLabel(run.reported_status), status: statusLabel(run.status) })}</div>
               )}
@@ -318,6 +348,8 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
 
       {run && (run.evidence?.length ?? 0) > 0 && (
         <TraceSection title={t("tr.h.evidence")}>
+          {/* One reload for the dialog, however many files are affected. */}
+          {stale && <Notice kind="warn" action={<button className="small" onClick={onReload}>{t("tr.ev.reload")}</button>}>{t("tr.ev.stale")}</Notice>}
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {run.evidence!.map((e) => (
               <div key={e.index} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -326,7 +358,7 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
                   {e.verified && <span className="status-PASS" style={{ fontSize: 13 }} data-testid="trace-evidence-verified">{t(VERIFIED[e.verified])}</span>}
                 </div>
                 {e.readable && run.run_id
-                  ? <EvidenceContent scenarioId={scenarioId} actionId={step.action_id} runId={run.run_id} item={e} shownReason={run.failure_reason} onStale={onReload} />
+                  ? <EvidenceContent scenarioId={scenarioId} actionId={step.action_id} runId={run.run_id} item={e} shownReason={run.failure_reason} onStale={() => setStale(true)} />
                   : <div className="status-FAIL" style={{ fontSize: 14 }}>{t("tr.ev.unreadable")}</div>}
               </div>
             ))}
@@ -339,20 +371,25 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
 
 /* ---------- 3. Attack chain validation ---------- */
 
-/** The chain result, one row per step, in the scenario's own order. Shown only once the chain has been validated:
- *  a runner's raw PASS is not a chain verdict. No line is drawn between rows; a row names the steps it needs. */
-function ChainRows({ ir, chain, plan, actionName, steps, onTrace }: {
+/** The chain result, one row per step, in the scenario's own order. A row's verdict, host and trace all come from
+ *  ONE read (the trace, which carries the chain's verdict per step for its job). The chain response is used only
+ *  when it gives the same verdicts as that read; if not, the two are different batches and no row is drawn.
+ *  No line is drawn between rows; a row names the steps it needs. */
+function ChainRows({ ir, chain, plan, actionName, steps, onTrace, onReload }: {
   ir: ScenarioIR; chain: ChainValidation; plan: ValidationPlan | null; actionName: Map<string, string>;
-  steps: Map<string, StepTrace>; onTrace: (id: string) => void;
+  steps: Map<string, StepTrace>; onTrace: (id: string) => void; onReload: () => void;
 }) {
-  const status = new Map(chain.per_action.map((p) => [p.action_id, p.status]));
   const needs = new Map((plan?.items ?? []).map((it) => [it.action_id, it.required_predecessors]));
+  const sameBatch = chain.per_action.length === steps.size && chain.per_action.every((p) => steps.get(p.action_id)?.status === p.status);
+  if (!sameBatch)
+    return <Notice kind="warn" action={<button className="small" onClick={onReload}>{t("tr.ev.reload")}</button>}><span data-testid="chain-mismatch">{t("tr.chain.mismatch")}</span></Notice>;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <h3 style={{ margin: 0 }}>{t("poc.chain.perAction")}</h3>
       {ir.actions.map((a) => {
         const step = steps.get(a.id);
-        const run = step?.poc?.state === "run" ? step.poc : undefined;
+        if (!step) return null;
+        const run = step.poc?.state === "run" ? step.poc : undefined;
         // The host of the run when the payload got there; else the planned host, said to be the plan.
         const tested = run?.tested && run.recorded?.host_ref ? run.recorded : undefined;
         const pre = (needs.get(a.id) ?? []).map((id) => actionName.get(id) ?? id);
@@ -363,12 +400,12 @@ function ChainRows({ ir, chain, plan, actionName, steps, onTrace }: {
               <div className="muted" style={{ fontSize: 14 }}>
                 {a.attack_technique || a.technique_id || "—"}
                 {tested ? <> · {t("tr.ranOn", { host: tested.host_ref })} <TargetTag target={tested.target} /></>
-                  : step?.planned.host_ref ? <> · {t("tr.plannedOn", { host: step.planned.host_ref })} <TargetTag target={step.planned.target} /></> : null}
+                  : step.planned.host_ref ? <> · {t("tr.plannedOn", { host: step.planned.host_ref })} <TargetTag target={step.planned.target} /></> : null}
               </div>
               {pre.length > 0 && <div className="muted" style={{ fontSize: 14 }}>{t("tr.needs")}: {joinList(pre)}</div>}
             </div>
-            <PocPill status={status.get(a.id)} />
-            {step && <TraceButton name={a.name} onClick={() => onTrace(a.id)} />}
+            <PocPill status={step.status} />
+            <TraceButton name={a.name} onClick={() => onTrace(a.id)} />
           </div>
         );
       })}
@@ -744,7 +781,7 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
             {results && (
               results.length ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  {results.map((r) => <ResultCard key={r.action_id} r={r} name={actionName.get(r.action_id) ?? r.action_id} step={steps.get(r.action_id)} onTrace={() => setTraceOpen(r.action_id)} actionName={actionName} />)}
+                  {results.map((r) => <ResultCard key={r.action_id} r={r} name={actionName.get(r.action_id) ?? r.action_id} step={steps.get(r.action_id)} onTrace={() => setTraceOpen(r.action_id)} onReload={() => void traceAct.run()} actionName={actionName} />)}
                 </div>
               ) : <Empty>{t("poc.exec.none")}</Empty>
             )}
@@ -759,16 +796,18 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
               {chain && (
                 <>
                   <span className="row" style={{ gap: 6, fontSize: 14 }}><Bool v={chain.order_ok} /> {t("poc.chain.order")}</span>
-                  <span className="row" style={{ marginLeft: "auto", gap: 6 }}><span className="muted" style={{ fontSize: 14 }}>{t("poc.chain.passes")}</span><PocPill status={chain.passes && chain.objective_reached ? "PASS" : "FAIL"} /></span>
+                  {/* A chain that did not pass is "not passed": it may be blocked or untested, which is not the same as a failed test. */}
+                  <span className="row" style={{ marginLeft: "auto", gap: 6 }} data-testid="chain-verdict"><span className="muted" style={{ fontSize: 14 }}>{t("poc.chain.passes")}</span>
+                    {chain.passes && chain.objective_reached ? <PocPill status="PASS" /> : <span className="pill" style={{ color: "var(--partial)" }}>{t("poc.chain.notPassed")}</span>}</span>
                 </>
               )}
             </div>
             {chainAct.busy && <div className="card"><Busy label={t("poc.what.chain")} elapsed={chainAct.elapsed} /></div>}
             <ApiNotice error={chainAct.error} what={t("poc.what.chain")} onRetry={() => chainAct.run()} retryDisabled={execAct.busy} />
-            {chain && <ChainRows ir={ir} chain={chain} plan={plan} actionName={actionName} steps={steps} onTrace={setTraceOpen} />}
+            {chain && <ChainRows ir={ir} chain={chain} plan={plan} actionName={actionName} steps={steps} onTrace={setTraceOpen} onReload={() => void chainAct.run()} />}
           </Section>
 
-          <Section n="4" title={t("poc.s.fidelity")} desc={t("poc.s.fidelity.desc")}>
+          <Section n="4" title={t("poc.s.fidelity")}>
             <ApiNotice error={reportAct.error} what={t("poc.what.report")} onRetry={() => reportAct.run()} retryDisabled={execAct.busy} />
             <div style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))" }}>
               <FidelityMetric label={t("poc.fid.deploy")} hint={t("poc.fid.deploy.hint")} n={fid.deploy?.n} total={fid.deploy?.total} />
@@ -809,7 +848,7 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
 
       {openStep && (
         <TraceDialog key={`${openStep.action_id}-${openStep.poc?.run_id ?? "none"}`} title={openStep.name} onClose={() => setTraceOpen(null)}
-          status={<PocPill status={openStep.poc?.status ?? "NOT_TESTED"} />}>
+          status={<PocPill status={openStep.status} />}>
           <StepTraceBody scenarioId={ir.id} step={openStep} actionName={actionName} onReload={() => void traceAct.run()} />
         </TraceDialog>
       )}

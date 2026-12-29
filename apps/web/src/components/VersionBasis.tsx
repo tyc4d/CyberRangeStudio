@@ -60,13 +60,12 @@ export function VersionBasisCard({ ir, context }: { ir: ScenarioIR; context: "ia
           </tbody>
         </table>
       </div>
-      {notFact.length > 0 && (
-        <div className="muted" style={{ fontSize: 13, padding: "10px 14px" }}>
-          {context === "report"
-            ? t("vb.noteReport")
-            : t("vb.noteIac")}
-        </div>
-      )}
+      {/* Each basis is explained once, in text a touch screen can read (not only in a tooltip). */}
+      <div className="muted" style={{ fontSize: 13, padding: "10px 14px", display: "flex", flexDirection: "column", gap: 4 }}>
+        {context === "report" && <div data-testid="version-today">{t("vb.todayOnly")}</div>}
+        {[...new Set(rows.map((r) => r.basis))].map((b) => <div key={b}><strong>{BASIS[b].label}</strong> {BASIS[b].explain}</div>)}
+        {notFact.length > 0 && <div>{context === "report" ? t("vb.noteReport") : t("vb.noteIac")}</div>}
+      </div>
     </div>
   );
 }
@@ -107,17 +106,16 @@ export function SubstituteCard({ ir, context }: { ir: ScenarioIR; context: "iac"
                 <td>{r.hostName}</td>
                 <td>{r.original || <span className="muted">—</span>}</td>
                 <td><span className="tag sub">{t("sub.tag")}</span> <span className="mono">{r.image ?? "—"}</span></td>
-                <td><span title={SUBSTITUTE_BASIS[r.basis]?.explain}>{SUBSTITUTE_BASIS[r.basis]?.label ?? (r.basis || "—")}</span></td>
+                <td>{SUBSTITUTE_BASIS[r.basis]?.label ?? (r.basis || "—")}</td>
                 <td>{r.ports.length ? r.ports.map((p, i) => <div key={i} className="mono">{t("sub.portUse", { port: p.port, stated: p.stated })}</div>) : <span className="muted">{t("sub.portSame")}</span>}</td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
-      <div className="muted" style={{ fontSize: 13, padding: "10px 14px" }}>
-        {context === "report"
-          ? t("sub.noteReport")
-          : t("sub.noteIac")}
+      <div className="muted" style={{ fontSize: 13, padding: "10px 14px", display: "flex", flexDirection: "column", gap: 4 }}>
+        {[...new Set(rows.map((r) => r.basis))].filter((b) => SUBSTITUTE_BASIS[b]).map((b) => <div key={b}><strong>{SUBSTITUTE_BASIS[b].label}</strong> {SUBSTITUTE_BASIS[b].explain}</div>)}
+        <div>{context === "report" ? t("sub.noteReport") : t("sub.noteIac")}</div>
       </div>
     </div>
   );

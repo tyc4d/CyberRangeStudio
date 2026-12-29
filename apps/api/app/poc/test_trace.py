@@ -70,15 +70,38 @@ class TargetDescriptorTests(unittest.TestCase):
         self.assertIsNone(plan_host_id(ir, "mail"))
         # A service the lab does not run is never offered, even when it carries the CVE.
         self.assertEqual(resolve_service(ir, {"target_host_ref": "Web-01"})["id"], "svc-web")
-        self.assertEqual(resolve_service(ir, {"target_host_ref": "Web-01"}, "svc-off")["id"], "svc-web")
+        # A choice that no longer fits is a conflict. The step is not pointed at another service.
+        self.assertIsNone(resolve_service(ir, {"target_host_ref": "Web-01"}, "svc-off"))
         # No host: no service and no target, never the first one in the list.
         self.assertIsNone(resolve_service(ir, {}))
         snapshot = step_snapshot({**ir, "actions": [{"id": "a1"}]}, "qa", "a1")
         self.assertEqual((snapshot["host_ref"], snapshot["target"], snapshot["service"]),
                          (None, {"kind": "unknown"}, None))
-        # Two fitting services and no plan choice: none is picked.
+        # Two fitting services and no plan choice: none is picked, unless exactly one carries a CVE.
         ir["services"].append({"id": "svc-2", "name": "other", "host_ref": "Web-01"})
         self.assertIsNone(resolve_service(ir, {"target_host_ref": "Web-01"}))
+        ir["services"][-1]["cve"] = ["CVE-QA"]
+        self.assertEqual(resolve_service(ir, {"target_host_ref": "Web-01"})["id"], "svc-2")
+
+    def test_plan_runner_and_trace_resolve_host_and_service_the_same_way(self):
+        """Re-review C: one resolver. The plan does not pick what the trace would refuse."""
+        ir = {"id": "qa", "relations": [], "hosts": [{"id": "Web-01"}],
+              "services": [{"id": "svc-web", "name": "nginx", "host_ref": "Web-01"},
+                           {"id": "svc-off", "name": "disabled", "host_ref": "Web-01", "cve": ["QA"],
+                            "lab_enabled": False}],
+              "actions": [{"id": "a1", "name": "Read nginx", "target_host_ref": "Web-01"},
+                          {"id": "a2", "name": "No host"}],
+              "environment_plan": {"hosts": [{"id": "web_01"}, {"id": "db"}]}}
+        items = {item["action_id"]: item for item in service.build_plan("qa", ir)["items"]}
+        # The disabled service with the CVE is not chosen, and the host is the planner's folded id.
+        self.assertEqual(items["a1"]["service_ref"], "svc-web")
+        self.assertEqual(service._compose_service_ref(ir, items["a1"]), "web_01")
+        self.assertEqual(step_snapshot(ir, "qa", "a1", None, items["a1"]["service_ref"])["host_ref"], "web_01")
+        # A step with no host gets no service and no host anywhere; a lone plan host is not a guess.
+        self.assertNotIn("service_ref", items["a2"])
+        self.assertEqual(service._compose_service_ref(ir, items["a2"]), "")
+        self.assertEqual(service._compose_service_ref({**ir, "environment_plan": {"hosts": [{"id": "only"}]}},
+                                                      items["a2"]), "")
 
 
 def _plan(web: dict) -> dict:
@@ -164,7 +187,7 @@ class TraceTests(TraceFixture):
         self.assertEqual(planned["quotes"][0]["quote"], "QA-A")
         self.assertEqual(planned["quotes"][1], {"id": "gone", "found": False})
         self.assertEqual(self.step("a2")["planned"]["target"]["kind"], "original")
-        self.assertIsNone(step["poc"])
+        self.assertEqual((step["poc"], step["status"]), (None, "NOT_TESTED"))
         with self.assertRaises(KeyError):
             trace.read_evidence("s1", "a1", 0, "0" * 32, "0" * 64)
 
@@ -310,10 +333,50 @@ class TraceTests(TraceFixture):
         self.assertEqual((poc["reported_status"], poc["status"]), ("PASS", "BLOCKED"))
 
     def test_two_attempts_for_one_action_choose_none(self):
+        """Re-review B: neither attempt is selected, for the summary or for a file."""
         job = self.job()
-        self.run_in(job)
-        self.run_in(job)
+        first, last = self.run_in(job), self.run_in(job)
         self.assertEqual(self.step()["poc"], {"state": "ambiguous", "status": "BLOCKED"})
+        for run in (first, last):
+            run_id = execution_log(run)["context"]["run_id"]
+            with self.assertRaises(KeyError):
+                trace.read_evidence("s1", "a1", 0, run_id, run["evidence"][0]["sha256"])
+
+    def test_a_log_that_contradicts_itself_or_its_row_is_unverifiable(self):
+        """Re-review C: a valid hash does not make the fields agree."""
+        # The log says ownership was verified for "web", its snapshot says the target was "db".
+        run = self.run_in(self.job(JOB_A), snapshot=False)
+        self.logs[id(run)]["snapshot"] = step_snapshot(self.ir, "s1", "a2", "db")
+        self.seal(run)
+        self.assertEqual(self.step()["poc"]["state"], "unverifiable")
+        # The log sealed the stages; the result row alone was changed afterwards.
+        self.rows["s1"].clear()
+        run = self.run_in(self.job(JOB_B), start=30)
+        self.logs[id(run)]["stages"] = dict(run["stages"])
+        self.seal(run)
+        self.assertEqual(self.step()["poc"]["state"], "run")
+        run["stages"]["delivered"] = False
+        poc = self.step()["poc"]
+        self.assertEqual(poc["state"], "unverifiable")
+        self.assertNotIn("tested", poc)
+
+    def test_a_result_row_is_matched_to_its_trace_by_its_own_log_hash(self):
+        """Re-review A: the page links a result card to a trace entry only through this hash."""
+        first = self.run_in(self.job(JOB_A))
+        log_hash = lambda run: next(e["sha256"] for e in run["evidence"] if e["kind"] == "log")
+        self.assertEqual(self.step()["poc"]["log_sha256"], log_hash(first))
+        second = self.run_in(self.job(JOB_B), start=30)
+        now = self.step()["poc"]["log_sha256"]
+        self.assertEqual(now, log_hash(second))
+        self.assertNotEqual(now, log_hash(first))
+
+    def test_the_real_runner_seals_stages_and_ownership_in_the_log(self):
+        request = ExecutionRequest(action_id="a2", scenario_id="s1", service_ref="db", source_url="local://qa",
+                                   ref={}, sha256="0" * 64, exec_method="http_seq", payload="x",
+                                   expected_marker="m", job_id=self.job(), required_predecessors=("a1",))
+        result = poc_runner._result_dict(poc_runner._blocked_predecessor_result(request, ["a1"]))
+        log = execution_log(result)
+        self.assertEqual((log["stages"], log["target_ownership_verified"]), (result["stages"], False))
 
     def test_evidence_is_found_by_position_only(self):
         self.run_in(self.job())
@@ -336,6 +399,16 @@ class ReadOnlyTests(TraceFixture):
             return {t: [tuple(r) for r in db.execute(f"SELECT * FROM {t}")] for t in tables}  # noqa: S608
         finally:
             db.close()
+
+    def test_a_cold_read_creates_no_database(self):
+        """Re-review P2: before anything is stored, a GET answers "nothing" and makes no file."""
+        self.assertFalse((self.root / "poc.db").exists())
+        with patch("app.validator.runner.get_latest_report", return_value=None):
+            self.assertIsNone(self.step()["poc"])
+            service.report("s1")
+        self.assertEqual(poc_runner.execution_status("s1")["job_state"], "idle")
+        self.assertIsNone(poc_store.get_plan("s1"))
+        self.assertFalse((self.root / "poc.db").exists())
 
     def test_get_reads_do_not_write(self):
         """Review 11: no plan row appears, and no stored row or timestamp changes."""
@@ -396,6 +469,57 @@ class AccessTests(TraceFixture):
             self.assertEqual(response.status_code, 403, url)
             self.assertNotIn("QA-A", response.text)
             self.assertNotIn(self.proof["expected_marker"], response.text)
+
+    ROUTES = (
+        ("POST", "/api/poc/s1/plan"), ("POST", "/api/poc/s1/discover"), ("POST", "/api/poc/s1/execute"),
+        ("GET", "/api/poc/s1/execute/status"), ("POST", "/api/poc/s1/execute/cancel"),
+        ("POST", "/api/poc/s1/chain"), ("GET", "/api/poc/s1/report"), ("GET", "/api/poc/s1/trace"),
+        ("POST", "/api/poc/s1/export"), ("GET", "/api/poc/s1/export/download"),
+        ("POST", "/api/validate/s1/run"), ("GET", "/api/validate/s1/report"),
+    )
+
+    def test_every_poc_and_validation_route_refuses_anonymous_callers_and_students(self):
+        """Re-review P0: quotes, output and evidence must not leave through a neighbouring route."""
+        from app.main import app
+
+        mounted = {(method.upper(), path) for path, methods in app.openapi()["paths"].items()
+                   if path.startswith(("/api/poc/", "/api/validate/")) for method in methods}
+        listed = {(m, u.replace("s1", "{scenario_id}")) for m, u in self.ROUTES} | {
+            ("GET", "/api/poc/{scenario_id}/trace/evidence")}
+        self.assertEqual(mounted, listed, "a PoC or validation route is missing from this matrix")
+        student = self.login("alice", "alice-pass")
+        with patch("app.store.get", side_effect=lambda sid: self.irs.get(sid)):
+            store_auth.assign(self.student_id, "s1")  # an assigned student is still a student
+        secrets = ("QA-A", self.proof["expected_marker"], "poc-runs/", "validation-runs/")
+        with patch("app.poc.service.plan", side_effect=AssertionError("must not run")), \
+                patch("app.poc.service.execute", side_effect=AssertionError("must not run")), \
+                patch("app.validator.runner.run", side_effect=AssertionError("must not run")):
+            for method, url in (*self.ROUTES, ("GET", self.evidence_url)):
+                for who, headers, expected in (("anonymous", {}, 401), ("bad token", {"Authorization": "Bearer x"}, 401),
+                                               ("student", student, 403)):
+                    response = self.client.request(method, url, headers=headers)
+                    self.assertEqual(response.status_code, expected, f"{who} {method} {url}")
+                    self.assertFalse([word for word in secrets if word in response.text], f"{who} {method} {url}")
+
+    def test_run_status_carries_no_output_quotes_or_file_locations(self):
+        headers = self.login("teach", "teach-pass")
+        status = self.client.get("/api/poc/s1/execute/status", headers=headers)
+        self.assertEqual((status.status_code, status.headers["cache-control"]), (200, "no-store"))
+        poc_store.save_run("s1", self.rows["s1"][0])  # the status route reads the store itself
+        body = self.client.get("/api/poc/s1/execute/status", headers=headers).json()
+        self.assertEqual(body["per_action"][0]["action_id"], "a1")
+        tail = json.loads(body["logs_tail"])
+        self.assertEqual(sorted(tail), ["action_id", "context", "status"])
+        self.assertEqual(sorted(tail["context"]), ["job_id", "run_id"])
+        for word in ("QA-A", self.proof["expected_marker"], "poc-runs/", "snapshot", "output"):
+            self.assertNotIn(word, json.dumps(body))
+
+    def test_instructor_reads_reports_uncached(self):
+        headers = self.login("teach", "teach-pass")
+        with patch("app.validator.runner.get_latest_report", return_value={"levels": {}, "checks": []}):
+            for url in ("/api/poc/s1/report", "/api/validate/s1/report"):
+                response = self.client.get(url, headers=headers)
+                self.assertEqual((response.status_code, response.headers["cache-control"]), (200, "no-store"), url)
 
     def test_instructor_reads_and_the_response_is_not_cached(self):
         headers = self.login("teach", "teach-pass")

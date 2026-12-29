@@ -171,6 +171,9 @@ def test_export_refusal_keeps_source_prior_zip_and_record(persisted, source):
 
     app = FastAPI()
     app.include_router(router)
+    # The PoC routes are instructor only; this test is about the export refusal, not about access.
+    from app.auth import require_instructor
+    app.dependency_overrides[require_instructor] = lambda: {"id": 0, "username": "test", "role": "instructor"}
     with TestClient(app) as client:
         response = client.post(f"/api/poc/{SID}/export", json={"format": "full"})
         assert response.status_code == 409

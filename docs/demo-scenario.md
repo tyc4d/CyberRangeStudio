@@ -22,7 +22,7 @@
 - 模組 8 三層分開記錄：
   - `env_build`：三個容器都起來、服務健康 → 可做 PASS。
   - `behavior_repro`：**無害示範行為**，例如 attacker 對 web:80 發一次 HTTP 請求拿到預期回應、web 容器對 db:5432 連得上、內部網段對外隔離 → 可做 PASS。
-  - `full_chain`：上述無害步驟依序完成 → 可做 PASS。
+  - `full_chain`：路徑與每個步驟的彙總。**不能只靠無害步驟得到 PASS**：整鏈 PASS 還須 PoC 攻擊鏈驗證通過（必要前置、狀態交接、執行佐證）；否則最高為 PARTIAL。（2026-12-30 起的判準，取代先前「依序完成即 PASS」的寫法。）
   - 真正的 CVE 利用：標 `NOT_TESTED`，fidelity 明確寫「初始存取的實際 exploit 未執行，只驗證服務與路徑存在」。
 - Web 服務用開源映像；若非事件原始軟體，標 `is_substitute=true` 並在 fidelity 說明差異。
 

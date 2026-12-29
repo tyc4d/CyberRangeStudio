@@ -297,8 +297,12 @@ export interface ValidationCheck {
   action_refs?: string[];
   /** Plan service on the port the check used. */
   service?: { name: string; port: number; protocol: string };
-  /** Ids of the checks an action roll-up rests on. */
+  /** Ids of the attack-probe checks attributed to this step: what an action roll-up rests on. */
   supported_by?: string[];
+  /** Ids of connection checks that only show the path to the step's host was open. */
+  prerequisites?: string[];
+  /** Why an action roll-up has its status: reproduced, substitute, shared, indirect, failed, prerequisite, none, not_deployed. */
+  result_key?: string;
 }
 
 export interface ValidationReport {
@@ -306,6 +310,10 @@ export interface ValidationReport {
   deployment_id?: string;
   run_at?: string;
   levels: { env_build: CheckStatus; behavior_repro: CheckStatus; full_chain: CheckStatus };
+  /** Rules the levels were judged by. Absent: an older report, whose full_chain did not need the PoC chain validation. */
+  criteria_version?: number;
+  /** The PoC chain check full_chain rests on, when one was needed. */
+  chain_validation?: { checked: boolean; passes?: boolean; checked_at?: string; job_id?: string };
   /** true: module 8 alone would say PASS, but the PoC chain validation did not pass. */
   full_chain_capped?: boolean;
   /** Each step as it stood when this run was made. Absent in older reports. */
@@ -524,6 +532,8 @@ export interface TracePoc {
   reported_status?: PocCheckStatus;
   run_id?: string;
   job_id?: string;
+  /** Hash of this run's own log file. A result row with the same log hash is this run; any other is not. */
+  log_sha256?: string | null;
   /** verified / failed / not_checked (a predecessor stopped the step first) / unknown (not recorded). */
   ownership?: "verified" | "failed" | "not_checked" | "unknown";
   /** true only when the payload reached the target. */
@@ -552,6 +562,8 @@ export interface StepTrace {
   strategy?: PocStrategy;
   not_executable_reason?: string;
   required_predecessors: string[];
+  /** The chain's verdict for this step, in the same job as `poc`. */
+  status: PocCheckStatus;
   /** null: the current job holds nothing for this step. */
   poc: TracePoc | null;
 }

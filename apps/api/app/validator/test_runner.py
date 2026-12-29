@@ -148,7 +148,7 @@ class ValidationRunnerTests(unittest.TestCase):
                 patch.object(runner, "_ATTACK_PROBES",
                              {"vuln-struts2-s2-045": lambda *a: ("PASS", "QA", "fake observation", True)}), \
                 patch.object(runner, "_ATTACK_PROBE_TECHNIQUE", {"vuln-struts2-s2-045": "T1190"}), \
-                patch.object(runner, "_module9_chain_passes", return_value=chain_passes) as module9:
+                patch.object(runner, "_module9_chain_passes", return_value=(chain_passes, "j" * 32)) as module9:
             report = runner.run("runner-test")
         return report, {check["id"]: check for check in report["checks"]}, module9
 
@@ -170,9 +170,10 @@ class ValidationRunnerTests(unittest.TestCase):
         ir = {"id": "runner-test", "actions": [{"id": "a1"}], "relations": []}
         with patch("app.poc.store.get_runs", return_value=[]), \
                 patch("app.poc.chain.validation.latest_execute_job", return_value=None):
-            self.assertFalse(runner._module9_chain_passes("runner-test", ir))
-        with patch("app.poc.store.get_runs", side_effect=OSError("unreadable")):
-            self.assertFalse(runner._module9_chain_passes("runner-test", ir))
+            self.assertEqual(runner._module9_chain_passes("runner-test", ir), (False, None))
+        with patch("app.poc.store.get_runs", side_effect=OSError("unreadable")), \
+                patch("app.poc.chain.validation.latest_execute_job", return_value=None):
+            self.assertEqual(runner._module9_chain_passes("runner-test", ir), (False, None))
 
     def test_one_probe_does_not_reproduce_two_steps(self):
         """Review 07/08: two steps match one probe; it cannot tell them apart."""
@@ -197,12 +198,50 @@ class ValidationRunnerTests(unittest.TestCase):
         report, checks, _ = self._fake_probe_report(mixed, reason="a1 a2")
         self.assertEqual(checks["attack-1"]["action_ref"], "a2")
         self.assertEqual((checks["action-a1"]["status"], checks["action-a2"]["status"]), ("NOT_TESTED", "PASS"))
-        self.assertEqual(checks["action-a2"]["supported_by"], ["connectivity-1", "attack-1"])
+        # The probe names the one step it matches and nothing else (review D): never both fields.
+        self.assertNotIn("action_refs", checks["attack-1"])
+        self.assertEqual(checks["connectivity-1"]["action_refs"], ["a1", "a2"])
+        self.assertNotIn("action_ref", checks["connectivity-1"])
+        # a2 rests on the probe; the open connection is only a prerequisite. a1 has no probe of its own.
+        self.assertEqual((checks["action-a2"]["supported_by"], checks["action-a2"]["prerequisites"]),
+                         (["attack-1"], ["connectivity-1"]))
+        self.assertEqual((checks["action-a1"]["supported_by"], checks["action-a1"]["result_key"]), ([], "indirect"))
+        # The quotes a reader is shown for the probe are a2's, not a1's.
+        cited = {step["action_id"]: [q["quote"] for q in step["quotes"]] for step in report["steps"]}
+        self.assertEqual((cited["a1"], cited[checks["attack-1"]["action_ref"]]), (["QA-A"], []))
         self.assertIn("攻擊探針", checks["chain-1"]["expected"])
         # A single candidate whose technique openly differs from the probe is not a match.
         conflict, conflict_checks, _ = self._fake_probe_report(mixed[:1])
         self.assertEqual(conflict["fidelity"]["reproduced"], [])
         self.assertNotIn("action_ref", conflict_checks["attack-1"])
+
+    def test_a_probe_pass_on_a_substitute_is_not_a_reproduction_of_the_original(self):
+        """Re-review E: the probe's check passes on what is deployed; the step is not counted as reproduced."""
+        one = [{"id": "a1", "name": "QA-one", "target_host_ref": "web", "attack_technique": "T1190"}]
+        report, checks, _ = self._fake_probe_report(one, web={
+            "image_hint": "vuln-struts2-s2-045", "component_mode": "real", "substitute_for": "Oracle WebLogic"})
+        self.assertEqual((checks["attack-1"]["status"], checks["attack-1"]["target"]["kind"]), ("PASS", "substitute"))
+        action = checks["action-a1"]
+        self.assertEqual((action["status"], action["result_key"]), ("PARTIAL", "substitute"))
+        self.assertIn("Oracle WebLogic", action["observed"])
+        self.assertNotIn("real target", action["observed"])
+        self.assertEqual((report["fidelity"]["reproduced"], report["fidelity"]["partial"]), ([], ["a1"]))
+        self.assertNotEqual(report["levels"]["full_chain"], "PASS")
+
+    def test_report_records_the_rules_and_the_chain_check_it_was_judged_by(self):
+        """Re-review G: a report says which rules judged it, so an older one is not read as a current PASS."""
+        one = [{"id": "a1", "name": "QA-one", "target_host_ref": "web", "attack_technique": "T1190"}]
+        capped, _, _ = self._fake_probe_report(one)
+        self.assertEqual(capped["criteria_version"], runner.CRITERIA_VERSION)
+        self.assertEqual((capped["chain_validation"]["checked"], capped["chain_validation"]["passes"],
+                          capped["chain_validation"]["job_id"]), (True, False, "j" * 32))
+        untouched, _, _ = self._fake_probe_report([{"id": "a1", "name": "QA", "target_host_ref": "db"}])
+        self.assertEqual(untouched["chain_validation"], {"checked": False})
+
+    def test_reading_a_report_creates_no_database(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(config, "DATA_DIR", Path(temporary)):
+            self.assertIsNone(runner.get_latest_report("runner-test"))
+            self.assertEqual(list(Path(temporary).iterdir()), [])
 
     def test_probe_source_and_substitute_wording_follow_what_ran(self):
         """Review 13."""
@@ -378,7 +417,8 @@ class ValidationRunnerTests(unittest.TestCase):
         self.assertEqual(by_ref["web"]["substitute"], "nginx")
         self.assertIn("Microsoft IIS", by_ref["web"]["difference"])
         # Plain substitute with no original falls back to its component/image hint.
-        self.assertEqual(by_ref["h1"]["real"], "demo-api")
+        # No original is recorded for the plain demo host: it stays unknown, never "demo-api".
+        self.assertNotIn("real", by_ref["h1"])
 
     def test_explicit_mapping_requires_matching_target_host(self):
         # When an action both is named and targets the connection's host, it maps.

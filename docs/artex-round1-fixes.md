@@ -65,3 +65,67 @@ All 20 are applied, with two limits.
   chain".
 - Not done: no run against a live API, a deployment or Proxmox. The Playwright end-to-end suite was not run.
   The task forbids servers that touch Docker or PVE.
+
+---
+
+# Second review (on 8525f8d) — fixes
+
+Review section: "複審 8525f8d" in `docs/artex-round1-review.md`.
+
+## P0 — the same data through neighbouring routes
+
+Every route under `/api/poc` and `/api/validate` now needs an instructor session and sends
+`Cache-Control: no-store` (one shared dependency, `app.auth.require_instructor`, on both routers). Students
+use `/api/student` only; nothing in the student flow calls these routes. The run-status answer no longer
+carries the run log: `logs_tail` holds only the job id, run id, action and status.
+
+Test: `AccessTests.test_every_poc_and_validation_route_refuses_anonymous_callers_and_students` lists every
+mounted PoC and validation route (it fails if a new route is not in the list) and checks anonymous 401, bad
+token 401 and student 403 (assigned), with no quote, output or file location in any answer.
+`test_run_status_carries_no_output_quotes_or_file_locations` covers the status body.
+
+Tests that drive these routes over HTTP use `app.testing.allow_instructor()` for their module.
+
+## P1 — every link resolves to exactly one record, or fails closed
+
+| Item | Fix | Test |
+|---|---|---|
+| A — a result card opened another batch | The trace gives each run its log hash (`log_sha256`). A result card is linked to a trace entry only when its own log hash is the same; times and the step id are not used. Without a match the card shows the runner's report, labelled, a "not this run" notice and a reload, and has no trace button. Chain rows take verdict, host and trace from one read (the trace now carries the chain verdict per step); if the chain answer differs from it, no row is drawn and the page asks to validate again. | `test_a_result_row_is_matched_to_its_trace_by_its_own_log_hash`; browser case `otherbatch` |
+| B — an ambiguous step could still give a file | An ambiguous step has no selected run, for the summary and for the file route. | `test_two_attempts_for_one_action_choose_none` (both attempts refused) |
+| C — a log could contradict itself; the plan chose another service than the trace | The runner seals stages and the ownership flag in the log. A run is `unverifiable` if the host whose ownership was checked is not the snapshot's host, or the row's stages or ownership flag differ from the sealed ones. One resolver (`traceability.choose_service`, `plan_host_id`) for plan, runner and trace: no disabled or unplaced service, no host or service guessed, a stale choice is a conflict and is not re-pointed. | `test_a_log_that_contradicts_itself_or_its_row_is_unverifiable`, `test_the_real_runner_seals_stages_and_ownership_in_the_log`, `test_plan_runner_and_trace_resolve_host_and_service_the_same_way` |
+| D — a probe PASS carried another step's quote | A check has `action_ref` or `action_refs`, never both. The page uses the single step when there is one. A step roll-up lists the probes attributed to it (`supported_by`) apart from connections that only show an open path (`prerequisites`). | `test_a_probe_points_at_the_step_it_matches_not_the_first_listed`; browser check on the probe's dialog |
+| E — a PASS on a substitute counted as the original | The probe's own check keeps its PASS. The step is PARTIAL, is not in `reproduced`, and says the technique was observed on the substitute. An unknown original stays unknown instead of repeating the substitute's name. | `test_a_probe_pass_on_a_substitute_is_not_a_reproduction_of_the_original`, `test_substitutes_name_the_original_software` |
+| F — replay and versions from today's scenario | The replay places results by the host the report recorded for each step, is not drawn for a report with no step record, and says its hosts and lines are today's plan. Its fixed "exploit sent / lateral movement" captions are gone. The version card says it shows today's scenario. The "substitutes changed" note compares host, substitute and original, also when the report listed none. | browser cases |
+| G — an old report still showed a whole-chain PASS | New reports carry `criteria_version` and the chain check they rest on (`chain_validation`: passes, time, job). A stored report without the version is shown as "recorded under earlier rules": a notice, a tag with the recorded value instead of a current verdict, and the stage marker reads its whole chain as not tested until the validation is run again. | `test_report_records_the_rules_and_the_chain_check_it_was_judged_by`; browser case `legacy` |
+
+## P2
+
+- Read-only: before anything is stored, a GET creates no database file (`test_a_cold_read_creates_no_database`,
+  `test_reading_a_report_creates_no_database`).
+- Wording: a chain that did not pass reads "not passed", not "fail"; the chain verdict says "current run
+  batch"; the capped note says a passed chain validation is missing; the runner-report metric says it uses the
+  runner's own report; the dialog heading is "Target", not "Tested on".
+- A step roll-up's reason is worded in the UI language from a recorded key (`result_key`). Its target is
+  called "tested" only when a probe attributed to the step ran.
+- The step's scenario service, from the report's record, is shown in a roll-up's trace.
+- 409 answers: "cannot be shown" and "belongs to another run" are worded apart.
+- `docs/demo-scenario.md` no longer says harmless steps alone give a whole-chain PASS.
+- Still stored text, not UI text: module 8 `expected` and probe `observed`, the planner's reason a step cannot
+  run, and runner failure reasons other than a predecessor block.
+
+## The 8 delete and merge items that were partly done
+
+| # | Now |
+|---:|---|
+| 4 | A row shows only the planner's reason for that step. What each kind of check must show is said once under the table. |
+| 5 | The select-all control is a visible button above the table at every width. |
+| 8 | The "five metrics" self-introduction is removed. |
+| 12 | The table has no "expected" column and keeps a short observation. The full text is in the trace. |
+| 14 | A count jumps to the step rows it counts. The four lists are not back. |
+| 15 | The "difference" column is removed; the shared limit is said once under the table. Each basis is explained once in the card footer as text, readable on touch. |
+| 17 | Plan and run share one line only when host, product, version, chooser and service are all the same. Otherwise each keeps its own limit and chooser. |
+| 19 | "(payload not delivered)" is gone from the ownership label. The dialog has the six stages in an expandable line, so they are readable without the result card. |
+| 20 | The tooltip is removed. The stored text is offered only when it differs from the sentence shown. A supporting check is a link to that check, not a copy of its text. |
+
+Also done: one reload control per dialog, the port shown once (with the service), and the attacker label not
+repeated in the replay.

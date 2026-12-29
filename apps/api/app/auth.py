@@ -44,3 +44,8 @@ def require_user(role: str | None = None) -> Callable[..., dict[str, Any]]:
         return user
 
     return dep
+
+
+# Scenario work (plans, runs, validation reports, traces, evidence) carries source quotes,
+# command output and file locations. It is the instructor's. Students use /api/student only.
+require_instructor = require_user("instructor")

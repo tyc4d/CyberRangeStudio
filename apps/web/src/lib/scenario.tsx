@@ -3,6 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import type { ScenarioIR } from "@contracts";
 import { t } from "../i18n";
 import { api, ApiError, extractIr, toApiError } from "./api";
+import { currentLevels } from "./report";
 
 const KEY = "cr.scenario";
 const readStored = () => { try { return localStorage.getItem(KEY); } catch { return null; } };
@@ -40,7 +41,7 @@ export function ScenarioProvider({ children }: { children: ReactNode }) {
     if (sid !== readStored()) return;
     setRuntime({
       deployState: st.status === "fulfilled" && typeof st.value?.state === "string" ? st.value.state : undefined,
-      levels: rep.status === "fulfilled" && rep.value?.levels ? rep.value.levels : undefined,
+      levels: rep.status === "fulfilled" ? currentLevels(rep.value) : undefined,
     });
   }, []);
 

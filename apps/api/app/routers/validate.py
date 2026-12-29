@@ -1,12 +1,19 @@
 """Module 8: harmless local service, network, dependency, and behavior checks."""
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 
 from app import store
+from app.auth import require_instructor
 from app.iac.generator import PlanError, validate_id
 from app.deploy import manager
 from app.validator import runner
 
-router = APIRouter(prefix="/api/validate", tags=["validate"])
+def _no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+# Instructor only and never cached: a report carries source quotes and saved observations.
+router = APIRouter(prefix="/api/validate", tags=["validate"],
+                   dependencies=[Depends(require_instructor), Depends(_no_store)])
 
 
 def _validate(scenario_id: str) -> str:

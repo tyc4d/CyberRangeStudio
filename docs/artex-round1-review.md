@@ -463,3 +463,522 @@ PY
 ```
 
 </details>
+
+## 複審 8525f8d
+
+**結論　fix first（先修正，再進第二輪）**　審查 `agent/artex-ux` 的 `9d31648..8525f8d`，共 23 檔。對照 [需求簡報](artex-reference-brief.md)、[差距分析](artex-gap-analysis.md) 與 [逐項修正表](artex-round1-fixes.md)。以下行號對應 `8525f8d28b9598b04ff5ed1361e0c2d51640cfde`。後端位置以 `apps/api/app/` 為根，前端以 `apps/web/src/` 為根。括號內的編號對應修正表。
+
+| 複驗重點 | 判定 |
+|---|---|
+| 講師限定與唯讀（01、11） | 兩條新路由的角色檢查通過，GET 不再儲存計畫。**同一份引文及輸出仍可從其他路由讀到**。首次讀取仍會初始化 SQLite。 |
+| 執行、靶標、引文、佐證（02–06、08–10、12–16、18） | 正常換批、變更計畫、錯誤雜湊和舊日誌已改善。結果卡仍能連到另一批，歧義紀錄仍能取檔。報告有歸錯步驟、主機及原產品的反例。 |
+| 整鏈判定（07、17） | **新產生的模組 8 報告通過核心規則複驗**。既有模組 9 的前置、順序、交接及證據規則都生效。舊版 PASS、跨頁時點和說明文字仍有誤導風險。 |
+| 刪併 | 20 項都有改動。下表逐項核對，手機選取、歷史階段與動作證據需補回或澄清。 |
+
+### 系統是否仍能運作
+
+**可啟動、可建置，離線測試全數通過。** 這些測試未涵蓋下列所有跨頁及權限反例。每組計數取最後一輪完整指令的結果，不累計開發檢查案例時的試跑。
+
+| 實際檢查 | 結果 |
+|---|---|
+| `git diff --check 9d31648..8525f8d`、`git rev-parse HEAD`、`git status --short --branch` | 差異檢查通過，審查前工作樹乾淨，分支、提交正確。 |
+| 完整 pytest，使用假回應，僅排除兩項真實 Docker 整合測試 | **1,444 passed，0 failed，8 skipped，2 deselected，160 subtests passed**，126.03 秒。7 項 Docker、1 項 Proxmox 自動跳過。2 個 `jsonschema.RefResolver` 棄用警告。 |
+| `npm run typecheck`（`tsc --noEmit`）、`npm run i18n:check`、Vite 5.4.6 暫存建置 | **3/3 成功**。1,794 鍵、45 來源檔、0 筆檢出的硬編碼，鍵和參數對齊，3 個 `ia.scope.*.hint` 無字面引用。2,183 模組，2.21 秒，主 JS 887.32 kB 超過 500 kB 警告值。 |
+| FastAPI 與 SQLite，`127.0.0.1` 隨機連接埠，暫存 `CR_DATA_DIR` | **35 次 GET**，200 × 23、401 × 2、403 × 4、404 × 1、409 × 5。兩次本機測試均確認執行緒已停止，暫存目錄已清除。以下區分預期和非預期的 200。 |
+| 離線交叉比對 | 模組 8 實際彙總與模組 9 實際驗鏈共 **12 例**，另比對其中 7 例的 PoC 報告。3 組主機／服務映射及 1 組 VM。另檢查封存紀錄矛盾、結果列變動及預設替代品。探測、執行紀錄、交接收據與部署歷程均為合成資料。 |
+| Chromium 攔截全部請求，zh-TW、en 各測 360、390、430、1280 px | **16 次頁面檢查、40 次開啟與 Escape 關閉**，含 PoC 計畫、結果、鏈列與 Report 探針、動作。使用減少動態效果模式，每組驗證切換語言。0 頁面例外，0 次偵測到頁面或對話框水平溢出。錯雜湊回應內容顯示 0/2。現有 `dist` 的 JS、CSS 檔名雜湊和暫存建置相符。 |
+| 邊界 | 瀏覽器回放與本機 API 分開測試。未連線 Docker 或 Proxmox，未使用外部憑證，未部署或執行真實 payload，未跑實機 E2E。未派工、改原始碼或提交。 |
+
+### P0　其他回應仍可讀取講師限定資料（01）
+
+`routers/poc.py:88–122` 的兩條 Trace GET 已各自通過四種身分測試，成功回應均為 `Cache-Control: no-store`。但 `App.tsx:26–38,169–175,207–215` 的講師工作流程限制沒有涵蓋所有回傳相同資料的 API。下表是同一份暫存資料，學生有無指派分開實測。
+
+| GET 路由 | 匿名 | 未指派學生 | 已指派學生 | 講師 | 200 回應實際內容 |
+|---|---:|---:|---:|---:|---|
+| `/api/poc/s1/trace` | 401 | 403 | 403 | 200 | 引文 QA-A、紀錄 |
+| `/api/poc/s1/trace/evidence`，有效識別與雜湊 | 401 | 403 | 403 | 200 | 日誌輸出 QA-OUTPUT |
+| `/api/poc/s1/execute/status` | **200** | **200** | **200** | 200 | QA-A、QA-OUTPUT、佐證相對路徑 |
+| `/api/validate/s1/report` | **200** | **200** | **200** | 200 | QA-A、保存的觀測 |
+| `/api/poc/s1/report` | **200** | **200** | **200** | 200 | 保存的觀測、佐證相對路徑 |
+
+- `routers/poc.py:59–62`、`poc/runner/runner.py:97–107,533–556`。狀態路由把整份日誌序列化後取末 4,000 字元作 `logs_tail`。新增的快照也進了這段。前端輪詢只用工作狀態和階段（`pages/PocPage.tsx:575–591,686–687`）。刪掉輪詢回應中不需要的日誌欄位。
+- `routers/validate.py:18–44`、`validator/runner.py:1109–1113,1148–1155` 直接回報告，現在包含每個動作的原文。`routers/poc.py:79–85`、`poc/chain/report.py:82–117` 還會帶出檢查、路徑和批次資訊。這些路由原有的權限缺口擴大了新增資料的可見範圍。三個相鄰 GET 均未送 `no-store`。應在伺服器共用講師限制，若學生流程需要摘要就明列可回傳欄位，同步核對回完整報告的驗證 POST。回歸測試應涵蓋表中全部身分和回應內容。本輪只讀合成紀錄，未對本機伺服器送出 POST，也沒有證據顯示真實使用者資料已外洩。
+
+### P1　執行與證據仍有錯配
+
+**A　結果卡會開到另一批的 PASS（03、09）。** `pages/PocPage.tsx:194–196,209–231,495–503,515–522,747,810–814` 的 `pocOf` 只比開始及結束時間，追溯按鈕甚至只要有相同動作就顯示。兩語 Chromium 回放都重現下列情形。
+
+- 390 px，A 批結果為 BLOCKED，B 批同動作時間不同。卡片有標「執行器回報」，按進去卻直接顯示 B 批 PASS、QA-B 和 B 的佐證。**即使時間不同也會發生**。讀檔核對的是 B，因此檔案檢查本身能通過。
+- 360 px，刻意令兩批起訖時間相同，A 批退出碼 1、漏洞效果未達，卡片卻直接採用 B 的 PASS。這是合成碰撞，實際時間含微秒。`pages/PocPage.tsx:348–371` 的鏈列也把一份鏈判定和另一次抓到的最新主機合併。頁面內計數無法辨識別的分頁啟動的工作。
+- 先用結果中已有的日誌雜湊對應追溯的唯一日誌，再允許顯示其判定與入口。鏈列也要能核對同批身分。缺少對應時提示重讀，禁止把「最新」當成該筆結果。保留原始執行器狀態及標籤。
+
+**B　未選定執行仍能讀到檔案（03、04）。** `poc/chain/validation.py:40–53,77–80` 的索引保留末筆並另標歧義。`poc/trace.py:54–65,122–131,218–228` 在摘要拒用歧義列，讀檔只查 `sel.runs`。同一工作兩次 a1，摘要為 `ambiguous/BLOCKED`，講師帶第一筆身分得到 409，帶末筆正確身分和雜湊卻取得 **200**。檔案雜湊有效，但沒有唯一獲選的紀錄。讓兩個 GET 共用同一選取結果，兩筆都拒絕讀取。`poc/test_trace.py:312–317` 目前只斷言摘要。
+
+**C　日誌內的靶標可互相矛盾，服務也可能被換掉（02、04、06、12、15）。**
+
+- `poc/runner/runner.py:69–88,97–107,309–321`、`poc/chain/evidence.py:143–179,240–251`、`poc/trace.py:131–159`。刻意封存一筆內部矛盾的測試日誌，所有權記錄為 web，快照卻是 db／原產品 PostgreSQL，服務仍是 web 的 Struts。追溯照樣給出已測、PASS 及已核驗效果。只改結果列的 delivered 也可讓同一日誌顯示未送達，判定降為 PARTIAL。雜湊能檢查檔案，無法保證欄位彼此一致。這是儲存層反例，未證明能由一般 HTTP 操作產生。封存時保留階段與實際服務，讀取時比對已核對的部署主機和快照，矛盾時顯示無法核對。
+- `poc/service.py:68–104,228–244,291–300`、`traceability.py:93–134,154–169`。規劃器產生 `web_01`，Trace 正確找到它，但 `_compose_service_ref` 對 `Web-01` 回傳 `svc-web`。另一例計畫先挑有 CVE 且停用的 `svc-off`，Trace 卻補成另一個啟用的 nginx。未指派主機時，計畫仍挑服務且對應 web，Trace 正確留空。這是計畫與送出前解析的差異，未實際送出請求。應在計畫、執行與追溯共用主機與服務解析，指定服務失效時保留衝突，不得改指另一項。
+
+**D　模組 8 把別的步驟引文掛在 PASS 探針上（08、14）。** `validator/runner.py:105–109,255–267,722–725,886,974–996,1043–1046`、`pages/ReportPage.tsx:90–98,114–120,134–141,159–168`。同主機 a1 是 T1046 並引用 QA-A，a2 是 T1190 且無引用。探針只重現 a2，卻同時回 `action_ref=a2`、`action_refs=[a1,a2]`。前端優先取複數，兩語都說「不屬於其中任何一個」並列出 a1 的 QA-A。這也違反 `packages/contracts/schemas/validation-report.schema.json:50–52` 對互斥欄位的說明。唯一命中時清掉複數，區分共用連線與個別探針，`supported_by` 也要標明間接支援。加入互斥與實際顯示引文的斷言。
+
+**E　替代品 PASS 被寫成原產品實測（06、10、13、15）。** `validator/runner.py:483–508,849–864,1018–1020,1078–1089,1093–1096`、`pages/ReportPage.tsx:108–112,129–132,297–319`。在可執行假探針的映像上設定 `substitute_for`，報告的靶標正確為 `substitute`，差異欄也說無法重現原軟體，動作卻列入「已重現」且寫出 `against the real target`。整鏈仍為 PARTIAL。另在未記錄原產品的 demo 案例，舊回退邏輯使原產品、替代品兩欄都顯示 demo-api。探針觀測應保留並限定於該替代品，原產品未知時留空或明示未知，避免替代品計入原產品重現數。
+
+**F　圖和版本仍取今日情境（10、18）。** `pages/ReportPage.tsx:223–225,257–259,303–321`、`components/AttackReplay.tsx:28–46,64–80,92–100,137–143`、`components/VersionBasis.tsx:25–44`。舊報告 a2 在 web 重現，現在 a2 改指 db，回放在兩語都把 database 標成已重現、web 標成未測試。版本卡也讀今日服務。替代變更警語只比主機清單，舊清單空白或相同主機更換產品都能漏掉。移除徽章、只畫宣告路徑和停止自動循環已生效，但固定的「送出 exploit」「橫向移動」字幕仍不看觀測（`i18n/zh-TW.ts:1289–1293`、`i18n/en.ts:1290–1294`）。請用報告快照呈現狀態，缺歷史拓樸或版本時清楚標示今日計畫，避免疊加舊結果。
+
+### P1　新整鏈判定正確，舊 PASS 仍會被當成新結論（07、17）
+
+**保留這項行為變更。** `validator/runner.py:84–95,1051–1076,1126–1131` 先彙總環境、行為、宣告路徑及每個動作。只有原本會得到 PASS 時，才呼叫既有 `validate_chain`，要求 `passes` 和 `objective_reached` 均為真，異常也不放行。`poc/chain/validation.py:128–166,201–254` 仍核對必要前置、引用、順序、同批交接與證據。既有規則仍區分時間先後與必要依賴。`pages/PocPage.tsx:645–681,759–768` 也沒有把單步比率升格為整鏈通過。
+
+額外驗證使用真的模組 8 彙總、真的模組 9 驗鏈與測試專用驗證器，未替換 `_module9_chain_passes`。12 例中 1 例 PASS、11 例 PARTIAL，其中 9 例觸發上限。
+
+| 情形 | 模組 9 驗鏈 | 模組 8 `full_chain` | 重點 |
+|---|---|---|---|
+| 單步、替代靶標、另有隔離失敗，各 1 例 | 否 | PARTIAL × 3 | 探針 PASS 無法單獨通過。 |
+| 同一探針匹配兩步、兩步僅一項技術匹配 | 否 | PARTIAL × 2 | 已重現清單分別為空及只含 a2，彙總先降級。 |
+| 缺 a1、缺交接收據、順序反轉、效果檔被改、同時間有損壞舊列、最新工作空白 | 否 | PARTIAL × 6 | 缺前置時 a2 為 BLOCKED。缺交接和逆序時兩步各自 PASS，整鏈均未通過。相同時間的損壞列依既有歧義規則保守封鎖。 |
+| 兩步各有探針、明示依賴、正確順序、可核對的產生與消耗收據、同批有效效果檔 | 是 | PASS × 1 | 正向對照。只代表判定程式能接受完整合成證據。 |
+
+**G　舊報告仍宣稱整鏈通過。** `validator/runner.py:38–45` 直接回既存 JSON。`pages/ReportPage.tsx:193–208,262–279`、`lib/scenario.tsx:35–43`、`lib/stages.ts:30–36` 直接讀 `levels`。依初審實際觀測的單探針 PASS 建立無 `steps`、無 `full_chain_capped` 的舊格式回放，兩語均在新的「路徑與整鏈」標題下顯示「通過」，旁邊又說必須通過 PoC 驗鏈。導覽也會把三個 PASS 顯示成三層全過。保留歷史原值，另標舊判準、整鏈未核驗，要求重跑後再使用新標示。新報告應記錄判準版本及採信的工作與核驗時點，讓讀者能找到當次證據。
+
+**跨頁和論文用語。** 依委託提供的海報主張「探針觀測到技術」，`behavior_repro` 或逐探針結果仍能支持這種限定說法。整鏈多一層要求不會否定這項觀測。此樹未找到可直接核對的論文或海報原稿，未查證論文數字。`README.md:24` 的三層分列、`apps/web/e2e/full-flow.spec.ts:319–329` 的無重現情境預期相容。`docs/demo-scenario.md:23–26` 仍說無害步驟依序完成就能整鏈 PASS，應更新。`docs/overnight-report.md:30` 是歷史結果，`docs/round2-report.md:40` 和 `apps/web/e2e/RESULTS.md:18–25` 已記錄過時判準，勿沿用為現況。
+
+### P2　唯讀邊界、判定說明與語系
+
+- **唯讀（11）**　`poc/service.py:161–179,335–346` 的計畫計算已與持久化分開。有資料時，比對 GET 前後所有暫存檔雜湊與預存計畫皆相同，空計畫也未被補寫。冷啟動第一次 Trace 建立 `poc.db`，首次 PoC Report 又建立 `validation.db`。`poc/store.py:22–31,110–139` 甚至可能在讀取時補欄位，`validator/runner.py:22–43` 會建表及索引。若要求檔案系統嚴格唯讀，應在啟動時初始化和遷移，查詢遇缺庫回空。原來 GET 覆寫業務紀錄的問題已修正。
+- **不同判定口徑（07、17）**　`poc/chain/report.py:33–44,65–80` 的即時報告從模組 8 取環境和行為，再合併當前模組 9 結果。缺前置、效果檔損壞或最新批空白時，本次實測 Report 層為 PARTIAL，PoC API 同名欄位為 NOT_TESTED，`pages/PocPage.tsx:759–763` 將未通過統一畫成 FAIL。應註明「報告當時」和「目前批次」，布林否定顯示「未通過」，保留未測與封鎖的理由。新報告不會在後續 PoC 成功時自動更新，須重新驗證。
+- **計數與結論（17）**　`pages/ReportPage.tsx:15–18,255,262–279` 的環境計數已限於啟動檢查，隔離失敗也有顯著提醒。但第三層只數 chain，實際還取決於前兩層及 PoC。`validator/runner.py:909–923,950–955,1051–1076` 的資料庫存活可為 NOT_TESTED，隔離也可為 FAIL，仍會觸發上限。此時 `i18n/zh-TW.ts:1733`、`i18n/en.ts:1734` 卻說各項檢查都通過。只說「缺少通過的 PoC 攻擊鏈驗證」，計數標明只涵蓋路徑與動作。`i18n/zh-TW.ts:1597–1598`、`i18n/en.ts:1598–1599` 的「尚未核對」也會在完成驗鏈後常駐，改為說明此指標採用執行器原始回報。
+- **服務與實測（06、14、15）**　`pages/ReportPage.tsx:101–120,134–141` 只呈現 `check.service`，`validator/runner.py:1084–1091,1112–1113` 只為埠號唯一匹配的檢查填此欄。動作明明能從當時 `steps` 得知服務卻看不到。應顯示快照中的情境服務，另列實際支援檢查的服務。PARTIAL 可能只有連線成功（`validator/runner.py:1032–1038`），不可一律標成已測該動作。`pages/PocPage.tsx:269–303` 的「與計畫相同」也應先比對服務、選用來源和版本。`components/Trace.tsx:53–54` 沒有比較服務和選用來源。已有舊執行而當前換成替代品時，當前計畫的替代限制及選用人也會被省略。
+- **語系與原因（04、13、16）**　檢查名稱、前置封鎖、工作階段、保真度、缺引文 ID、舊 `match_level`、segmentation 與 os_identity 已有對應。`validator/runner.py:69–72,118–141,1021–1035` 仍寫入中英文系統句，`pages/ReportPage.tsx:59–75,124–141` 跳過含中文的轉譯。英語仍會見到「容器狀態為執行中」，繁中仍會見到英文的探針與未執行原因（`poc/service.py:125–135`、`pages/PocPage.tsx:115–120,202–205`）。保留引文與實際輸出原文，系統判斷用鍵和參數。英文 `i18n/en.ts:1644` 的 Tested on 比 `i18n/zh-TW.ts:1643`「測試對象」更像已經執行，和未測列的 Planned target 衝突。`pages/PocPage.tsx:245–248` 把兩種 409 都說成別批，應區分 `unavailable` 與 `stale`。
+- **已確認的改善（02–06、13、16）**　計畫改成 substitute／QA-B，已封存的 original／QA-A 保持不變，`scenario_changed=true`。無快照時 `recorded=null`。有效效果檔重新計算 SHA-256 相符。舊批及錯雜湊回 409 stale，遮蔽狀態不一致或額外日誌回 409 unavailable，竄改效果檔後摘要為 unverifiable、取檔 404。未見伺服器交付雜湊不符的內容。日誌回傳節錄，雜湊針對全檔。`poc/trace.py:82–119` 區分可讀與已核驗。VM 無部署依據時為 unknown，`validator/runner.py:802–810,838–840` 的本機存活檢查來源已修正，`pages/PocPage.tsx:184–205,731–739` 的進行中卡片也只顯示階段。
+
+### P3　20 項刪併逐項核對
+
+沿用初審清單的順序。**12 項已落實，8 項部分完成**。「已」只指該項去重，不代表上述資料正確性已過關。第 5、17、19 項涉及操作或資訊損失，請連同 P1、P2 處理。
+
+| 項 | 位置 | 核對及剩餘處理 |
+|---:|---|---|
+| 1 | `pages/PocPage.tsx:40–45,694,720,753,771,785` | 已。標題只保留 Section 的序號。 |
+| 2 | `pages/PocPage.tsx:691–694,720–728`、`i18n/zh-TW.ts:1507,1542,1549` | 已。拿掉五段導覽複述，保留隔離、自有目標、確認和停止。 |
+| 3 | `pages/PocPage.tsx:708–720,781–785` | 已。無計畫時只留建計畫指引與可用匯出，沒有其餘三張空卡。 |
+| 4 | `pages/PocPage.tsx:88–90,114–120,281–284`、`poc/service.py:115–123,136–158` | 部分。不可執行原因在列內只說一次，但所有可執行項都改用同策略的固定句，設定檢查的個別原因消失。共通判準移至表頭或區段，逐列只留該服務的預期與限制。 |
+| 5 | `pages/PocPage.tsx:100–113,570–573,720–729`、`styles/theme.css:673–674` | 部分。選取、計數、無可執行 PoC 的說明都有。唯一全選框藏在表頭，360／390／430 px 實測都被 `inset(50%)` 裁掉，1280 px 正常。把唯一全選控制移至表格外的可見列，保留逐項勾選及確認。 |
+| 6 | `pages/PocPage.tsx:342–377,744–768` | 已。沒有驗鏈結果就沒有第二份結果卡，前置、交接及逐列入口仍在。 |
+| 7 | `pages/PocPage.tsx:759–764,376–395` | 已。整鏈布林合併，順序與交接另列。 |
+| 8 | `pages/PocPage.tsx:407–415,771–779` | 已。五項分列，舊的固定 caption 已移除。保留計算意義，刪去區段「五項分列」的自我介紹（`i18n/zh-TW.ts:1594`、`i18n/en.ts:1595`）。 |
+| 9 | `pages/PocPage.tsx:785–802`、`i18n/en.ts:1609–1614` | 已。格式提示只留可能回完整套件的提醒。 |
+| 10 | `pages/ReportPage.tsx:229–249` | 已。未部署且無報告時僅一個部署入口。有舊報告時仍提醒時效。 |
+| 11 | `pages/ReportPage.tsx:261–282` | 已。各層只留一組標題、判定與展開明細。上限警告只需補缺少的條件。 |
+| 12 | `pages/ReportPage.tsx:150–173,277–279` | 部分。單類別欄已消失，完整預期和完整觀測仍與視窗重複。表格留短觀測，完整文字留在追溯。 |
+| 13 | `pages/ReportPage.tsx:83–90,114–120,164–167` | 已。新格式動作列不重複名稱，路徑和探針仍有歸因。歸因正確性見 D。 |
+| 14 | `pages/ReportPage.tsx:291–301,277–279` | 部分。四份動作清單變成計數，主機數仍在。計數尚不能篩選動作列。直接跳到同一份明細，勿恢復四份清單。 |
+| 15 | `components/VersionBasis.tsx:18–20,57–68,106–120`、`pages/ReportPage.tsx:259,303–321` | 部分。逐列長說明改 tooltip，報告當時替代清單已回來。但差異欄仍會逐列重述兩個產品名及同一限制。表尾集中共通限制，列內保留個別版本、變更的埠與選用依據，觸控也應能讀到。 |
+| 16 | `components/Trace.tsx:61–79`、`pages/PocPage.tsx:274–291`、`pages/ReportPage.tsx:101–113,124–129` | 已。通用眉題已刪。保留動作名、判定和計畫／執行分區。 |
+| 17 | `components/Trace.tsx:27–54`、`pages/PocPage.tsx:269–304` | 部分。相同靶標可縮成一行，但相同主機與版本不足以合併服務。只有完整記錄一致才能共用一列。當前計畫從原產品改成替代品時，保留各自限制及來源。 |
+| 18 | `pages/PocPage.tsx:289–291,314–320` | 已。未跑或歧義原因一次，無可採用紀錄時不再列空證據。 |
+| 19 | `pages/PocPage.tsx:169–181,225–231,254–255,269–271,295–309,322–331`、`i18n/zh-TW.ts:1693–1695`、`i18n/en.ts:1694–1696` | 部分。效果類別和核驗結果已有不同意義，保留。所有權標籤的「未送達」和下方送達句重複，刪標籤括號。六階段只在本頁剛執行後的卡片可見，重新進頁由計畫開歷史追溯便看不到。缺卡片時讓視窗展開一次可讀的階段。 |
+| 20 | `pages/ReportPage.tsx:65–75,95,128–141,171–172` | 部分。命中翻譯規則就同時有原文提示和展開原文，沒有判斷譯文是否真的不同。刪提示，僅在不同時保留一份可展開紀錄。支援檢查若同文，改連到該檢查。 |
+
+**另見三處可刪併。** `pages/PocPage.tsx:245–248,319–331` 在兩個附件異常時重複同一重讀通知和按鈕，430 px 兩語實見。按檔案保留失敗原因，整批只留一個重讀操作。`pages/ReportPage.tsx:83–86,103–106` 的主機列和服務列都列出相同埠，保留服務的協定與埠，主機只顯示名稱。`components/AttackReplay.tsx:137–138` 在角色名已是 attacker 時又畫一次 attacker，英文實見兩行相同，省略第二行相同文字。
+
+### ARTEX 來源及放行條件
+
+`git diff 9d31648..8525f8d` 未增加相依項、鎖檔、子模組或外來程式目錄。用原附錄相同方法串流比對 [ARTEX 指定提交](https://github.com/BaaRai/ARTEX/tree/5f949de9b40e45f94ffe18f9e902c74b89614d58)，讀取 3,044 個一般檔，選取 2,862 個程式及配置檔。本次新增區塊 24,491 個相異 32 token 片段，**0 個重合**。靜態檢閱未見複製或移植跡象。短片段、改名和改寫仍有可能漏檢。
+
+**放行前**先讓非講師無法從相鄰回應取得講師引文及輸出，讓同一筆結果從卡片、鏈列到附件都能核對執行身分，修正歧義取檔、探針歸因、替代品和歷史報告顯示。保留已通過複驗的模組 9 整鏈門檻，再用上面的反例複驗。圖形頁要等到能可靠辨識哪一次測了哪個目標再接資料。
+
+### 複審指令
+
+從工作樹根目錄執行。完整 pytest、TypeScript／i18n／Vite 指令與本文件初審附錄的前兩段**逐字相同**，包含離線包裝、兩個 `--deselect` 及暫存建置參數。ARTEX 比對沿用初審附錄最後一段，唯一變動是將 `git diff -U0 e452e6a..9d31648 -- apps packages` 換成 `git diff -U0 9d31648..8525f8d -- apps packages`。下列是這次新增的完整驗證指令。
+
+<details>
+<summary>35 次本機 GET、四種身分、冷啟動與預存計畫、換批及檔案檢查</summary>
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONPATH=apps/api:packages/contracts python -B - <<'PY'
+import os, tempfile, socket, threading, time, httpx, uvicorn, collections
+from unittest.mock import patch
+d=tempfile.TemporaryDirectory()
+os.environ.update(CR_DATA_DIR=d.name, HOME=d.name, CR_ALLOWED_CIDRS='127.0.0.1/32')
+from app import config, store, store_auth as auth
+from app.main import app
+from app.poc import store as ps
+from app.poc.chain.test_chain import ArtifactFixture
+from app.poc.runner.payloads import STRUTS_S2045_PROOF_ID as proof
+f=ArtifactFixture()
+f.root,f.logs=config.DATA_DIR,{}
+component='vuln-struts2-s2-045'
+f.ir=store.create(dict(id='s1',actions=[dict(id='a1',name='QA Struts',attack_technique='T1190',
+    target_host_ref='web',evidence_refs=['q1'])],relations=[],evidence=[dict(id='q1',quote='QA-A')],
+    hosts=[dict(id='web')],services=[dict(id='svc',host_ref='web',name='Struts',catalogue_component=component)],
+    environment_plan=dict(hosts=[dict(id='web',role='web',image_hint=component,component_mode='real',
+        networks=['n'],services=[dict(name='http',port=8080,protocol='tcp')])],networks=[dict(id='n',internal=True)])))
+sid=auth.create_user('qa','temporary-only','student')['id']
+student={'Authorization':'Bearer '+auth.create_session(sid)['token']}
+assert not auth.list_assignments(sid)
+import json, hashlib
+from app.traceability import step_snapshot
+from app.validator import runner as v
+from app.validator.test_runner import ValidationRunnerTests
+q=ValidationRunnerTests()
+report=q._fake_probe_report(f.ir['actions'])[0]
+report['scenario_id']='s1'
+q.doCleanups()
+def account(role):
+    i=auth.create_user('qa_'+role,'temporary-only',role)['id']
+    if role=='student': auth.assign(i,'s1')
+    return {'Authorization':'Bearer '+auth.create_session(i)['token']}
+roles={'anon':{},'unassigned':student,'assigned':account('student'),'teacher':account('instructor')}
+def seed(n,kind='ok',same=False):
+    job=str(n)*32
+    if not same: ps.create_job(job,'s1','execute')
+    r=f.run_result('a1',job=job,proof_id=proof)
+    log=f.logs[id(r)]
+    if kind!='legacy': log['snapshot']=step_snapshot(f.ir,'s1','a1','web','svc')
+    log['output']='QA-OUTPUT'
+    if kind=='flag': r['evidence'][0]['redacted']=False
+    f.seal(r)
+    if kind=='flag': r['evidence'][0]['redacted']=True
+    if kind=='extra': r['evidence'].append(old['evidence'][1])
+    ps.save_run('s1',r)
+    ps.set_job_state(job,'done')
+    return r
+def files():
+    return {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in f.root.rglob('*') if p.is_file()}
+sock=socket.socket()
+sock.bind(('127.0.0.1',0))
+srv=uvicorn.Server(uvicorn.Config(app,host='127.0.0.1',log_level='error'))
+th=threading.Thread(target=srv.run,kwargs={'sockets':[sock]},daemon=True)
+th.start()
+t='/api/poc/s1/trace'
+def evidence(r,i=0):
+    return t+'/evidence?action_id=a1&index='+str(i)+'&run_id='+f.logs[id(r)]['context']['run_id']+'&sha256='+r['evidence'][i]['sha256']
+counts=collections.Counter()
+def get(url=t,role='teacher'):
+    r=c.get(url,headers=roles[role])
+    counts[r.status_code]+=1
+    print(url.split('?')[0],role,r.status_code,r.headers.get('cache-control'),[x for x in ('QA-A','QA-OUTPUT','poc-runs/','fake observation') if x in r.text],r.json().get('detail',''))
+    return r.json()
+try:
+    while not srv.started and th.is_alive(): time.sleep(.02)
+    with patch('app.deploy.manager._lifecycle_records',return_value=[dict(action='up',state='running',id=7,details={})]), httpx.Client(base_url='http://127.0.0.1:'+str(sock.getsockname()[1])) as c:
+        before=files()
+        get()
+        print('cold new files',files().keys()-before.keys())
+        before=files()
+        get('/api/poc/s1/report')
+        print('cold report new files',files().keys()-before.keys(),'empty plan',ps.get_plan('s1'))
+        old=seed(1)
+        ps.save_plan('s1',{'scenario_id':'s1','generated_at':'QA','items':[]})
+        with v._db() as db:
+            db.execute('INSERT INTO validation_reports(scenario_id,run_at,report_json) VALUES(?,?,?)',
+                ('s1','QA',json.dumps(report)))
+        before=files()
+        for role in roles:
+            get(t,role)
+            get(evidence(old,1),role)
+            get('/api/poc/s1/execute/status',role)
+            get('/api/validate/s1/report',role)
+            get('/api/poc/s1/report',role)
+        print('read-only',files()==before,ps.get_plan('s1'))
+        assert hashlib.sha256(get(evidence(old))['text'].encode()).hexdigest()==old['evidence'][0]['sha256']
+        get(evidence(old)[:-64]+'0'*64)
+        f.ir['environment_plan']['hosts'][0].update(image_hint='demo-api',component_mode='substitute',substitute_for='Struts')
+        f.ir['evidence'][0]['quote']='QA-B'
+        f.ir=store.update('s1',f.ir,bump_version=True)
+        s=get()['steps'][0]
+        print('changed',s['poc']['scenario_changed'],[(x['target']['kind'],x['quotes'][0]['quote']) for x in (s['planned'],s['poc']['recorded'])])
+        second=seed(2)
+        get(evidence(old))
+        third=seed(2,same=True)
+        print('two attempts',get()['steps'][0]['poc'])
+        get(evidence(second))
+        get(evidence(third))
+        get(evidence(seed(3,'flag')))
+        get(evidence(seed(4,'extra'),2))
+        print('legacy',seed(5,'legacy')['status'],get()['steps'][0]['poc']['recorded'])
+        r=seed(6)
+        (f.root/r['evidence'][0]['path']).write_bytes(b'changed')
+        print('tampered',get()['steps'][0]['poc'])
+        get(evidence(r))
+        before=files()
+        get('/api/poc/s1/report')
+        print('warm report changed files',set(files().items())-set(before.items()),ps.get_plan('s1'))
+finally:
+    srv.should_exit=True
+    th.join(5)
+    print('stopped',not th.is_alive(),counts)
+    d.cleanup()
+PY
+```
+
+</details>
+
+<details>
+<summary>12 組模組 8 和模組 9 對照，使用假探針和測試專用收據</summary>
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONPATH=apps/api:packages/contracts python -B - <<'PY'
+from copy import deepcopy
+import os,tempfile
+from unittest.mock import patch
+d=tempfile.TemporaryDirectory()
+os.environ.update(CR_DATA_DIR=d.name,HOME=d.name)
+from app.validator.test_runner import IR, runner as v, _compose_ps_result
+from app.poc.chain.validation import validate_chain
+from app.poc import trace
+def fake(ir):
+    with patch.object(v.store,'get',return_value=ir), patch.object(v,'get_generated',return_value={}), \
+         patch.object(v.manager,'compose_ps_result',return_value=_compose_ps_result()), \
+         patch.object(v.manager,'vulnerable_hosts',return_value=[]), \
+         patch.object(v.manager,'probe_in_service',return_value=dict(returncode=0,stdout='CONNECTED')), \
+         patch.object(v.manager,'exec_in_service',return_value=dict(returncode=0,stdout='python-runtime-ok accepting connections 16.16')) as ex, \
+         patch.object(v,'_attack_isolation_ok',return_value=(True,'QA fake')), \
+         patch.object(v,'_ATTACK_PROBES',{'vuln-struts2-s2-045':lambda *a:('PASS','QA','fake observation',True)}):
+        r=v.run(ir['id'])
+        ch=validate_chain(ir['id'],ir,service.build_plan(ir['id'],ir),ps.get_runs(ir['id']))
+        print(case, 'm9',ch['passes'],ch['per_action'],'m8',r['levels'],r['full_chain_capped'],r['fidelity']['reproduced'])
+        print([(c['id'],c['status'],c.get('action_ref'),c.get('action_refs')) for c in r['checks'] if c['id'].startswith('attack') or c['status']!='PASS'])
+        return r
+from app.poc.chain.test_chain import ArtifactFixture
+from app.poc import service, store as ps
+f=ArtifactFixture()
+f.setUp()
+ir=deepcopy(IR)
+ir.update(id='s1',hosts=[dict(id='web',role='web')],services=[dict(id='svc',name='Struts',
+    host_ref='web',catalogue_component='vuln-struts2-s2-045',cve=['CVE-2017-5638'])],evidence=f.ir['evidence'])
+p=ir['environment_plan']
+p.pop('verify_blocked')
+p['hosts'][1].update(image_hint='vuln-struts2-s2-045',component_mode='real')
+ir['actions']=[dict(id='a1',name='QA-one',target_host_ref='web',attack_technique='T1190')]
+case='stand-in'
+p['hosts'][1].update(substitute_for='QA proprietary product',substitute_basis='user_chosen')
+r=fake(ir)
+print('subs',r['fidelity']['substitutes_used'])
+for c in r['checks']:
+    if c['id'] in ('action-a1','attack-1'):
+        print(c['id'],c['status'],c['target'],c['observed'])
+p['hosts'][1].pop('substitute_for')
+p['hosts'][1].pop('substitute_basis')
+case='segmentation'
+p['verify_blocked']=deepcopy(IR['environment_plan']['verify_blocked'])
+with patch.object(v,'_probe_blocked_all_addresses',return_value=('FAIL','QA segmentation failure')):
+    fake(ir)
+p.pop('verify_blocked')
+case='one'
+fake(ir)
+ir['actions'].append(dict(id='a2',name='QA-two',target_host_ref='web',attack_technique='T1190'))
+ir['relations']=f.ir['relations']
+f.ir=ir
+p['connections'][0]['reason']='a1 a2'
+case='shared'
+fake(ir)
+case='mixed'
+ir['actions'][0]['attack_technique']='T1046'
+fake(ir)
+ir['actions'][0]['attack_technique']='T1190'
+p['connections'][0]['reason']='a1'
+p['connections'].append(dict(p['connections'][0],reason='a2',from_host='db'))
+print('plan',[(i['strategy'],i['required_predecessors']) for i in service.build_plan('s1',ir)['items']])
+for n,case in enumerate(['missing','no receipt','reverse','pass','changed effect','pass after same-time damage','empty'],1):
+    job=str(n)*32
+    ps.create_job(job,'s1','execute')
+    a=f.run_result('a1',job=job,start=20 if case=='reverse' else 0)
+    b=f.run_result('a2',job=job)
+    if case!='no receipt': f.state_pair(a,b)
+    if case=='changed effect': (f.root/a['evidence'][0]['path']).write_bytes(b'changed')
+    if case not in ('missing','empty'): ps.save_run('s1',a)
+    if case!='empty': ps.save_run('s1',b)
+    ps.set_job_state(job,'done')
+    result=fake(ir)
+    print('M9 report level',service.report('s1')['levels']['full_chain'])
+f.doCleanups()
+PY
+```
+
+</details>
+
+<details>
+<summary>計畫、Trace、送出前主機與服務解析</summary>
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONPATH=apps/api:packages/contracts python -B - <<'PY'
+import tempfile,os
+tmp=tempfile.TemporaryDirectory()
+os.environ.update(CR_DATA_DIR=tmp.name,HOME=tmp.name)
+from app import store
+from app.planner.topology import build_environment_plan
+from app.poc import trace, service
+from app.traceability import plan_targets
+from app.validator.runner import _host_ref_eq
+for key,hid in enumerate(['Web-01','web','web']):
+    ir=dict(id='qa'+str(key),hosts=[dict(id=hid,role='server')],relations=[],
+            services=[dict(id='svc-web',name='nginx',host_ref=hid,catalogue_component='oss-nginx',port=80)],
+            actions=[dict(id='a1',name='Read nginx',target_host_ref=hid)])
+    if key==1:
+        ir['services'].append(dict(id='svc-off',name='disabled',host_ref=hid,cve=['QA'],lab_enabled=False))
+    if key==2: ir['actions'][0].pop('target_host_ref')
+    p=ir['environment_plan']=build_environment_plan(ir)
+    store.create(ir)
+    s=trace.build_trace(ir['id'])['steps'][0]
+    item=service.build_plan(ir['id'],ir)['items'][0]
+    print(hid,[h['id'] for h in p['hosts']],item.get('service_ref'),service._compose_service_ref(ir,item),s['planned'])
+    if not key:
+        p['hosts'].append(dict(id='other'))
+        print('multi',service._compose_service_ref(ir,item),s['planned']['host_ref'])
+from app.iac.generator import inspect_plan
+p=dict(hosts=[dict(id='guest',role='server',runtime='vm',networks=['int'],substitute_for='QA')],networks=[dict(id='int',internal=True)])
+print(inspect_plan(p,'qa')[1]['components'],plan_targets({'environment_plan':p},'qa'))
+PY
+```
+
+</details>
+
+<details>
+<summary>封存資料的一致性與替代品說明</summary>
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONPATH=apps/api:packages/contracts python -B - <<'PY'
+from copy import deepcopy
+import os,tempfile
+from unittest.mock import patch
+d=tempfile.TemporaryDirectory()
+os.environ.update(CR_DATA_DIR=d.name,HOME=d.name)
+from app.poc.test_trace import TraceTests, trace
+from app.traceability import step_snapshot
+from app.poc.chain.evidence import execution_log
+f=TraceTests()
+f.setUp()
+r=f.run_in(f.job())
+log=f.logs[id(r)]
+log['snapshot']=step_snapshot(f.ir,'s1','a1','db','svc-web')
+f.seal(r)
+p=f.step()['poc']
+print('ownership vs recorded',execution_log(r)['ownership']['service_ref'],p['recorded'],p['tested'],p['status'])
+print('verified',[(i['kind'],i['verified']) for i in p['evidence']])
+r['stages']['delivered']=False
+print('same sealed log, changed row',bool(execution_log(r)),f.step()['poc']['tested'],f.step()['poc']['status'])
+f.doCleanups()
+from app.validator.test_runner import ValidationRunnerTests
+v=ValidationRunnerTests()
+r=v._run_report()
+for c in r['checks']:
+    if c['id'] in ['service-up-web','service-up-attacker','action-a1','attack-1']:
+        print(c['id'],c.get('target'),c.get('service'),c['expected'],c['observed'])
+print('substitutes',r['fidelity']['substitutes_used'])
+v.doCleanups()
+PY
+```
+
+</details>
+
+<details>
+<summary>Chromium 合成兩批結果、舊格式報告、引文歸因、手機版全選及錯配回應</summary>
+
+```bash
+cd apps/web
+export PATH="$HOME/.nvm/versions/node/v22.23.3/bin:$PATH"
+node <<'JS'
+const {chromium}=require('playwright'),{execFileSync}=require('node:child_process')
+const user={username:'QA',role:'instructor',id:1}
+const {ir,plan,trace,oldRun,sameTime,later,latest,report,legacy,chain,ev}=JSON.parse(execFileSync(process.env.HOME+'/cr-project/.venv/bin/python',['-B','-c',`
+import os,tempfile,json
+tmp=tempfile.TemporaryDirectory()
+os.environ['CR_DATA_DIR']=tmp.name
+from app.validator.test_runner import ValidationRunnerTests
+from app.poc.test_trace import TraceTests, trace, JOB_A, JOB_B
+v=ValidationRunnerTests()
+acts=[dict(id='a1',name='QA-discovery',attack_technique='T1046',target_host_ref='web',evidence_refs=['q1']),
+      dict(id='a2',name='QA-effect',attack_technique='T1190',target_host_ref='web')]
+r=v._fake_probe_report(acts,reason='a1 a2')[0]
+legacy=v._fake_probe_report(acts[1:],reason='a2')[0]
+assert legacy.pop('full_chain_capped')
+legacy.pop('steps')
+legacy['levels']['full_chain']='PASS'
+legacy['scenario_id']=r['scenario_id']='s1'
+f=TraceTests()
+f.setUp()
+f.ir.update(id='s1',name='QA')
+old=f.run_in(f.job(JOB_A),status='BLOCKED')
+f.ir['evidence'][0]['quote']='QA-B'
+new=f.run_in(f.job(JOB_B))
+late=f.run_result('a1',status='BLOCKED',job=JOB_A,start=20)
+s=f.step()['poc']
+print(json.dumps(dict(ir=f.ir,plan=f.plan,trace=trace.build_trace('s1'),oldRun=old,sameTime=new,
+    later=late,latest=s,report=r,legacy=legacy,chain=f.validate([new]),ev=[f.read(s,i) for i in (0,1)])))
+f.doCleanups()
+v.doCleanups()
+`],{env:{PATH:'/usr/bin:/bin',PYTHONPATH:'../api:../../packages/contracts'}}))
+;(async()=>{
+const browser=await chromium.launch({headless:true})
+try {
+let views=0,dialogs=0,errors=0,overflow=0,wrong=0
+for (const lang of ['zh-TW','en']) for(const width of [360,390,430,1280]){
+ const p=await browser.newPage({viewport:{width,height:850},reducedMotion:'reduce'})
+ p.setDefaultTimeout(4000)
+ p.on('pageerror',err=>{console.log(err.message);errors++})
+ p.on('dialog',d=>d.accept())
+ await p.addInitScript(({lang,user})=>Object.assign(localStorage,{'cr.locale':lang,'cr.auth.user':JSON.stringify(user),'cr.auth.token':'qa','cr.scenario':'s1'}),{lang,user})
+ await p.route('**/*',route=>{
+  const path=new URL(route.request().url()).pathname
+  if(path.startsWith('/api/')){
+   if(path.endsWith('/trace/evidence')){
+    const i=Number(new URL(route.request().url()).searchParams.get('index'))
+    if(width===430 && i===1) return route.fulfill({status:409,json:{detail:{code:'unavailable',message:'QA'}}})
+    const data=width===430 ? {...ev[i],sha256:'b'.repeat(64),text:'QA-OTHER-JOB'} : ev[i]
+    return route.fulfill({json:data})
+   }
+   const data={'/api/auth/me':user,'/api/scenario/s1':ir,'/api/deploy/s1/status':{state:'running'},'/api/validate/s1/report':width===1280?legacy:report,
+    '/api/poc/s1/plan':plan,'/api/poc/s1/execute':[width===360?oldRun:width===390?later:sameTime],'/api/poc/s1/chain':chain,'/api/poc/s1/trace':trace}
+   return route.fulfill({json:data[path]||{}})
+  }
+  return route.fulfill({path:path.startsWith('/assets/')?'dist'+path:'dist/index.html'})
+ })
+ const open=p.getByTestId('trace-open'),dlg=p.getByTestId('trace-dialog')
+ async function inspect(btn,label){
+  await btn.click()
+  await dlg.waitFor()
+  if(label==='result'){
+   if(width===430) await dlg.getByRole('button').nth(2).waitFor()
+   else await dlg.getByTestId('trace-evidence-text').nth(1).waitFor()
+   if((await dlg.innerText()).includes('QA-OTHER-JOB')) wrong++
+   if(lang==='en') console.log(width,'card',await p.getByTestId('poc-result').innerText(),'dialog', (await dlg.innerText()).split('\n').filter(x=>/QA-|pass|block|different run/i.test(x)))
+  }
+  dialogs++
+  const ov=await p.evaluate(()=>[...document.querySelectorAll('html, main, .page,dialog,.trace-body')].filter(e=>e.scrollWidth>e.clientWidth+1).map(e=>e.tagName+':'+(e.scrollWidth-e.clientWidth)))
+  if(ov.length) {overflow++;console.log(lang,width,label,ov)}
+  if(width===360 && label==='probe')console.log(lang,label,(await dlg.innerText()).replace(/\s+/g,' '))
+  await p.keyboard.press('Escape')
+  await dlg.waitFor({state:'detached'})
+ }
+ await p.goto('http://127.0.0.1/poc')
+ await p.locator('.page button.primary').first().click()
+ await inspect(open.nth(1),'plan')
+ if(lang==='en') console.log(width,'select all clipped',await p.locator('.page thead').first().evaluate(el=>getComputedStyle(el).clipPath))
+ await p.locator('.page button.primary:not(:disabled)').first().click()
+ await inspect(p.getByTestId('poc-result').getByTestId('trace-open'),'result')
+ if(await p.getByTestId('chain-row').count()) throw Error('premature row')
+ await p.locator('.page > .card.flush').nth(2).locator('button.primary').click()
+ await inspect(p.getByTestId('chain-row').nth(1).getByTestId('trace-open'),'chain')
+ views++
+ await p.goto('http://127.0.0.1/report')
+ const level=p.getByTestId('level-behavior_repro'),full=p.getByTestId('level-full_chain')
+ await level.locator('summary').click()
+ if(width===1280){
+   console.log('legacy',lang,await full.innerText())
+   await full.locator('summary').click()
+ }
+ if(width===360)console.log(lang,'replay',await p.locator('.ar-node').allTextContents())
+ await inspect(level.getByTestId('trace-open').first(),'probe')
+ await inspect(full.getByTestId('trace-open').last(),'action')
+ await p.locator('button.lang-switch:visible').first().click()
+ await p.waitForFunction(l=>document.documentElement.lang!==l,lang)
+ views++
+ await p.close()
+}
+console.log({views,dialogs,overflow,errors,wrong})
+}finally{await browser.close()}
+})().catch(e=>{console.error(e);process.exitCode=1})
+JS
+```
+
+</details>

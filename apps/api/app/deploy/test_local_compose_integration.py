@@ -586,3 +586,14 @@ class CapacityPreflightTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["deployment_record"]["state"], "rejected")
         self.assertEqual(calls, [])
+
+
+def setup_module(module):
+    # The validation routes are instructor only.
+    from app.testing import allow_instructor
+    allow_instructor()
+
+
+def teardown_module(module):
+    from app.testing import restore_instructor
+    restore_instructor()

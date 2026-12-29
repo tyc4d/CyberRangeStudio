@@ -49,10 +49,14 @@
           "kind": { "type": "string", "description": "what the check is, so a reader can name it from host_ref, source_host_ref and port: service_up, os_identity, isolation_gate, dependency, version, connectivity, liveness, attack, path, segmentation, action" },
           "action_refs": { "type": "array", "items": { "type": "string" }, "description": "every Scenario IR action that shares this check; present only when more than one. Then action_ref is absent." },
           "service": { "type": "object", "description": "plan service on the port the check used", "properties": { "name": { "type": "string" }, "port": { "type": "integer" }, "protocol": { "type": "string" } } },
-          "supported_by": { "type": "array", "items": { "type": "string" }, "description": "ids of the checks an action roll-up rests on" }
+          "supported_by": { "type": "array", "items": { "type": "string" }, "description": "ids of the attack-probe checks attributed to this action: what its roll-up rests on" },
+          "prerequisites": { "type": "array", "items": { "type": "string" }, "description": "ids of connection checks that only show the path to the action's host was open" },
+          "result_key": { "type": "string", "description": "why an action roll-up has its status: reproduced, substitute, shared, indirect, failed, prerequisite, none, not_deployed" }
         }
       }
     },
+    "criteria_version": { "type": "integer", "description": "Rules the levels were judged by. 2: full_chain needs module 9's chain validation. Absent: an older report judged by earlier rules; its full_chain is not a current verdict." },
+    "chain_validation": { "type": "object", "description": "The module 9 chain check full_chain rests on, when one was needed.", "required": ["checked"], "properties": { "checked": { "type": "boolean" }, "passes": { "type": "boolean" }, "checked_at": { "type": "string" }, "job_id": { "type": "string" } } },
     "full_chain_capped": { "type": "boolean", "description": "true: module 8 alone would say PASS, but module 9's chain validation (required predecessors, hand-over, evidence) did not pass, so full_chain is PARTIAL." },
     "steps": {
       "type": "array",

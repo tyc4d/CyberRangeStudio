@@ -39,6 +39,24 @@ def _load(scenario_id: str) -> dict[str, Any]:
     return ir
 
 
+def _consistent(run: dict[str, Any], log: dict[str, Any]) -> bool:
+    """A hash proves the file is unchanged, not that its fields agree. Check that they do.
+
+    The host whose ownership was verified must be the host the snapshot names, and the
+    stages and ownership flag sealed in the log must be the ones the result row carries.
+    """
+    ownership, snapshot = log.get("ownership"), log.get("snapshot")
+    if (isinstance(ownership, dict) and isinstance(snapshot, dict) and snapshot.get("host_ref") is not None
+            and ownership.get("service_ref") != snapshot.get("host_ref")):
+        return False
+    if isinstance(log.get("stages"), dict) and log["stages"] != run.get("stages"):
+        return False
+    if "target_ownership_verified" in log and log["target_ownership_verified"] is not None \
+            and log["target_ownership_verified"] != run.get("target_ownership_verified"):
+        return False
+    return True
+
+
 class _Selection:
     """The current job's run per action, read once from one IR."""
 
@@ -56,10 +74,14 @@ class _Selection:
         self.runs: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
         refused: set[str] = set()
         for action_id, run in selected.items():
+            if str(action_id) in self.ambiguous:
+                continue  # more than one attempt: no row is the selected one, for the summary or for a file
             log = execution_log(run)
-            # A stored row is used only when its own hashed log names this scenario and this action.
+            # A stored row is used only when its own hashed log names this scenario and this action,
+            # and the log does not contradict itself or the row.
             if (log and log["context"].get("scenario_id") == scenario_id and log.get("action_id") == action_id
-                    and (self.job is None or log["context"].get("job_id") == self.job["id"])):
+                    and (self.job is None or log["context"].get("job_id") == self.job["id"])
+                    and _consistent(run, log)):
                 self.runs[str(action_id)] = (run, log)
             else:
                 refused.add(str(action_id))
@@ -137,6 +159,10 @@ def _poc(sel: _Selection, action_id: str) -> dict[str, Any] | None:
         "reported_status": run.get("status"),
         "run_id": context["run_id"],
         "job_id": context["job_id"],
+        # Hash of this run's own log file. A result row that carries the same hash IS this run.
+        "log_sha256": next((e.get("sha256") for e in run.get("evidence") or []
+                            if isinstance(e, dict) and e.get("kind") == "log"
+                            and e.get("path") == run.get("logs_path")), None),
         # Three separate facts: ownership was checked, the payload reached the target, the step passed.
         "ownership": _ownership(run, log),
         "tested": stages.get("delivered") is True,
@@ -188,6 +214,8 @@ def build_trace(scenario_id: str) -> dict[str, Any]:
             "planned": step_snapshot(ir, scenario_id, action_id, None, item.get("service_ref")),
             "strategy": item.get("strategy"),
             "required_predecessors": list(item.get("required_predecessors") or []),
+            # The chain's verdict for this step in the same job the run below belongs to.
+            "status": sel.statuses.get(action_id, "NOT_TESTED"),
             "poc": _poc(sel, action_id),
         }
         host_ref = action.get("target_host_ref")

@@ -2,11 +2,12 @@ import { useEffect, useMemo, useState } from "react";
 import type { EnvHost, ScenarioIR, ValidationReport } from "@contracts";
 import { t } from "../i18n";
 
-/* A replay of the validation result across the planned topology. Each host takes the state its
- * targeting actions earned in the report (reproduced / partial / failed / not-tested); a host no
- * action targets is "not tested". Lines are the plan's declared connections, never a guess from
- * where a node sits. It plays once: nothing here loops, and nothing here is evidence. The
- * evidence is in each check's trace. */
+/* The validation result drawn on the planned topology. A host's state is what the steps aimed at
+ * it earned IN THE REPORT, by the host the report recorded for each step when it ran; today's
+ * scenario is not used to place an old result. A host no recorded step targets is "not tested".
+ * Hosts and lines are today's plan (the report keeps no topology), and the card says so. A report
+ * with no step record is not drawn. It plays once, nothing loops, and nothing here is evidence:
+ * the evidence is in each check's trace. */
 
 type State = "reproduced" | "partial" | "failed" | "not_tested";
 const STATE_VAR: Record<State, string> = {
@@ -29,9 +30,10 @@ function buildModel(ir: ScenarioIR, report: ValidationReport) {
   const plan = (ir as { environment_plan?: { hosts?: EnvHost[]; connections?: { from_host: string; to_host: string }[] } }).environment_plan;
   const hosts = plan?.hosts ?? [];
   if (hosts.length === 0) return null;
-  const actions = ir.actions ?? [];
   const f = report.fidelity;
-  if (!f) return null;
+  // Which host each step was aimed at when the report was made. Without that record nothing is drawn.
+  const recorded = report.steps;
+  if (!f || !recorded) return null;
   const bucket = (id: string): State | null =>
     f.reproduced?.includes(id) ? "reproduced"
     : f.partial?.includes(id) ? "partial"
@@ -40,8 +42,7 @@ function buildModel(ir: ScenarioIR, report: ValidationReport) {
   // Strongest evidence a host's own actions earned; a host with no action and no deployment is "not_tested".
   const RANK: State[] = ["reproduced", "partial", "failed", "not_tested"];
   const hostState = (hid: string): State => {
-    const mine = actions.filter((a) => (a as { target_host_ref?: string }).target_host_ref === hid)
-      .map((a) => bucket(a.id)).filter(Boolean) as State[];
+    const mine = recorded.filter((s) => s.host_ref === hid).map((s) => bucket(s.action_id)).filter(Boolean) as State[];
     for (const s of RANK) if (mine.includes(s)) return s;
     return "not_tested";
   };
@@ -76,8 +77,6 @@ function buildModel(ir: ScenarioIR, report: ValidationReport) {
   });
   return { nodes, edges, primary, W };
 }
-
-const PHASES = ["rp.ar.p.recon", "rp.ar.p.exploit", "rp.ar.p.result", "rp.ar.p.pivot", "rp.ar.p.untested"];
 
 export function AttackReplay({ ir, report }: { ir: ScenarioIR; report: ValidationReport }) {
   const model = useMemo(() => buildModel(ir, report), [ir, report]);
@@ -135,12 +134,13 @@ export function AttackReplay({ ir, report }: { ir: ScenarioIR; report: Validatio
                 <rect className="ar-box" width={w} height={h} rx="9" />
                 <circle className="ar-dot" cx="16" cy={h / 2} r="4" />
                 <text className="ar-role" x="30" y={h / 2 - 2}>{n.role.length > 24 ? n.role.slice(0, 23) + "…" : n.role}</text>
-                <text className="ar-sub" x="30" y={h / 2 + 13}>{n.attacker ? t("rp.ar.attacker") : revealed ? t(STATE_LABEL[n.state] as Parameters<typeof t>[0]) : t("rp.ar.waiting")}</text>
+                {/* A role that already says "attacker" is not labelled a second time. */}
+                <text className="ar-sub" x="30" y={h / 2 + 13}>{n.attacker ? (/attacker/i.test(n.role) ? "" : t("rp.ar.attacker")) : revealed ? t(STATE_LABEL[n.state] as Parameters<typeof t>[0]) : t("rp.ar.waiting")}</text>
               </g>
             );
           })}
         </svg>
-        <div className="ar-cap"><span className="ar-cap-dot" />{t(PHASES[phase] as Parameters<typeof t>[0])}</div>
+        <div className="ar-cap">{t("rp.ar.note")}</div>
       </div>
       <div className="ar-legend">
         {(["reproduced", "partial", "failed", "not_tested"] as State[]).map((s) => (

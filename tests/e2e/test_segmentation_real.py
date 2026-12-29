@@ -161,3 +161,14 @@ def test_multihomed_target_is_not_falsely_segmented():
     blocked = _find(report["checks"], "pivot:8080")
     # Reachable on outer -> must be FAIL, never a false segmentation PASS.
     assert blocked["status"] == "FAIL", blocked["observed"]
+
+
+def setup_module(module):
+    # The validation routes are instructor only.
+    from app.testing import allow_instructor
+    allow_instructor()
+
+
+def teardown_module(module):
+    from app.testing import restore_instructor
+    restore_instructor()

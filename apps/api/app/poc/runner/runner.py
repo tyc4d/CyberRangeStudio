@@ -97,6 +97,8 @@ def _record_result(request: ExecutionRequest, result: ExecutionResult, context: 
     snapshot = context.pop("snapshot", None)
     log = {"action_id": result.action_id, "status": result.status,
            "snapshot": snapshot, "blocked_by": blocked_by, "unmet_predecessors": unmet,
+           # Sealed with the log, so a result row cannot later claim other stages or another owner.
+           "stages": asdict(result.stages), "target_ownership_verified": result.target_ownership_verified,
            "started_at": result.started_at, "ended_at": result.ended_at,
            "payload_sha256": result.payload_sha256, "proof_id": request.proof_id,
            "context": context, "ownership": ownership,
@@ -499,6 +501,9 @@ def execution_status(scenario_id: str) -> dict[str, Any]:
     selected_job_state always names the selected job's actual persisted state.
     A cancel flag is only a request: that job stays active until its state changes.
     """
+    if not poc_store.exists():
+        return {"job_id": None, "job_state": "idle", "selected_job_state": "idle",
+                "jobs": [], "active_jobs": [], "per_action": [], "logs_tail": ""}
     db = poc_store._conn()
     try:
         # Keep selected job, active jobs and result rows in one database snapshot.
@@ -548,8 +553,11 @@ def execution_status(scenario_id: str) -> dict[str, Any]:
     current_id = detail.get("current_action_id")
     if current_id and not any(item.get("action_id") == current_id for item in per_action):
         per_action.append({"action_id": current_id, "stages": detail.get("stages") or asdict(ExecStages())})
-    logs_tail = (_redact(json.dumps(latest_log, ensure_ascii=False, sort_keys=True)[-4000:])
-                 if latest_log is not None else "")
+    # Polling needs only which job and run this is. The log's output, target record and
+    # evidence locations are read through the trace, by the run that owns them.
+    logs_tail = (json.dumps({"action_id": latest_log.get("action_id"), "status": latest_log.get("status"),
+                             "context": {key: latest_log["context"].get(key) for key in ("job_id", "run_id")}},
+                            sort_keys=True) if latest_log is not None else "")
     job_state = ("running" if any(entry["state"] == "running" for entry in active_jobs)
                  else "pending" if active_jobs else job["state"])
     return {"job_id": job["id"], "selected_job_state": job["state"], "job_state": job_state,
