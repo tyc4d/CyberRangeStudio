@@ -102,6 +102,28 @@ def complete(
     raise LLMError(f"LLM call failed after retries: {type(last_err).__name__}: {last_err}")
 
 
+def _unsupported_param(err: Exception, name: str) -> bool:
+    """True when the provider rejected the request specifically because optional param
+    `name` is not supported for this model (temperature on reasoning models, reasoning on
+    non-reasoning models like gpt-4.1-mini)."""
+    msg = str(err).lower()
+    return name in msg and ("unsupported" in msg or "not supported" in msg)
+
+
+def _responses_create(client, kwargs: dict[str, Any]):
+    """Create a Responses call, dropping any OPTIONAL param the model rejects (one per retry)
+    so the same code path works across model families without a hardcoded capability list."""
+    for _ in range(3):
+        try:
+            return client.responses.create(**kwargs)
+        except Exception as e:
+            dropped = next((p for p in ("reasoning", "temperature") if p in kwargs and _unsupported_param(e, p)), None)
+            if not dropped:
+                raise
+            kwargs.pop(dropped, None)
+    return client.responses.create(**kwargs)
+
+
 def _call_openai(model, messages, max_out, response_format, temperature):
     client = _client()
     # Prefer Responses API; fall back to Chat Completions for older models.
@@ -115,7 +137,9 @@ def _call_openai(model, messages, max_out, response_format, temperature):
             kwargs["text"] = {"format": {"type": "json_object"}}
         if temperature is not None:
             kwargs["temperature"] = temperature
-        r = client.responses.create(**kwargs)
+        if config.REASONING_EFFORT:
+            kwargs["reasoning"] = {"effort": config.REASONING_EFFORT}
+        r = _responses_create(client, kwargs)
         text = getattr(r, "output_text", "") or ""
         u = getattr(r, "usage", None)
         usage = {
@@ -131,7 +155,13 @@ def _call_openai(model, messages, max_out, response_format, temperature):
         kwargs["response_format"] = response_format
     if temperature is not None:
         kwargs["temperature"] = temperature
-    r = client.chat.completions.create(**kwargs)
+    try:
+        r = client.chat.completions.create(**kwargs)
+    except Exception as e:  # same temperature-unsupported guard for the chat path
+        if temperature is None or not _unsupported_param(e, "temperature"):
+            raise
+        kwargs.pop("temperature", None)
+        r = client.chat.completions.create(**kwargs)
     text = r.choices[0].message.content or ""
     u = r.usage
     usage = {"input_tokens": getattr(u, "prompt_tokens", 0), "output_tokens": getattr(u, "completion_tokens", 0)}

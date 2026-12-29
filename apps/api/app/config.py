@@ -46,6 +46,12 @@ DEFAULT_PRICE = (10.0, 40.0)
 MODEL_CHEAP = os.getenv("CR_MODEL_CHEAP", "gpt-4.1-mini")   # parsing, formatting, small tasks
 MODEL_STRONG = os.getenv("CR_MODEL_STRONG", "gpt-5.1")       # hard attack-behavior analysis
 
+# Reasoning effort for reasoning-capable models (gpt-5.x/6.x). Empty = don't send the param
+# (the default for non-reasoning models like gpt-4.1-mini). Values: none|low|medium|high.
+# Reasoning models share max_output_tokens between reasoning and the answer, so a high effort on
+# a long extraction can exhaust the budget before the JSON finishes; "low" keeps room for output.
+REASONING_EFFORT = os.getenv("CR_REASONING_EFFORT", "").strip()
+
 # Call limits
 MAX_OUTPUT_TOKENS = int(os.getenv("CR_MAX_OUTPUT_TOKENS", "4000"))
 MAX_RETRIES = int(os.getenv("CR_MAX_RETRIES", "2"))
