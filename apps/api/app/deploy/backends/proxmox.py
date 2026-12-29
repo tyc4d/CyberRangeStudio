@@ -2294,7 +2294,8 @@ class ProxmoxBackend:
         # e1000 net0 on vmbr991 with firewall=1 and a valid MAC. Template 80000 itself is never written.
         self._assert_owned(vmid, scenario_id, host_id)
         self._await_operation(self.client.configure_windows_nic(
-            vmid, scenario_id=scenario_id, host_id=host_id, backend_instance=_BACKEND_INSTANCE))
+            vmid, scenario_id=scenario_id, host_id=host_id, backend_instance=_BACKEND_INSTANCE,
+            creation_nonce=nonce))
         config = self._assert_owned(vmid, scenario_id, host_id)
         errors = self._windows_nic_evidence_errors(vmid, config, windows)
         if errors:
@@ -2393,11 +2394,11 @@ class ProxmoxBackend:
         vmids: dict[str, set[int]] = {host_id: set()}
         held = next((row for row in _reservations(reservation_db)
                      if row["scenario_id"] == scenario_id and row["host_id"] == host_id), None)
-        def refused(vmid: int | None, why: str) -> dict[str, Any]:
+        def refused(vmid: int | None, why: str, state: str = "refused") -> dict[str, Any]:
             # Another mode's VM (kali-lab, training, analysis) is never touched through the Windows entry.
             return {"backend": "proxmox", "scenario_id": scenario_id, "host_id": host_id, "ok": False,
-                    "state": "refused", "vm": {"ok": False, "state": "refused", "vmid": vmid, "error": why},
-                    "error": why}
+                    "state": state, "refused": True,
+                    "vm": {"ok": False, "state": state, "vmid": vmid, "error": why}, "error": why}
 
         if held is None:
             vm: dict[str, Any] = {"ok": True, "state": "no_reservation"}
@@ -2409,15 +2410,22 @@ class ProxmoxBackend:
                 return refused(held["vmid"], "this host's reservation is not a windows-target VM; "
                                              "nothing was touched: " + "; ".join(not_windows))
             vmids[host_id].add(held["vmid"])
+            # The VM's OWN identity, in EVERY lifecycle state (active, clone_*, creating, reconcile, deleting):
+            # before any shutdown/stop/delete the VM must be this reservation's windows-target guest, or its
+            # exact unconfigured provisional clone. On a conflict nothing is written, the reservation is kept
+            # and the result is uncertain (manual reconciliation).
+            try:
+                conflict = self._windows_live_identity_errors(held)
+            except (PveError, ProxmoxBackendError, KeyError, TypeError, ValueError) as exc:
+                conflict = [f"the VM's identity could not be read: {redact(str(exc))}"]
+            if conflict:
+                return refused(held["vmid"], "the reserved VM is not proven to be this reservation's "
+                                             "windows-target VM; nothing was touched and the reservation is "
+                                             "kept: " + "; ".join(conflict), state="uncertain")
             down_error = None
             if held["state"] == "active":
                 try:
-                    live = _description(self._assert_owned(held["vmid"], scenario_id, host_id)
-                                        .get("description", ""))
-                    not_windows = pve_access.windows_identity_errors(live)
-                    if not_windows:
-                        return refused(held["vmid"], "the reserved VM is not a windows-target VM; "
-                                                     "nothing was touched: " + "; ".join(not_windows))
+                    self._assert_owned(held["vmid"], scenario_id, host_id)
                     vm = self._down_locked(scenario_id, vmid=held["vmid"], host_id=host_id,
                                            reservation_db=reservation_db)
                 except (PveError, ProxmoxBackendError, sqlite3.Error) as exc:
@@ -2453,6 +2461,38 @@ class ProxmoxBackend:
         if not ok:
             result["error"] = vm.get("down_error") or vm.get("error") or "not confirmed"
         return result
+
+    def _windows_live_identity_errors(self, held: Mapping[str, Any]) -> list[str]:
+        """Why the VM a Windows reservation points at may NOT be shut down or deleted ([] = it may).
+
+        Read-only. Allowed are exactly: (a) no such cr-range member (nothing to destroy; recovery only waits
+        for task proof), (b) the unconfigured provisional clone - still carrying the reservation's exact
+        pending name and no CyberRange description - which recovery removes only with clone-task and source
+        fingerprint proof, (c) a configured VM whose own description is the full Windows identity
+        (deploy_mode=windows-target, lab_role=windows, template 80000) with this reservation's creation nonce.
+        Anything else - e.g. a VM that identifies itself as a kali-lab VM - is a conflict."""
+        vmid = held["vmid"]
+        pool = self._get("/api2/json/pools/cr-range")
+        if not isinstance(pool, Mapping) or not isinstance(pool.get("members"), list):
+            return ["cr-range membership could not be read"]
+        if vmid not in _pool_vmids(pool["members"]):
+            return []
+        config = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config")
+        if not isinstance(config, Mapping):
+            return [f"configuration of VM {vmid} could not be read"]
+        description = _description(config.get("description", ""))
+        pending_name = held.get("provisional_name")
+        if (description.get("created_by") != OWNER and isinstance(pending_name, str) and pending_name
+                and config.get("name") == pending_name):
+            return []
+        try:
+            nonce = json.loads(held.get("recovery_identity_json") or "").get("creation_nonce")
+        except (TypeError, ValueError, AttributeError):
+            nonce = None
+        errors = pve_access.windows_identity_errors(description)
+        if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce) or description.get("creation_nonce") != nonce:
+            errors.append("creation nonce does not match the durable reservation")
+        return errors
 
     def _reap_windows_orphan(self, reservation_db: sqlite3.Connection, scenario_id: str,
                              host_id: str) -> dict[str, Any] | None:

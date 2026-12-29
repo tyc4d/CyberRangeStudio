@@ -23,6 +23,30 @@ _WIN_READINESS = re.compile(
     r"\bcomputer name\b|\bguest agent\b|\bboot(?:s|ed|ing)?\b|作業系統版本|系統版本|主機名稱|開機", re.I)
 
 
+# Every word a pure readiness/identity step may contain. A step is "reproducible" only if ALL of its wording is
+# in this vocabulary: one unknown word (disable, stop, defender, service, ...) makes the whole step needs_vm.
+_READINESS_WORDS = frozenset("""
+    read reads check checks confirm confirms verify verifies get gets query queries show shows report reports
+    record records the a an of on and to in is its that from for via with then
+    windows server 2019 vm host machine target guest agent answer answers responds respond ready readiness
+    os operating system version release build hostname computer name boot boots booted booting
+""".split())
+_READINESS_PHRASES_ZH = ("作業系統版本", "系統版本", "主機名稱", "作業系統", "伺服器", "確認", "檢查", "讀取", "查看",
+                         "回報", "開機", "完成", "主機", "版本", "名稱", "的", "與", "和", "及", "並")
+
+
+def _only_windows_readiness(described: str) -> bool:
+    """True only when the step names an OS readiness/identity check and contains nothing else."""
+    if not _WIN_READINESS.search(described):
+        return False
+    rest = described.casefold()
+    for phrase in _READINESS_PHRASES_ZH:
+        rest = rest.replace(phrase, " ")
+    words = re.findall(r"[a-z0-9]+", rest)
+    leftover = re.sub(r"[a-z0-9\s.,;:!?()\-_/'\"，。、；：（）「」]+", "", rest)
+    return not leftover and all(word in _READINESS_WORDS for word in words)
+
+
 def _all_text(action: dict[str, Any]) -> str:
     return " ".join(str(action.get(key, "")) for key in ("name", "description", "attack_technique", "attack_tactic"))
 
@@ -68,7 +92,7 @@ def classify_action(action: dict[str, Any], ir: dict[str, Any]) -> tuple[str, st
         attack_step = bool(str(action.get("attack_technique") or "").strip()
                            or str(action.get("attack_tactic") or "").strip()
                            or _EXPLOIT_WORDS.search(described) or _ATTACK_WORDS.search(described))
-        if win_vm and not attack_step and _WIN_READINESS.search(described):
+        if win_vm and not attack_step and _only_windows_readiness(described):
             return "reproducible", ("A deployable Windows Server VM (isolated Proxmox template clone with the "
                                     "guest agent) lets a read-only OS readiness/identity check run for this "
                                     "step. This verifies OS-level Windows behavior only, not any exploit, "

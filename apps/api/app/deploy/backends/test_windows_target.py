@@ -427,7 +427,8 @@ def test_nic_is_not_rewritten_on_a_running_vm(win):
     backend, farm = win
     vmid = backend.up_windows_target(SCN, host_id=HOST)["vmid"]
     with pytest.raises(PveError, match="stopped"):
-        farm.configure_windows_nic(vmid, scenario_id=SCN, host_id=HOST, backend_instance=proxmox._BACKEND_INSTANCE)
+        farm.configure_windows_nic(vmid, scenario_id=SCN, host_id=HOST, backend_instance=proxmox._BACKEND_INSTANCE,
+                                   creation_nonce=nonce_of(farm, vmid))
 
 
 # ----------------------------------------------------------------------------- H1: applied vs pending NIC
@@ -530,3 +531,126 @@ def test_windows_vm_is_still_removed_after_the_mode_is_switched_off(win):
     farm.windows = None
     result = off.down_windows_target(SCN, host_id=HOST)
     assert result["ok"] and vmid not in farm.vms and durable(off) == []
+
+
+# ----------------------------------------------------------------------------- re-review helpers
+
+def nonce_of(farm, vmid):
+    return json.loads(farm.vms[vmid]["config"]["description"])["creation_nonce"]
+
+
+def set_description(farm, vmid, **change):
+    description = {**json.loads(farm.vms[vmid]["config"]["description"]), **change}
+    farm.vms[vmid]["config"]["description"] = json.dumps(description, sort_keys=True, separators=(",", ":"))
+
+
+def set_state(backend, vmid, state):
+    with _placement_lock(backend.settings.reservation_db) as db:
+        db.execute("UPDATE pve_worker_reservations SET state=? WHERE vmid=?", (state, vmid))
+        db.commit()
+        db.execute("BEGIN EXCLUSIVE")
+
+
+def writes_since(farm, start):
+    return [r for r in farm.records[start:] if r["method"] != "GET"]
+
+
+STATES = ["active", "clone_requested", "cloning", "clone_complete", "creating", "reconcile", "deleting"]
+KALI_IDENTITY = {"template": 900001, "deploy_mode": "kali-lab", "lab_role": "attacker"}
+CONFLICTS = {
+    "kali identity": KALI_IDENTITY,                                   # the reviewer's counter-example
+    "linux template with windows marker": {"template": 900000},
+    "another creation nonce": {"creation_nonce": "0123456789ab"},
+    "analysis worker": {"template": 900000, "deploy_mode": None, "lab_role": None},
+}
+
+
+# ----------------------------------------------------------------------------- H2-R: every lifecycle state
+
+@pytest.mark.parametrize("state", STATES)
+@pytest.mark.parametrize("conflict", sorted(CONFLICTS))
+def test_down_never_touches_a_vm_whose_own_identity_conflicts_in_any_lifecycle_state(win, state, conflict):
+    backend, farm = win
+    vmid = backend.up_windows_target(SCN, host_id=HOST)["vmid"]
+    change = {k: v for k, v in CONFLICTS[conflict].items()}
+    set_description(farm, vmid, **change)
+    set_state(backend, vmid, state)
+    start = len(farm.records)
+    result = backend.down_windows_target(SCN, host_id=HOST)
+    assert result["ok"] is False and result["state"] == "uncertain" and result["refused"] is True
+    assert writes_since(farm, start) == []                    # no shutdown, stop, delete or config write
+    assert vmid in farm.vms and farm.vms[vmid]["status"] == "running"
+    assert [(r["vmid"], r["state"]) for r in durable(backend)] == [(vmid, state)]     # reservation kept as it was
+
+
+@pytest.mark.parametrize("state", ["clone_requested", "cloning", "clone_complete", "creating", "reconcile",
+                                   "deleting"])
+def test_a_real_windows_vm_in_a_partial_state_is_still_cleaned_up(win, state):
+    backend, farm = win
+    vmid = backend.up_windows_target(SCN, host_id=HOST)["vmid"]
+    set_state(backend, vmid, state)
+    result = backend.down_windows_target(SCN, host_id=HOST)
+    assert result["ok"] and result["state"] == "removed", result
+    assert vmid not in farm.vms and durable(backend) == []
+    template_untouched(farm)
+
+
+def test_an_unconfigured_provisional_clone_is_still_cleaned_up_by_exact_proof(win, monkeypatch):
+    backend, farm = win
+
+    def fail(*args, **kwargs):
+        raise PveError("HTTP 500: config failed")
+
+    monkeypatch.setattr(farm, "configure_creating_clone", fail)       # the clone exists, never configured
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    assert not result["ok"] and starts(farm) == []
+    assert result["cleanup"]["ok"], result
+    assert workers(farm) == [] and durable(backend) == []
+    template_untouched(farm)
+
+
+def test_a_provisional_named_vm_that_carries_another_modes_identity_is_not_cleaned_up(win, monkeypatch):
+    backend, farm = win
+
+    def fail(vmid, **kwargs):
+        # A CyberRange VM of another mode sits at the reserved VMID under the pending name.
+        farm.vms[vmid]["config"]["description"] = json.dumps(
+            {"created_by": "cyberrange", "scenario_id": SCN, "host_id": HOST, "role": "worker", **KALI_IDENTITY})
+        raise PveError("HTTP 500: config failed")
+
+    monkeypatch.setattr(farm, "configure_creating_clone", fail)
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    assert not result["ok"] and result["cleanup"]["ok"] is False and result["cleanup"]["state"] == "uncertain"
+    assert len(workers(farm)) == 1 and len(durable(backend)) == 1
+    assert not [r for r in farm.records if r["method"] == "DELETE"]
+
+
+# ----------------------------------------------------------------------------- N1: NIC proof needs full identity
+
+@pytest.mark.parametrize("conflict", sorted(CONFLICTS))
+def test_nic_proof_requires_the_full_windows_identity_and_writes_nothing_otherwise(win, conflict):
+    backend, farm = win
+    vmid = backend.up_windows_target(SCN, host_id=HOST)["vmid"]
+    nonce = nonce_of(farm, vmid)
+    set_description(farm, vmid, **CONFLICTS[conflict])
+    farm.vms[vmid]["status"] = "stopped"
+    farm.vms[vmid]["config"]["net0"] = "virtio=BC:24:11:00:00:01,bridge=vmbr0"
+    start = len(farm.records)
+    with pytest.raises(PveError):
+        farm.configure_windows_nic(vmid, scenario_id=SCN, host_id=HOST,
+                                   backend_instance=proxmox._BACKEND_INSTANCE, creation_nonce=nonce)
+    assert writes_since(farm, start) == []
+    assert farm.vms[vmid]["config"]["net0"] == "virtio=BC:24:11:00:00:01,bridge=vmbr0"
+    assert getattr(farm, "_win_nic_proof", None) is None
+
+
+@pytest.mark.parametrize("nonce", ["", "0123456789ab", "not-a-nonce", None])
+def test_nic_proof_requires_the_reservations_creation_nonce(win, nonce):
+    backend, farm = win
+    vmid = backend.up_windows_target(SCN, host_id=HOST)["vmid"]
+    farm.vms[vmid]["status"] = "stopped"
+    start = len(farm.records)
+    with pytest.raises(PveError):
+        farm.configure_windows_nic(vmid, scenario_id=SCN, host_id=HOST,
+                                   backend_instance=proxmox._BACKEND_INSTANCE, creation_nonce=nonce)
+    assert writes_since(farm, start) == []

@@ -537,19 +537,27 @@ class PveClient:
             self._lab_nic_proof = None
 
     # ------------------------------------------------------------------ windows-target mode only
-    def _verify_windows_vm(self, vmid: int, scenario_id: str, host_id: str, backend_instance: str) -> dict[str, Any]:
-        """Fresh proof that an owned VM is this exact windows-target guest. Analysis/training/kali VMs fail."""
+    def _verify_windows_vm(self, vmid: int, scenario_id: str, host_id: str, backend_instance: str,
+                           creation_nonce: str) -> dict[str, Any]:
+        """Fresh proof that an owned VM is this exact windows-target guest: the FULL Windows identity (mode, role
+        AND source template 80000) and the creation nonce of the caller's durable reservation. A VM that mixes
+        a Windows marker with another template, and every analysis/training/kali VM, fails."""
         if _windows_access(self) is None:
             raise PveError("windows writes require enabled windows-target settings")
+        if not isinstance(creation_nonce, str) or not re.fullmatch(r"[a-f0-9]{12}", creation_nonce):
+            raise PveError("windows writes require the reservation's creation nonce")
         self._verify_owned_vmid(vmid, scenario_id, host_id, backend_instance)
         config = _response_data(self.request("GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config"))
         description = _parse_description(config.get("description", ""))
-        if description.get("deploy_mode") != WIN_TARGET_MODE or description.get("lab_role") != WIN_ROLE:
-            raise PveError("windows writes are only for a windows-target VM")
+        if (description.get("deploy_mode") != WIN_TARGET_MODE or description.get("lab_role") != WIN_ROLE
+                or description.get("template") != WIN_TEMPLATE_VMID
+                or description.get("creation_nonce") != creation_nonce):
+            raise PveError("windows writes are only for the windows-target VM of this reservation "
+                           "(mode, role, template 80000 and creation nonce must all match)")
         return config
 
     def configure_windows_nic(self, vmid: int, *, scenario_id: str, host_id: str,
-                              backend_instance: str) -> Any:
+                              backend_instance: str, creation_nonce: str) -> Any:
         """Give an owned, STOPPED windows-target clone its single isolated NIC and enable the guest agent.
 
         A linked clone inherits the template's net0 (on vmbr0). That inherited net0 is REPLACED here, on the
@@ -559,7 +567,7 @@ class PveClient:
         windows = _windows_access(self)
         if windows is None:
             raise PveError("windows NIC requires enabled windows-target settings")
-        config = self._verify_windows_vm(vmid, scenario_id, host_id, backend_instance)
+        config = self._verify_windows_vm(vmid, scenario_id, host_id, backend_instance, creation_nonce)
         status = _response_data(self.request("GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/current"))
         if not isinstance(status, Mapping) or status.get("status") != "stopped":
             raise PveError("windows NIC may only be set while the owned clone is stopped")

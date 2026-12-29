@@ -15,7 +15,7 @@ def _ir():
 
 def test_windows_os_step_is_reproducible_when_the_template_backs_the_host():
     status, reason = classify_action(
-        {"id": "a1", "name": "Sign in to the Windows server and read the OS version",
+        {"id": "a1", "name": "Read the Windows Server OS version and hostname",
          "target_host_ref": "dc01"}, _ir())
     assert status == "reproducible"
     assert "OS-level Windows behavior only" in reason
@@ -77,3 +77,29 @@ def test_readiness_step_is_not_reproducible_when_the_windows_service_is_disabled
 def test_only_os_readiness_and_identity_steps_are_reproducible(name):
     status, reason = classify_action({"id": "a", "name": name, "target_host_ref": "dc01"}, _ir())
     assert status == "reproducible" and "OS-level Windows behavior only" in reason
+
+
+# ---- re-review M3: a step is reproducible only when ALL of it is OS readiness/identity
+
+@pytest.mark.parametrize("name", [
+    "Disable Windows Defender and read OS version",                  # the reviewer's failing examples
+    "Stop the security service and read Windows OS version",
+    "Sign in to the Windows server and read the OS version",
+    "Read the Windows OS version and create a local administrator",
+    "Read Windows OS version, then delete the event logs",
+    "Check the hostname and open a remote desktop session",
+    "Read OS version and upload a file to the Windows server",
+    "Boot the Windows server from attacker media",
+    "讀取 Windows 系統版本並關閉防毒",
+    "確認 Windows 主機名稱後建立帳號",
+])
+def test_a_mixed_step_with_any_non_readiness_part_is_needs_vm(name):
+    status, reason = classify_action({"id": "a", "name": name, "target_host_ref": "dc01"}, _ir())
+    assert status == "needs_vm", name
+    assert "not reproduced" in reason
+
+
+def test_the_description_counts_as_part_of_the_step():
+    status, _ = classify_action({"id": "a", "name": "Read Windows OS version",
+                                 "description": "Then disable the firewall.", "target_host_ref": "dc01"}, _ir())
+    assert status == "needs_vm"
