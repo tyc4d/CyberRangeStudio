@@ -182,3 +182,21 @@ refuse to store free text when the placement context cannot be read).
 - The marker lock is a `flock`; it works between API processes on one host and on a local file system.
 - Everything that talks to a real guest is unverified; no UI page for operator recovery; an operation with
   no pid on a VM that is not provably its own needs manual reconciliation.
+
+---
+
+# Response to the sixth review (section 「複審 c2ab0f5」)
+
+2026-12-30. The review gives GO for one controlled live acceptance (instructor path, PostgreSQL row profile)
+and names one item to fix before any student use. Fakes only. Full pytest **1540 passed, 4 skipped** (before:
+1532); `tsc --noEmit` exit 0; `i18n:check` exit 0; `vite build` ok.
+
+| Finding | What changed (function) | Proving test |
+| --- | --- | --- |
+| Recovery answered 200 while the student's lab was only `stopping` | `provisioning.lab_still_holds` counts every state that is not an end state (`queued`, `provisioning`, `ready`, `stopping`, `teardown_failed`) as open; only `stopped` and `error` are closed. `provisioning.instance_removed` runs the teardown of a `ready` or given-up lab inside the request, so the route's re-read (`_still_open`) sees the real result; a lab that is `stopping` or being built stays in `remaining` and the answer is 503 until its record is closed. | `tests/unit/test_flag_student_labs.py::test_recovery_is_not_a_success_while_the_students_lab_is_only_stopping` (the review's case; 503 with `remaining=["lab"]`, slot still held, 200 once the lab is `stopped`), `::test_every_lab_state_that_is_not_an_end_state_keeps_the_recovery_open` (one case per lab state). |
+
+The runbook for the Lead's acceptance is `docs/auto-flag-live-acceptance-runbook.md`. It restates the
+review's conditions, evidence and stop conditions; nothing in it was run live.
+
+Open before any student use, unchanged: location masking (codes only, or refuse to store free text when the
+placement context cannot be read).

@@ -520,3 +520,63 @@ PY
 2. 讓失效標記與 planted 狀態清除具同一可驗證次序。失效較晚且資料列更新失敗時，較早種旗結果不得刪標記。補上述控制順序測試，並確認重啟仍不計分，後續精確讀回可恢復。完成首次建 `flag-void` 目錄的上層同步，或先預建並同步後核實。保留標記寫入失敗時零客體操作的行為。
 3. 重跑包含新增反例的離線測試並獨立重審。Lead 核對 `docs/approved-scope.md` 的授權、講師唯一存取及沒有學生帳號或 session，再在**一個**新建、可證所有權、零網卡、PostgreSQL synthetic row 的拋棄式 worker 上驗收。凍結計畫及控制平面，先確認 quota、pool、VMID、nonce、隔離、映像、容量、QGA stdin、容器 ID、SQL 記錄設定、`/proc` 掃描與人工對帳流程，不新增埠、掛載或權限。
 4. 真機只用去密證據記錄講師寫入、精確讀回、故障時 unknown／failed、部署紀錄及最後清理；確認只清本次資源與預留。依 `docs/auto-flag-planting-review.md:147–154` 將學員路徑、計分與其他 profile 分開驗證。公開給學生前，必須解決 `placement_context` 查詢失敗及未辨識自由文字的位置殘留。
+
+## 複審 c2ab0f5
+
+**GO，限一個受控的講師 PostgreSQL synthetic row 真機種旗驗收；不代表學員計分或完整 7.2 驗收通過。** FILE、Kali、其他 DB、學員帳號及學員路徑不在本次範圍。2026-12-30 核對 `agent/auto-flag` 的 `9a69cca..c2ab0f5`、實作者回覆 `docs/auto-flag-impl-review-response.md:163–184`、前審反例及設計第 5 節。`git diff --check 9a69cca..c2ab0f5` 無輸出。以下來源路徑相對於 `apps/api/app/`；沒有執行真實 Docker、PVE、網路連線或建立 Agent。
+
+### 嚴重 1　原三重故障在講師路徑已結案；學員停止狀態仍有成功碼漏洞
+
+後端每次復原都在 placement lock 內，於原分支執行後重新判定**原作業的 VM**是否消失，並重讀作業列是否 `done`（`deploy/backends/proxmox.py:2954–2980`）。刪除只能在 `_flag_instance == same` 下執行，實際移除及釋放寫入分開處理（`proxmox.py:2989–3025`）。路由在 `removed` 時重做回合、部署、學員 lab 對帳，再重讀仍開啟的項目；有殘留回 503 與 `remaining`（`routers/exercises.py:269–304,307–358`）。回合和講師部署依 VMID＋generation 結案（`flags/rounds.py:254–279`、`deploy/manager.py:994–1002`）。
+
+自製暫存 SQLite／假 PVE／程序內 HTTP 補測：先讓原 VM 刪除、`_release_flag_operation` 寫入失敗，並在路由對帳前模擬 API 中斷，得到 `removed=True, released=False`；重試時再讓回合、部署寫入失敗，回 **503 `remaining=[round,deployment]`**；解除故障重試回 **200**，原回合已結束、部署已關閉。另一補測強制假農場在**相同 VMID**建立新 generation，問舊作業的復原回 200、`proof=own_vm_replaced`，舊作業沒有再呼叫 destroy，新 VM 與新回合都仍在。正常 allocator 會跳過未決作業的 VMID（`proxmox.py:2674–2690`）；強制重用是驗路由與代次守門的故障注入。實作者新增的測試見 `flags/test_deploy_paths.py:1342–1427`。就本次**無學員**的講師路徑，前審嚴重 1 已關閉。
+
+**仍有高風險學員路徑反例，阻擋日後學員開放。** `_close_removed_instance` 對 ready 學員 lab 只呼叫 `provisioning.instance_removed`（`routers/exercises.py:317–326`）；該函式把 lab 改成 `stopping` 後非同步派送清理（`provisioning.py:919–944,478–499`）。但 `_still_open` 所用的 `lab_still_holds` **不把 `stopping` 當作尚未關閉**（`provisioning.py:947–953`）。以真實 ready 假學員 lab、暫停背景派送、假後端回「原 VM 已消失且作業已釋放」呼叫講師 HTTP 復原，實得 **200 / removed=True，資料庫的 lab 仍為 `stopping`**。若 API 此時終止，清理尚未完成；成功碼不能作為「學員 lab 已結案」證據。這不會在本次禁止學員帳號與學員 lab 的驗收出現；一般開放前須讓 `stopping` 持續列在 `remaining`，直到資料庫明示 stopped/error 且清理可證明完成。後端僅證明 guest process 已結束、VM 仍在時可回 200 且保留 lab；那是非刪除復原，不能冒稱 teardown 完成（`proxmox.py:2989–3001`、`routers/exercises.py:277–304`）。
+
+### 高 1　void token 與持久性已結案
+
+`mark_void` 先在同資料庫旁的目錄寫入帶 operation token 的暫存檔，fsync 檔、rename、fsync 目錄；首次建目錄也同步父目錄（`flags/rounds.py:40–87`）。`_clear_void` 用程序鎖加本機 `flock`，鎖內比對 token 才刪標記並同步目錄（`rounds.py:98–113`）。種旗在任何 guest 操作前標 void；只有本次作業對仍由它持有、未結束的回合成功寫入 `planted`，才嘗試清自己的標記（`flags/planter.py:333–350`、`flags/rounds.py:209–238`）。`invalidate` 的新 token 即使後續資料列寫入失敗，也會先持久化遮斷（`flags/planter.py:560–580`）；計分查標記（`flags/rounds.py:317–330`）。回合結束才刪標記，結束列本身不再計分（`rounds.py:241–251`）。實作者回歸見 `flags/test_planter.py:882–983`。
+
+自製交錯補測：初始回合 planted，較晚 `invalidate` 已寫新標記但回合寫入丟 SQLite 錯；較早作業的 `set_state(planted, expect_operation=舊 token)` **確實更新了資料列**，但未清新標記，視圖 unknown、舊旗提交拒絕。重新載入 `rounds` 模組模擬 API 重啟後仍拒絕；`end_lab` 後標記移除且回合已結束。這關閉了前審高 1 的交錯反例。鎖與標記的保證以單機、本機檔案系統為界；本次驗收須符合此界線。
+
+### 保留限制與本次驗收邊界
+
+- 位置遮罩仍是形狀與可讀上下文的遮罩，`place_terms` 查計畫／回合失敗時直接略過，單一結構欄位值也可保留（`flags/scrub.py:37–78`）。前審的純文字位置殘留仍成立。**沒有學員帳號及 session、只有講師能讀紀錄、匿名匯出依內容守門**是本次 GO 的硬條件；開放學員前須改安全代碼或對上下文讀取失敗採拒存，並修上述 `stopping` 誤報。先前的公開 topology approve／一般學員啟動總核准閘亦非本次講師入口的通過證據。
+- 真實 QGA、容器、PostgreSQL 客戶端、stdin、SQL 日誌、PID／掃描及最後 ownership GET→POST 間的一次往返均未經本審查真機驗證。僅一名操作員、無其他 farm writer、固定控制平面時，這個剩餘往返風險可接受一次拋棄式驗收。無 PID 且原 VM 不能證明是本作業所有時，API 應維持占位／拒絕；Lead 須先備妥人工查證及對帳途徑，不得盲目釋放或重用 VMID。
+- **無學生帳號就不能做真機的正確／錯誤／舊旗計分提交。** `flags/rounds.py:300–330,362–375` 只允許呼叫者自己的 ready 學員 lab；講師 round 不能代替。Lead 必須把此三項標為「本次真機未驗」，附上本次離線結果（例如 `tests/unit/test_flag_student_labs.py:86–98,144–158`），不得寫成真機 PASS。若 Lead 定義本次驗收必須包含三種**真機**計分，則在「平台無學生帳號」條件下為 **NO-GO**，應停止而非繞過角色守門。
+
+### Lead 的單 lab 驗收條件、證據與停損
+
+**開始前：**確認產品授權與 `docs/approved-scope.md` 範圍；只在一個新建、零網卡、有我方 ownership 與預留的 disposable PVE worker，使用合成 PostgreSQL row profile、講師 session 與伺服器保存的有效 approval。固定 IR、Compose、placement digest、exercise revision；確認 quota／容量／pool／受保護 VMID／generation／creation nonce digest、全節點出口及隔離守門；不增網卡、埠、掛載、特權，不碰 D6。只有單一操作員及單機本機標記檔系統，停用或排除其他 farm writer、舊版 API、學員帳號／session；先核實 QGA stdin、容器 ID、實際 DB 工具、SQL 記錄設定及安全人工對帳程序。範圍不含 FILE。
+
+**每一步記去密證據：**① 記 scenario、plan／approval／Compose digest、VMID、generation、nonce **摘要**、隔離與核准結果。② 講師啟動後記 plant `operation_id`、作業終態、guest 寫入及讀回的退出狀態、**精確相等布林結果**（不記旗或讀回原文），以及 `round_id`、`state=planted`、`placement_verified=true`、`verified_at`；核對進度、journal、部署紀錄、API 錯誤及 export 無明文旗與放置資訊。③ 計分欄逐項記「正確／錯誤／舊旗：真機未驗；離線替身通過」，不可在講師 round 假造提交。④ snapshot reset 前記 void／不再計分狀態，reset 後記相同 `round_id`、新 `plant_count`、精確讀回與 planted；若任何一步不符，勿宣稱成功。⑤ down／必要時操作員復原，記先寫的 audit intent、作業 ID 與釋放證明、原 VM 實際不存在、回合 `ended_at`、部署 stopped、預留清除，並核對其他 VM 完好；只清此次資源。依 `docs/auto-flag-planting-review.md:147–154` 保管去密證據。
+
+**立即停止條件：**approval／placement digest 不符，任何 ownership、pool、保護 VMID、isolation 或容量證據缺失；客體身分／stdin／精確讀回不可證、回合非 planted、讀寫出錯或進入 unknown；旗／key／準確位置出現在可存取紀錄、事件、ZIP、API；void／audit intent 寫入失敗；未決作業無程序退出與無標記掃描或原 VM 消失的正面證明；reset 改了 round；teardown 無法證明只移除原代 VM、回合／部署／預留未結案。停止後只走已核准、可稽核的同代復原；不能用手動解除守門替代證明。
+
+### 離線測試
+
+在 worktree 根目錄執行下列精確命令：**419 passed，0 failed，0 skipped，2 warnings，145.47 秒，exit 0**。警告均為 `packages/contracts/cr_contracts/__init__.py:10` 的 `jsonschema.RefResolver` 棄用。自製補測另用 `/tmp` 暫存 SQLite、假農場與程序內 HTTP，未計入 419；未跑實作者的完整 1532 項套件或前端建置。
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 CR_LAB_SWEEPER=false ../../.venv/bin/python -B - <<'PY'
+import os, sys, tempfile
+temp = tempfile.TemporaryDirectory(dir="/tmp")
+os.environ.update(CR_DATA_DIR=temp.name + "/data", TMPDIR=temp.name)
+tempfile.tempdir = temp.name
+def offline(event, args):
+    if event == "subprocess.Popen" and args[0] == "/bin/sh" and "test_the_real_file_scripts_" in os.getenv("PYTEST_CURRENT_TEST", "") and temp.name in args[1][2]:
+        return
+    if event in {"socket.connect", "socket.getaddrinfo", "subprocess.Popen", "os.system", "os.posix_spawn"}:
+        raise RuntimeError("offline review: " + event)
+sys.addaudithook(offline)
+import pytest
+sys.exit(pytest.main(["-q", "-p", "no:cacheprovider", "--tb=short",
+    "apps/api/app/flags", "apps/api/app/deploy/test_events.py",
+    "tests/unit/test_flag_scoring.py", "tests/unit/test_flag_student_labs.py",
+    "tests/acceptance/test_platform_acceptance.py",
+    "apps/api/app/planner/test_composition.py", "tests/unit/test_exercises.py",
+    "apps/api/app/deploy/backends/test_kali_lab.py",
+    "apps/api/app/deploy/backends/test_probe_operations.py",
+    "tests/unit/test_student_labs.py", "apps/api/app/test_kali_student_lab.py"]))
+PY
+```
