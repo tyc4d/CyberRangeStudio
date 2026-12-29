@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from app.cti.answers import machine_filled
+from app.cti.answers import MACHINE, WEB, field_origin
 
 _WINDOWS = re.compile(r"\b(windows|iis|internet information services|active directory|\bad\b|gpo|group policy|winrm|registry)\b", re.I)
 _AD = re.compile(r"\b(active directory|\bad ds\b|domain controller|kerberos|gpo|group policy|domain join)\b", re.I)
@@ -21,7 +21,8 @@ def _all_text(action: dict[str, Any]) -> str:
 
 def _chooser(service: dict[str, Any], *fields: str) -> str:
     """Who set these fields. A one-click fill is a guess and must not be reported as a person's choice."""
-    return "an automatic fill" if any(machine_filled(service, field) for field in fields) else "the user's choice"
+    origins = {field_origin(service, field) for field in fields}
+    return "an automatic fill" if MACHINE in origins else "a web lookup" if WEB in origins else "the user's choice"
 
 
 def classify_action(action: dict[str, Any], ir: dict[str, Any]) -> tuple[str, str]:

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { joinList, live, t, t as tr, type MsgKey } from "../i18n";
-import type { AnswerOrigin, MissingItem, ScenarioIR } from "@contracts";
+import type { AnswerOrigin, MissingItem, ScenarioIR, WebSuggestion } from "@contracts";
 import { api, ApiError, extractIr } from "../lib/api";
 import { useAction } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
-import { ApiNotice, AutoTag, Empty, NextStep, Notice, PageHead, ScenarioGate, SourceTag } from "../components/ui";
+import { ApiNotice, AutoTag, Busy, CiteLinks, Empty, NextStep, Notice, PageHead, ScenarioGate, SourceTag, WebTag } from "../components/ui";
 import { PdfViewer, usePdfSource, type PdfAnchor, type PdfLocateResult } from "../components/PdfViewer";
 
 /* ---------- defensive readers (backend fields may still be changing) ---------- */
@@ -335,7 +335,13 @@ interface Choice {
   mode: Resolution;
   /** The backend's caveat on this option (e.g. "請核對原文或資產清單") or its stated clue. */
   note?: string;
+  /** Set when a web lookup found this value: what the page states and where. */
+  web?: WebSuggestion;
 }
+/** A web value counts for a card only when it was found for every item the card stands for. */
+const webFor = (items: MissingItem[]): WebSuggestion[] =>
+  list<WebSuggestion>(items[0]?.web_suggestions).filter((w) => str(w?.value) && list(w.citations).length > 0
+    && items.every((m) => list<WebSuggestion>(m.web_suggestions).some((x) => x.value === w.value)));
 /** A parenthetical that instructs the user rather than being part of the answer. */
 const NOTE_RE = /請|待確認|候選|才選|核對|例如/; // i18n-ignore: parses backend text
 /** An option that is only a prompt ("請填確切版本"); adopting it would save the prompt as the answer. */
@@ -411,18 +417,19 @@ const UNKNOWN_DEFAULT_NOTE = "接受未知（使用者未填寫備註）"; // i1
  * Save one answer for each of the given items, one request at a time. A card and the one-click fill both use this.
  * Whatever was saved before a failure is handed to `onDone`, so the list always shows the real state.
  */
-async function saveAnswer(scenarioId: string, items: MissingItem[], mode: Resolution, text: string, origin: AnswerOrigin, onDone: (resp: unknown) => Promise<void>): Promise<unknown> {
+async function saveAnswer(scenarioId: string, items: MissingItem[], mode: Resolution, text: string, origin: AnswerOrigin, onDone: (resp: unknown) => Promise<void>, onlyIfOpen = false): Promise<unknown> {
   let last: unknown;
   try {
-    for (const it of items) last = await api.supplement(scenarioId, { text: text.trim() || (mode === "accepted_unknown" ? UNKNOWN_DEFAULT_NOTE : ""), targets_missing_item: it.id, status: mode, origin });
+    for (const it of items) last = await api.supplement(scenarioId, { text: text.trim() || (mode === "accepted_unknown" ? UNKNOWN_DEFAULT_NOTE : ""), targets_missing_item: it.id, status: mode, origin, ...(onlyIfOpen ? { only_if_open: true } : {}) });
   } finally {
     if (last !== undefined) await onDone(last);
   }
   return last;
 }
-/** What the one-click fill sends for an item: its first option, exactly as that option's button would fill the form; "leave unknown" when it has none. */
-const topAnswer = (item: MissingItem): Choice =>
-  readChoices(item).choices[0] ?? { label: STATUS.accepted_unknown, value: "", mode: "accepted_unknown" };
+const webChoice = (w: WebSuggestion): Choice => ({ label: w.value, value: w.value, mode: "user_supplied", web: w });
+/** What the one-click fill sends for a card: a value found on the web with its source, else its first option, exactly as that option's button would fill the form; "leave unknown" when it has neither. */
+const topAnswer = (items: MissingItem[]): Choice =>
+  webFor(items).map(webChoice)[0] ?? readChoices(items[0]).choices[0] ?? { label: STATUS.accepted_unknown, value: "", mode: "accepted_unknown" };
 
 /** Priority shown on a card. `rank` orders the list (lower first). */
 interface Tier { rank: number; label: string; cls: string; why?: string }
@@ -518,18 +525,23 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
   const [mode, setMode] = useState<Resolution>("user_supplied");
   const [text, setText] = useState("");
   const [note, setNote] = useState<string | null>(null);
+  const [fromWeb, setFromWeb] = useState(false);
   const res = RESOLUTIONS.find((r) => r.v === mode)!;
   const isOpen = item.status === "open";
 
+  const webOptions = webFor(group.items);
+  /** The box still holds a web value unchanged: it is saved as a web value, never as the user's own. Any edit makes it the user's. */
+  const chosenWeb = mode === "user_supplied" && fromWeb ? webOptions.find((w) => w.value === text.trim()) : undefined;
   const submit = useAction(async () => {
     // A merged card answers every item it stands for.
-    await saveAnswer(scenarioId, group.items, mode, text, "user", onDone);
+    await saveAnswer(scenarioId, group.items, mode, chosenWeb ? chosenWeb.value : text, chosenWeb ? "web" : "user", onDone);
     setOpen(false);
     setText("");
     setNote(null);
   });
-  const autoItems = group.items.filter((m) => m.resolution_origin === "machine");
+  const autoItems = group.items.filter((m) => m.resolution_origin === "machine" || m.resolution_origin === "web");
   const auto = autoItems.length > 0;
+  const isWeb = item.resolution_origin === "web";
   const reopen = useAction(async () => {
     let last: unknown;
     try {
@@ -541,7 +553,7 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
 
   const { choices, hints, ranked } = readChoices(item);
   /** Every option only fills the form; the user reviews (and can edit) before pressing 送出. */
-  const choose = (c: Choice) => { setMode(c.mode); setText(c.value); setNote(c.note ?? null); setOpen(true); };
+  const choose = (c: Choice) => { setMode(c.mode); setText(c.value); setNote(c.note ?? null); setFromWeb(!!c.web); setOpen(true); };
   const known = readKnown(group.items.flatMap((m) => list<unknown>(m.known)), ir);
   const needsDecision = group.items.some((m) => m.needs_user_decision === true);
   const { affects, reason } = group;
@@ -613,9 +625,9 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
 
       {item.resolution && (
         <div style={{ fontSize: 14 }}>
-          <span className="muted">{t("ms.resolution")}</span> {item.resolution} <SourceTag source={item.resolution_source} origin={auto ? "machine" : undefined} />
+          <span className="muted">{t("ms.resolution")}</span> {item.resolution} <SourceTag source={item.resolution_source} origin={isWeb ? "web" : auto ? "machine" : undefined} citations={item.resolution_citations} />
           {item.status === "llm_suggested" && <span className="muted" style={{ fontSize: 13 }}>{t("ms.llmPending")}</span>}
-          {whereText(itemX(item).applied_to, ir) && <div className="muted" style={{ fontSize: 13 }} data-testid="applied-to">{t(auto ? "ms.auto.applied" : "ms.applied", { where: whereText(itemX(item).applied_to, ir) })}</div>}
+          {whereText(itemX(item).applied_to, ir) && <div className="muted" style={{ fontSize: 13 }} data-testid="applied-to">{t(isWeb ? "ms.web.applied" : auto ? "ms.auto.applied" : "ms.applied", { where: whereText(itemX(item).applied_to, ir) })}</div>}
           {!itemX(item).applied_to && itemX(item).write_back && <div className="muted" style={{ fontSize: 13 }} data-testid="write-back">{t("ms.textOnly", { text: itemX(item).write_back })}</div>}
           {!itemX(item).applied_to && !itemX(item).write_back && item.status !== "open" && item.status !== "accepted_unknown" && <div className="muted" style={{ fontSize: 13 }}>{t("ms.textOnlyNote")}</div>}
         </div>
@@ -642,6 +654,21 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
                 : t("ms.notFound")}
         </div>
       )}
+
+      {(isOpen || open) && webOptions.length > 0 && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 14 }} data-testid="web-options">
+          {webOptions.map((w) => (
+            <div key={w.value} style={{ display: "flex", flexDirection: "column", gap: 4, overflowWrap: "anywhere" }}>
+              <div className="row" style={{ gap: 6 }}>
+                <button className="small" disabled={submit.busy || locked} onClick={() => choose(webChoice(w))} title={t("ms.optionTitle")}>{w.value}</button>
+                <WebTag />
+              </div>
+              <WebBasis web={w} />
+            </div>
+          ))}
+        </div>
+      )}
+      {isOpen && item.web_checked_at && !item.web_suggestions?.length && <div className="muted" style={{ fontSize: 13 }} data-testid="web-none">{t("ms.web.none")}</div>}
 
       {/* One row of options (substitutes + examples). Clicking fills the form below; nothing is saved until 送出. */}
       {(isOpen || open) && (choices.length > 0 || hints.length > 0) && (
@@ -680,7 +707,7 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
           )}
           <div className="muted" style={{ fontSize: 13 }} data-testid="resolution-hint">
             {res.needText
-              ? (text.trim() ? t("ms.userSource") : t("ms.needText"))
+              ? (chosenWeb ? t("ms.web.source") : text.trim() ? t("ms.userSource") : t("ms.needText"))
               : t("ms.unknownNote")}
           </div>
           {note && <div className="muted" style={{ fontSize: 13 }}>{t("ms.note", { note })}</div>}
@@ -699,6 +726,16 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
   );
 }
 
+/** What the cited page states, and the page itself. The model wrote the sentence; nobody has checked it against the page yet. */
+function WebBasis({ web }: { web: WebSuggestion }) {
+  return (
+    <div style={{ fontSize: 13 }}>
+      <div className="muted">{web.statement}</div>
+      <span className="muted">{t("ms.web.cited")}</span> <CiteLinks citations={web.citations} />
+    </div>
+  );
+}
+
 /** What "Fill all gaps" is about to send. A substitute here was picked by the machine, so it carries the same tag as after saving. */
 function PlanList({ rows }: { rows: { group: Group; answer: ReturnType<typeof topAnswer> }[] }) {
   return (
@@ -706,7 +743,8 @@ function PlanList({ rows }: { rows: { group: Group; answer: ReturnType<typeof to
       {rows.map(({ group, answer }) => (
         <li key={group.id} style={{ overflowWrap: "anywhere" }}>
           <div className="muted">{group.title}</div>
-          <div>{answer.value && <><strong style={{ fontWeight: 600 }}>{answer.value}</strong> </>}<span className="tag">{STATUS[answer.mode]}</span>{answer.mode === "substitute_chosen" && <> <AutoTag /></>}</div>
+          <div>{answer.value && <><strong style={{ fontWeight: 600 }}>{answer.value}</strong> </>}{answer.web ? <WebTag /> : <span className="tag">{STATUS[answer.mode]}</span>}{answer.mode === "substitute_chosen" && <> <AutoTag /></>}</div>
+          {answer.web && <WebBasis web={answer.web} />}
           {answer.note && <div className="muted" style={{ fontSize: 13 }}>{t("ms.note", { note: answer.note })}</div>}
         </li>
       ))}
@@ -793,11 +831,12 @@ function Body({ ir }: { ir: ScenarioIR }) {
   });
 
   // One-click fill: every open card gets its first option, or "leave unknown" when it has none.
-  const plan = openGroups.map((g) => ({ group: g, answer: topAnswer(g.items[0]) }));
+  const plan = openGroups.map((g) => ({ group: g, answer: topAnswer(g.items) }));
   const planUnknown = plan.filter((p) => p.answer.mode === "accepted_unknown").length;
   // Substitutes change what gets deployed, so the confirmation always shows them, outside the folded list.
   const planSubs = plan.filter((p) => p.answer.mode === "substitute_chosen");
-  const planRest = plan.filter((p) => p.answer.mode !== "substitute_chosen");
+  const planWeb = plan.filter((p) => p.answer.web);
+  const planRest = plan.filter((p) => p.answer.mode !== "substitute_chosen" && !p.answer.web);
   const [confirming, setConfirming] = useState(false);
   const confirmRef = useRef<HTMLHeadingElement>(null);
   useEffect(() => { if (confirming) confirmRef.current?.focus(); }, [confirming]);
@@ -805,6 +844,20 @@ function Body({ ir }: { ir: ScenarioIR }) {
   const [sent, setSent] = useState<{ done: number; skipped: number; total: number } | null>(null);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  // Before the summary: ask the server to look up what public sources can answer. It says so when this is switched off.
+  const [webNote, setWebNote] = useState<{ failed: number; remaining: number } | null>(null);
+  const lookUp = useAction(async () => {
+    setWebNote(null);
+    try {
+      const r = await api.webSuggestions(ir.id);
+      if (!mounted.current) return;
+      if (r.scenario) await absorb(r);
+      if (r.failed || r.remaining) setWebNote({ failed: r.failed, remaining: r.remaining });
+    } catch {
+      if (mounted.current) setWebNote({ failed: 1, remaining: 0 }); // the ordinary suggestions still work
+    }
+    if (mounted.current) setConfirming(true);
+  });
   const fillAll = useAction(async () => {
     const todo = plan;
     let latest: ScenarioIR = ir, done = 0, skipped = 0;
@@ -817,8 +870,11 @@ function Body({ ir }: { ir: ScenarioIR }) {
         let any = false;
         for (const it of group.items) {
           // An earlier answer can settle or remove a later question. Never answer one that is no longer open.
-          if (!latest.missing_items?.some((m) => m.id === it.id && m.status === "open")) continue;
-          latest = extractIr(await saveAnswer(ir.id, [it], answer.mode, answer.value, "machine", absorb)) ?? latest;
+          const now = latest.missing_items?.find((m) => m.id === it.id && m.status === "open");
+          if (!now) continue;
+          // An earlier answer can also change what was looked up. Then the finding is gone and the item stays open.
+          if (answer.web && !webFor([now]).some((w) => w.value === answer.value)) continue;
+          latest = extractIr(await saveAnswer(ir.id, [it], answer.mode, answer.value, answer.web ? "web" : "machine", absorb, true)) ?? latest;
           any = true;
         }
         if (any) done++; else skipped++;
@@ -848,16 +904,25 @@ function Body({ ir }: { ir: ScenarioIR }) {
     <div className="page" style={{ maxWidth: hasOriginal ? 1640 : 980 }}>
       <PageHead title={t("ms.title")} desc={t("ms.desc")}>
         {(openGroups.length > 0 || fillAll.busy) && (
-          <button className="primary" data-testid="fill-all" disabled={fillAll.busy || confirming} onClick={() => { fillAll.clearError(); setSent(null); setConfirming(true); }}>
+          <button className="primary" data-testid="fill-all" disabled={fillAll.busy || confirming || lookUp.busy} onClick={() => { fillAll.clearError(); setSent(null); void lookUp.run(); }}>
             {fillAll.busy ? <><span className="spinner" /> {t("ms.auto.running", { i: progress?.at ?? 1, n: progress?.total ?? plan.length })}</> : t("ms.auto")}
           </button>
         )}
       </PageHead>
+      {lookUp.busy && <div className="card" data-testid="web-lookup"><Busy label={t("ms.web.busy")} elapsed={lookUp.elapsed} /></div>}
       {confirming && !fillAll.busy && openGroups.length > 0 && (
         <section className="card" aria-labelledby="fill-all-title" data-testid="fill-all-confirm" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <h2 id="fill-all-title" tabIndex={-1} ref={confirmRef} style={{ margin: 0, outline: "none" }}>{t("ms.auto.title")}</h2>
           <div>{t("ms.auto.sum", { n: plan.length - planUnknown, m: planUnknown })}</div>
           <div className="muted" style={{ fontSize: 14 }}>{t("ms.auto.guess")} {t("ms.auto.source")}</div>
+          {webNote && <div className="muted" style={{ fontSize: 14 }} data-testid="web-note">{webNote.failed > 0 && t("ms.web.failed")} {webNote.remaining > 0 && t("ms.web.remaining", { n: webNote.remaining })}</div>}
+          {planWeb.length > 0 && (
+            <div data-testid="fill-all-web" style={{ fontSize: 14 }}>
+              <div style={{ fontWeight: 600 }}>{t("ms.web.list", { n: planWeb.length })}</div>
+              <div className="muted">{t("ms.web.list.hint")}</div>
+              <PlanList rows={planWeb} />
+            </div>
+          )}
           {planSubs.length > 0 && (
             <div data-testid="fill-all-substitutes" style={{ fontSize: 14 }}>
               <div style={{ fontWeight: 600 }}>{t("ms.auto.subs", { n: planSubs.length })}</div>
@@ -867,7 +932,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
           )}
           {planRest.length > 0 && (
             <details style={{ fontSize: 14 }} open={plan.length <= 5}>
-              <summary style={{ cursor: "pointer", width: "fit-content" }}>{t(planSubs.length > 0 ? "ms.auto.rest" : "ms.auto.list", { n: planRest.length })}</summary>
+              <summary style={{ cursor: "pointer", width: "fit-content" }}>{t(planSubs.length + planWeb.length > 0 ? "ms.auto.rest" : "ms.auto.list", { n: planRest.length })}</summary>
               <PlanList rows={planRest} />
             </details>
           )}
@@ -916,7 +981,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
         shown.map((g) => (
           <ItemCard key={g.id} group={g} ir={ir} scenarioId={ir.id} onDone={absorb} hasPdf={hasPdf}
             locate={hasOriginal ? (a) => locateItem(g.id, a) : undefined}
-            located={located?.itemId === g.id ? located : null} locked={fillAll.busy} />
+            located={located?.itemId === g.id ? located : null} locked={fillAll.busy || lookUp.busy} />
         ))
       )}
 
@@ -940,7 +1005,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
                 <tr key={s.id}>
                   <td style={{ whiteSpace: "pre-wrap" }}>{s.text}</td>
                   <td className="muted">{s.targets_missing_item ? titleOf.get(s.targets_missing_item) ?? t("ms.itemGone") : "—"}</td>
-                  <td><SourceTag source={s.source} origin={s.origin} />{s.superseded && <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>{t("ms.auto.superseded")}</div>}</td>
+                  <td><SourceTag source={s.source} origin={s.origin} citations={s.citations} />{s.superseded && <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>{t("ms.auto.superseded")}</div>}</td>
                 </tr>
               ))}
             </tbody>

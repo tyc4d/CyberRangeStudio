@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 
-from app.cti.answers import MACHINE, machine_filled, machine_supplement_ids, set_field_origin
+from app.cti.answers import AUTOMATIC, automatic_supplements, machine_filled, set_field_origin
 from app.cti.missing import is_attacker_role, is_communication_description, refresh_missing_items
 from app.planner.catalogue import component_by_id, load_components, match_software
 from app.planner.inventory import resolve as resolve_inventory, resolve_with_override
@@ -553,7 +553,7 @@ def _apply_chosen_substitutes(ir: dict[str, Any]) -> None:
                 or item.get("status") not in {"substitute_chosen", "user_supplied"}):
             continue
         origin = supplement.get("origin") or "user"
-        if (origin == MACHINE and (service.get("field_sources") or {}).get("catalogue_component") == "user"
+        if (origin in AUTOMATIC and (service.get("field_sources") or {}).get("catalogue_component") == "user"
                 and not machine_filled(service, "catalogue_component")):
             continue  # a person has chosen a component since then
         chosen = {}
@@ -945,8 +945,8 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
         earlier = previous_planner_items.get(ident)
         if earlier and earlier.get("resolution_source") == "user":
             # Re-planning must not discard a decision the user already made on this question.
-            for key in ("status", "resolution", "resolution_source", "resolution_origin", "applied_to", "write_back",
-                        "machine_replaced"):
+            for key in ("status", "resolution", "resolution_source", "resolution_origin", "resolution_citations", "applied_to",
+                        "write_back", "machine_replaced"):
                 if key in earlier:
                     entry[key] = earlier[key]
         missing.append(entry)
@@ -954,10 +954,11 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
     used_ids: set[str] = set()
     used_user_ids: set[str] = set()
     unattached: list[dict[str, Any]] = []
-    machine_supplements = machine_supplement_ids(result)
+    automatic = automatic_supplements(result)
     for candidate in candidates:
         name = candidate["name"]
-        supplement_origin = MACHINE if candidate.get("from_supplement") in machine_supplements else "user"
+        supplement = automatic.get(str(candidate.get("from_supplement"))) or {}
+        supplement_origin, citations = supplement.get("origin") or "user", supplement.get("citations")
         legacy_component, legacy_substitute = _match_component(name)
         existing_user = next((item for item in existing_user_services
                               if item.get("name", "").casefold() == name.casefold()
@@ -1110,15 +1111,15 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
                     service["lab_version"] = candidate["lab_version"]
                     service["from_supplement"] = candidate.get("from_supplement")
                     service.setdefault("field_sources", {})["lab_version"] = "user"
-                    set_field_origin(service, "lab_version", supplement_origin)
+                    set_field_origin(service, "lab_version", supplement_origin, citations)
                 for key in ("version", "port"):
                     if candidate.get(key) and service.get(key) != candidate[key]:
                         # Filled from a supplement or a verified source quote, not by the analysis record.
                         service[key] = candidate[key]
                         service.setdefault("field_sources", {})[key] = (
                             "user" if candidate.get("from_supplement") else "source_quote")
-                        set_field_origin(service, key, supplement_origin)
-                        if supplement_origin == MACHINE:
+                        set_field_origin(service, key, supplement_origin, citations)
+                        if supplement_origin in AUTOMATIC:
                             service["from_supplement"] = candidate["from_supplement"]  # lets the answer be taken back
                 services.append(service)
                 used_user_ids.add(service_id)
@@ -1202,12 +1203,14 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
             # "absent": the source does not provide it; the user did (USER_SUPPLIED).
             service.update({"source": "user", "epistemic_status": "absent", "provenance_class": "USER_SUPPLIED",
                             "supplement_ref": candidate["from_supplement"]})
-            if supplement_origin == MACHINE:
-                service["origin"] = MACHINE
+            if supplement_origin in AUTOMATIC:
+                service["origin"] = supplement_origin
+                if citations:
+                    service["citations"] = copy.deepcopy(citations)
             if candidate.get("lab_version"):
                 service["lab_version"] = candidate["lab_version"]
                 service.setdefault("field_sources", {})["lab_version"] = "user"
-                set_field_origin(service, "lab_version", supplement_origin)
+                set_field_origin(service, "lab_version", supplement_origin, citations)
         if candidate.get("version"):
             service["version"] = candidate["version"]
         if candidate.get("port"):

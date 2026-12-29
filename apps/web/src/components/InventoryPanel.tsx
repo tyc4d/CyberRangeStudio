@@ -5,14 +5,14 @@
 // Self-contained on purpose: it carries its own zh-TW / en strings (parity checked by tsc) and follows the same
 // `cr.locale` setting as the app-wide i18n, so it does not depend on which frontend line it is merged into.
 import { useMemo, useState } from "react";
-import type { ScenarioIR } from "@contracts";
+import type { ScenarioIR, WebCitation } from "@contracts";
 import {
   api, extractIr,
   type InventoryEntry, type InventoryItem, type InventoryOverrideRequest, type InventoryResolution, type InventoryTier, type InventoryVersionBasis,
 } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
-import { ApiNotice, AutoTag, Empty, Notice } from "./ui";
+import { ApiNotice, AutoTag, Empty, Notice, WebTag } from "./ui";
 import { useI18n, type MsgKey, type Vars } from "../i18n";
 
 /* ---------- shared UI translations ---------- */
@@ -237,13 +237,17 @@ function OverrideEditor({ item, entries, busy, onApply, s }: {
 
 /* ---------- one row (+ its editor) ---------- */
 /** Where a version that is not from the report came from. The resolver only sees the value and would call it "stated". */
-type Given = "machine" | "user" | null;
+type Given = "machine" | "web" | "user" | null;
 function givenVersion(ir: ScenarioIR, item: InventoryItem): Given {
   const rec = item.ref_kind === "host" ? ir.hosts?.find((h) => h.id === item.ref_id) : ir.services?.find((x) => x.id === item.ref_id);
   const field = item.ref_kind === "host" ? "os_version" : "version";
-  return rec?.field_origins?.[field] ? "machine" : rec?.field_sources?.[field] === "user" ? "user" : null;
+  return rec?.field_origins?.[field] ?? (rec?.field_sources?.[field] === "user" ? "user" : null);
 }
-function Row({ item, given, open, onToggle, s }: { item: InventoryItem; given: Given; open: boolean; onToggle: () => void; s: S }) {
+/** The pages behind a version a web lookup found. */
+function versionCitations(ir: ScenarioIR, item: InventoryItem) {
+  return item.ref_kind === "host" ? ir.hosts?.find((h) => h.id === item.ref_id)?.field_citations?.os_version : ir.services?.find((x) => x.id === item.ref_id)?.field_citations?.version;
+}
+function Row({ item, given, citations, open, onToggle, s }: { item: InventoryItem; given: Given; citations?: WebCitation[]; open: boolean; onToggle: () => void; s: S }) {
   const r = item.resolution;
   const ov = item.override;
   const ovLabel: Key | null = ov ? (ov.action === "accept" ? "overriddenAccept" : ov.action === "replace" ? "overriddenReplace" : "overriddenVersion") : null;
@@ -284,7 +288,7 @@ function Row({ item, given, open, onToggle, s }: { item: InventoryItem; given: G
         )}
       </td>
       <td>{r.reproduces_cve.length ? r.reproduces_cve.map((c) => <div key={c} className="mono">{c}</div>) : <span className="muted">{s("noCve")}</span>}</td>
-      <td>{given === "machine" && r.version_basis !== "substituted" && !ov ? <AutoTag /> : <BasisTag basis={given && r.version_basis === "stated" ? "user_supplied" : r.version_basis} s={s} />}</td>
+      <td>{(given === "machine" || given === "web") && r.version_basis !== "substituted" && !ov ? (given === "web" ? <WebTag citations={citations} /> : <AutoTag />) : <BasisTag basis={given && r.version_basis === "stated" ? "user_supplied" : r.version_basis} s={s} />}</td>
       <td style={{ textAlign: "right" }}>
         <button className="small" disabled={item.ref_kind === "host" && !ov} title={item.ref_kind === "host" ? s("hostOverrideUnavailable") : undefined}
           aria-expanded={open} onClick={onToggle} data-testid={`inv-edit-${item.ref_id}`}>{open ? s("close") : s("edit")}</button>
@@ -354,7 +358,7 @@ export function InventoryPanel({ ir }: { ir: ScenarioIR }) {
               <tbody>
                 {list.map((item) => {
                   const open = openId === item.ref_id;
-                  return <Row key={item.ref_id} item={item} given={givenVersion(ir, item)} open={open} s={s} onToggle={() => setOpenId(open ? null : item.ref_id)} />;
+                  return <Row key={item.ref_id} item={item} given={givenVersion(ir, item)} citations={versionCitations(ir, item)} open={open} s={s} onToggle={() => setOpenId(open ? null : item.ref_id)} />;
                 })}
               </tbody>
             </table>

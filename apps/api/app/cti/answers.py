@@ -3,6 +3,8 @@
 ``source: "user"`` on a supplement means "added beyond the report". ``origin`` says who picked
 the answer: a person ("user", also when absent) or the one-click fill ("machine"). A machine
 answer is a guess, so it must stay visible as one and must never outlive a person's decision.
+"web" is a value found by a web lookup. It always carries the pages it was cited from. It is public
+knowledge about a product, not something the report says about this incident and not a person's fact.
 """
 from __future__ import annotations
 
@@ -10,13 +12,25 @@ import copy
 from typing import Any
 
 MACHINE = "machine"
+WEB = "web"
+# Values no person supplied. A person's answer replaces them; they can be taken back.
+AUTOMATIC = frozenset({MACHINE, WEB})
 
 
-def set_field_origin(entity: dict[str, Any], field: str, origin: str) -> None:
-    """Mark one host/service field as machine-filled, or drop the mark when a person set it."""
+def set_field_origin(entity: dict[str, Any], field: str, origin: str,
+                     citations: list[dict[str, Any]] | None = None) -> None:
+    """Mark one host/service field as machine-filled or web-sourced, or drop the mark when a person set it."""
     origins = dict(entity.get("field_origins") or {})
-    if origin == MACHINE:
-        origins[field] = MACHINE
+    cited = dict(entity.get("field_citations") or {})
+    cited.pop(field, None)
+    if origin == WEB and citations:
+        cited[field] = copy.deepcopy(citations)
+    if cited:
+        entity["field_citations"] = cited
+    else:
+        entity.pop("field_citations", None)
+    if origin in AUTOMATIC:
+        origins[field] = origin
     else:
         origins.pop(field, None)
     if origins:
@@ -25,13 +39,18 @@ def set_field_origin(entity: dict[str, Any], field: str, origin: str) -> None:
         entity.pop("field_origins", None)
 
 
+def field_origin(entity: dict[str, Any] | None, field: str) -> str:
+    return str(((entity or {}).get("field_origins") or {}).get(field) or "user")
+
+
 def machine_filled(entity: dict[str, Any] | None, field: str) -> bool:
-    return ((entity or {}).get("field_origins") or {}).get(field) == MACHINE
+    """The value is not a person's: the one-click fill guessed it or a web lookup found it."""
+    return field_origin(entity, field) in AUTOMATIC
 
 
-def machine_supplement_ids(ir: dict[str, Any]) -> set[str]:
-    return {str(item.get("id")) for item in ir.get("supplements", []) or []
-            if isinstance(item, dict) and item.get("origin") == MACHINE}
+def automatic_supplements(ir: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {str(item.get("id")): item for item in ir.get("supplements", []) or []
+            if isinstance(item, dict) and item.get("origin") in AUTOMATIC}
 
 
 def snapshot(entity: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
@@ -63,12 +82,12 @@ def retract_machine_answer(ir: dict[str, Any], item: dict[str, Any]) -> None:
     The supplement stays in the list as history, marked ``superseded`` so planning ignores it.
     A field a person has changed since then is left alone.
     """
-    if item.get("resolution_origin") != MACHINE:
+    if item.get("resolution_origin") not in AUTOMATIC:
         return
     retired: set[str] = set()
     for entry in ir.get("supplements", []) or []:
         if (isinstance(entry, dict) and entry.get("targets_missing_item") == item.get("id")
-                and entry.get("origin") == MACHINE):
+                and entry.get("origin") in AUTOMATIC):
             entry["superseded"] = True
             retired.add(str(entry.get("id")))
     where = item.get("applied_to")
@@ -99,6 +118,6 @@ def retract_machine_answer(ir: dict[str, Any], item: dict[str, Any]) -> None:
             for field in ("lab_version", "version", "port"):
                 if machine_filled(service, field):
                     _drop_field(service, field)
-    for key in ("resolution", "resolution_source", "resolution_origin", "applied_to", "write_back", "machine_replaced"):
+    for key in ("resolution", "resolution_source", "resolution_origin", "resolution_citations", "applied_to", "write_back", "machine_replaced"):
         item.pop(key, None)
     item["status"] = "open"

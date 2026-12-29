@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable
 
+from app.cti.answers import machine_filled
+from app.cti.web_lookup import lookup_spec
 from app.planner.inventory import resolve as resolve_inventory
 
 
@@ -317,7 +319,7 @@ def _add_item(items: list[dict[str, Any]], ir: dict[str, Any], *, item_id: str, 
               category: str, reason: str, question: str, affects: list[str], known: list[dict[str, Any]] | None = None,
               suggestions: list[str] | None = None, examples: list[str] | None = None,
               evidence_refs: Iterable[str] = (), anchor_terms: Iterable[str] = (), severity: str = "major",
-              target: dict[str, str] | None = None) -> None:
+              target: dict[str, str] | None = None, web_lookup: dict[str, Any] | None = None) -> None:
     if any(item.get("id") == item_id for item in items):
         return
     item: dict[str, Any] = {
@@ -338,10 +340,42 @@ def _add_item(items: list[dict[str, Any]], ir: dict[str, Any], *, item_id: str, 
     if target:
         # Where a user's answer is written back in the IR (collection, entity id, field).
         item["target"] = dict(target)
+    if web_lookup:
+        # The public question behind this gap. Absent when only this organisation could answer it.
+        item["web_lookup"] = web_lookup
     anchor = _anchor(ir, evidence_refs, anchor_terms)
     if anchor:
         item["anchor"] = anchor
     items.append(item)
+
+
+def _cves_of(subject: dict[str, Any]) -> list[str]:
+    return [*(str(cve) for cve in (subject.get("cve") or [])), *_CVE_ID_RE.findall(_text(subject))]
+
+
+def _host_software(host: dict[str, Any], ir: dict[str, Any], linked_actions: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """Named software on this host and the CVEs tied to it: what a public source can say about its OS."""
+    targets = [entry for entry in ir.get("hosts") or [] if isinstance(entry, dict) and not is_attacker_role(entry.get("role"))]
+    names: list[str] = []
+    cves = [cve for action in linked_actions for cve in _cves_of(action)]
+    for service in ir.get("services") or []:
+        if (not isinstance(service, dict) or service.get("source") == "program" or service.get("id") in _PLACEHOLDER_SERVICE_IDS
+                or is_communication_description(service.get("name"))):
+            continue
+        # With a single target host, software the report puts on no host can only be on that one.
+        here = service.get("host_ref") == host.get("id") or (
+            not service.get("host_ref") and len(targets) == 1 and targets[0].get("id") == host.get("id"))
+        if not here:
+            continue
+        name = str(service.get("name") or "")
+        # The report often ties the CVE to the product in a step ("Exploit CVE-… in X"), not on the service.
+        service_cves = [*_cves_of(service), *(cve for action in ir.get("actions") or []
+                        if isinstance(action, dict) and name and name.casefold() in _text(action).casefold()
+                        for cve in _cves_of(action))]
+        if service_cves or resolve_inventory(name, None, []).get("component_id"):
+            names.append(name)
+            cves += service_cves
+    return names, cves
 
 
 def _host_affects(host: dict[str, Any], linked_action_ids: list[str], actions_by_id: dict[str, dict[str, Any]], *, source_kind: str) -> list[str]:
@@ -390,6 +424,7 @@ def _host_questions(ir: dict[str, Any], subjects: list[tuple[dict[str, Any], str
         role_known = _known_fact("host role or asset", _name(host), f"{source_kind}:{host_id}.role",
                                  host, evidence_refs=refs)
         common_known = [fact for fact in [role_known] if fact]
+        software, software_cves = _host_software(host, ir, linked_actions)
 
         for code, keys, field_label, category, reason, question, severity in (
             ("os", ("os", "operating_system"), "作業系統", "host",
@@ -430,6 +465,10 @@ def _host_questions(ir: dict[str, Any], subjects: list[tuple[dict[str, Any], str
                 severity=severity,
                 target=({"collection": "hosts", "id": host_id, "field": keys[0]}
                         if source_kind == "hosts" and not host.get("_placeholder") else None),
+                web_lookup=(None if code == "network" else lookup_spec(
+                    "os" if code == "os" else "os_version", software, software_cves,
+                    # An OS the system filled in does not narrow the question; one from the report or a person does.
+                    os_name=str(host.get("os") or "") if code == "os-version" and not machine_filled(host, "os") else "")),
             )
 
 
@@ -559,6 +598,11 @@ def _software_version_questions(ir: dict[str, Any], hosts: list[dict[str, Any]],
                          _suggestions_for(code, product + " " + " ".join(_text(x) for x in related_subjects + linked_actions), all_text)),
             evidence_refs=refs,
             anchor_terms=anchor_terms,
+            # The catalogue's own choice of releases is the lab's decision; the web cannot make it.
+            web_lookup=None if inventory_question else lookup_spec("version", [product], [
+                *(cve for subject in matched_services + matched_actions for cve in _cves_of(subject)),
+                *(["CVE-2021-44228"] if product == "Apache Log4j"
+                  and any("log4shell" in _text(action).casefold() for action in matched_actions) else [])]),
         )
 
 
@@ -638,6 +682,7 @@ def _generic_service_version_questions(ir: dict[str, Any], services: list[dict[s
             evidence_refs=refs,
             anchor_terms=[name],
             target={"collection": "services", "id": service_id, "field": "version"},
+            web_lookup=None if inventory_question else lookup_spec("version", [name], cves),
         )
 
 
@@ -727,6 +772,8 @@ def _service_dependency_questions(ir: dict[str, Any], services: list[dict[str, A
             evidence_refs=refs,
             anchor_terms=[label],
             target={"collection": "services", "id": str(service.get("id")), "field": "configuration"},
+            web_lookup=lookup_spec("port", [label], _cves_of(service))
+            if _cves_of(service) or resolve_inventory(label, None, []).get("component_id") or "rdp" in service_text else None,
         )
 
 
@@ -783,6 +830,7 @@ def _unmapped_cve_questions(ir: dict[str, Any], services: list[dict[str, Any]], 
             suggestions=["填入來源明確提到的受影響產品", "補上可查證資料與出處", "無法確認；保留未知"],
             evidence_refs=refs,
             anchor_terms=[cve],
+            web_lookup=lookup_spec("product", [], [cve]),
         )
 
 
@@ -1280,8 +1328,9 @@ def calculate_missing_items(ir: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
-_RESOLUTION_KEYS = ("status", "resolution", "resolution_source", "resolution_origin", "applied_to", "write_back",
-                    "machine_replaced")
+_RESOLUTION_KEYS = ("status", "resolution", "resolution_source", "resolution_origin", "resolution_citations", "applied_to",
+                    "write_back", "machine_replaced")
+_WEB_KEYS = ("web_suggestions", "web_checked_at")
 
 
 def refresh_missing_items(ir: dict[str, Any], *, add_new: bool = True) -> list[dict[str, Any]]:
@@ -1303,6 +1352,9 @@ def refresh_missing_items(ir: dict[str, Any], *, add_new: bool = True) -> list[d
     fresh_ids = {item["id"] for item in fresh}
     for item in fresh:
         old = by_id.get(item["id"])
+        if old and old.get("web_lookup") == item.get("web_lookup"):
+            # Found for exactly this question. If the question changed, the finding no longer applies.
+            item.update({key: old[key] for key in _WEB_KEYS if key in old})
         if old and old.get("status") not in (None, "open"):
             for key in _RESOLUTION_KEYS:
                 if key in old:

@@ -327,9 +327,12 @@ export const api = {
     }
     return body as { input_kind: string; content: string; source_name: string; filename: string; chars: number; sha256: string; upload_token?: string };
   },
-  supplement: (id: string, body: { text: string; targets_missing_item?: string; status?: string; origin?: AnswerOrigin }) =>
+  supplement: (id: string, body: { text: string; targets_missing_item?: string; status?: string; origin?: AnswerOrigin; only_if_open?: boolean }) =>
     // `missing_item_id` duplicates `targets_missing_item` for backends that named the field that way.
     post<any>(`/api/ingest/${enc(id)}/supplement`, { ...body, ...(body.targets_missing_item ? { missing_item_id: body.targets_missing_item } : {}) }),
+
+  /** Look up open gaps that a public source can answer. Saves suggestions with their sources; answers nothing. */
+  webSuggestions: (id: string) => post<{ enabled: boolean; checked: number; found: number; failed: number; remaining: number; scenario?: ScenarioIR }>(`/api/ingest/${enc(id)}/web-suggestions`),
 
   /** Take back a machine-filled answer: the item is open again and what the answer wrote is undone. */
   reopenSupplement: (id: string, itemId: string) => post<any>(`/api/ingest/${enc(id)}/supplement/${enc(itemId)}/reopen`),

@@ -15,8 +15,9 @@ from cr_contracts import iter_errors
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from app import store
-from app.cti.answers import MACHINE, retract_machine_answer, set_field_origin, snapshot
+from app import config, store
+from app.cti import web_lookup
+from app.cti.answers import AUTOMATIC, MACHINE, WEB, retract_machine_answer, set_field_origin, snapshot
 from app.cti.analysis import AnalysisError, analyze_source
 from app.cti.missing import refresh_missing_items
 from app.cti.parser import SourceParseError, parse_source
@@ -50,8 +51,11 @@ class SupplementRequest(BaseModel):
     service_id: str | None = None
     field: str | None = None
     value: str | int | None = None
-    # Who picked the answer: a person, or the one-click fill (a guess, shown as one).
-    origin: Literal["user", "machine"] = "user"
+    # Where the answer comes from: a person, the one-click fill (a guess, shown as one), or a value a
+    # web lookup found. For "web" the text must be a value this server found; its citations are used.
+    origin: Literal["user", "machine", "web"] = "user"
+    # The one-click fill sets this, so it can never replace an answer given in the meantime.
+    only_if_open: bool = False
 
     def target_id(self) -> str | None:
         return self.missing_item_id or self.targets_missing_item
@@ -225,7 +229,7 @@ _NON_ANSWER_RE = re.compile(
 
 
 def _write_back(ir: dict, collection: str, entity_id: str, field: str, value, *, strict: bool,
-                origin: str = "user") -> tuple[bool, str]:
+                origin: str = "user", citations: list[dict] | None = None) -> tuple[bool, str]:
     """Write one user-supplied value into a host/service field, with per-field provenance.
 
     Only the supplied field becomes user-sourced: the record's own source and
@@ -251,11 +255,11 @@ def _write_back(ir: dict, collection: str, entity_id: str, field: str, value, *,
             # Free text by nature. What matters to planning is whether the service runs at all.
             entity["configuration"] = value
             entity.setdefault("field_sources", {})["configuration"] = "user"
-            set_field_origin(entity, "configuration", origin)
+            set_field_origin(entity, "configuration", origin, citations)
             if _NOT_ENABLED_RE.search(value):
                 entity["lab_enabled"] = False
                 entity["field_sources"]["lab_enabled"] = "user"
-                set_field_origin(entity, "lab_enabled", origin)
+                set_field_origin(entity, "lab_enabled", origin, citations)
             else:
                 entity.pop("lab_enabled", None)
                 set_field_origin(entity, "lab_enabled", "user")
@@ -280,19 +284,21 @@ def _write_back(ir: dict, collection: str, entity_id: str, field: str, value, *,
             return fail(422, "OS and OS version are inconsistent.")
     entity[field] = value
     entity.setdefault("field_sources", {})[field] = "user"
-    set_field_origin(entity, field, origin)
+    set_field_origin(entity, field, origin, citations)
     return True, ""
 
 
-def _write_answer(ir: dict, item: dict | None, where: dict, value, *, strict: bool, origin: str) -> tuple[bool, str]:
+def _write_answer(ir: dict, item: dict | None, where: dict, value, *, strict: bool, origin: str,
+                  citations: list[dict] | None = None) -> tuple[bool, str]:
     """Write an answer into the field ``where`` names, and note on the item where it went."""
     collection, entity_id, field = str(where.get("collection")), str(where.get("id")), str(where.get("field"))
     entity = next((entry for entry in ir.get(collection, []) or [] if entry.get("id") == entity_id), None)
     before = snapshot(entity, (field, "lab_enabled") if field == "configuration" else (field,)) if entity else None
-    applied, reason = _write_back(ir, collection, entity_id, field, value, strict=strict, origin=origin)
+    applied, reason = _write_back(ir, collection, entity_id, field, value, strict=strict, origin=origin,
+                                  citations=citations)
     if applied and item is not None:
         item["applied_to"] = {"collection": collection, "id": entity_id, "field": field}
-        if origin == MACHINE and before:
+        if origin in AUTOMATIC and before:
             item["machine_replaced"] = before
     return applied, reason
 
@@ -311,10 +317,20 @@ def supplement(scenario_id: str, request: SupplementRequest):
     if target_id and target is None:
         raise HTTPException(status_code=404, detail="Missing item not found.")
 
+    citations: list[dict] | None = None
+    if request.origin == WEB:
+        found = web_lookup.suggestion_for(target, text)
+        if found is None:
+            raise HTTPException(status_code=422, detail="A web answer must be a value that a web lookup found for this item.")
+        if request.field or request.value is not None:
+            raise HTTPException(status_code=422, detail="A web answer cannot set another field or value.")
+        citations = found["citations"]
+    if request.only_if_open and target is not None and target.get("status") != "open":
+        raise HTTPException(status_code=409, detail="This item already has an answer.")
     if request.origin == MACHINE:
         if target is None:
             raise HTTPException(status_code=422, detail="A machine-filled answer must target a missing item.")
-        if target.get("status") != "open" and target.get("resolution_origin") != MACHINE:
+        if target.get("status") != "open" and target.get("resolution_origin") not in AUTOMATIC:
             raise HTTPException(status_code=409, detail="This item already has an answer. A machine-filled answer does not replace it.")
     if target is not None:
         # A new answer replaces a machine-filled one completely, also when the new answer is "unknown".
@@ -327,6 +343,7 @@ def supplement(scenario_id: str, request: SupplementRequest):
         **({"targets_missing_item": target_id} if target_id else {}),
         "source": "user",
         "origin": request.origin,
+        **({"citations": citations} if citations else {}),
     })
     if target is not None:
         _allowed = {"user_supplied", "substitute_chosen", "accepted_unknown"}
@@ -334,6 +351,9 @@ def supplement(scenario_id: str, request: SupplementRequest):
         target["resolution"] = text
         target["resolution_source"] = "user"
         target["resolution_origin"] = request.origin
+        target.pop("resolution_citations", None)
+        if citations:
+            target["resolution_citations"] = citations
 
     # Structured answers can be written directly to one selected entity. When
     # resolving a host-scoped missing item, its host_ref also selects the host.
@@ -353,7 +373,8 @@ def supplement(scenario_id: str, request: SupplementRequest):
         # The question itself says where its answer belongs; without this the answer would
         # only live in the resolution text and the planning modules would never see it.
         where = target["target"]
-        applied, reason = _write_answer(ir, target, where, text, strict=False, origin=request.origin)
+        applied, reason = _write_answer(ir, target, where, text, strict=False, origin=request.origin,
+                                        citations=citations)
         if applied:
             target.pop("write_back", None)
         else:
@@ -365,7 +386,33 @@ def supplement(scenario_id: str, request: SupplementRequest):
                 # A hedged guess settles nothing: keep the note, leave the question open.
                 target["status"] = "open"
 
-    return _save_answers(scenario_id, ir, "machine supplement" if request.origin == MACHINE else "user supplement")
+    return _save_answers(scenario_id, ir, {MACHINE: "machine supplement", WEB: "web supplement"}.get(request.origin, "user supplement"))
+
+
+@router.post("/{scenario_id}/web-suggestions")
+def web_suggestions(scenario_id: str):
+    """Look up open gaps that a public source can answer. Saves suggestions only; it answers nothing.
+
+    Off unless CR_WEB_SEARCH is set. A failed lookup leaves the item as it was.
+    """
+    ir = store.get(scenario_id)
+    if ir is None:
+        raise HTTPException(status_code=404, detail="Scenario not found.")
+    if not config.WEB_SEARCH:
+        return {"enabled": False, "checked": 0, "found": 0, "failed": 0, "remaining": 0}
+    results, summary = web_lookup.run(ir)
+    if results:
+        # The searches take time: put the findings on the scenario as it is now, not as it was.
+        ir = store.get(scenario_id)
+        if ir is None:
+            raise HTTPException(status_code=404, detail="Scenario not found.")
+        web_lookup.attach(ir, results)
+        errors = iter_errors("scenario-ir", ir)
+        if errors:
+            raise HTTPException(status_code=500, detail={"message": "Scenario IR failed contract validation.", "errors": errors})
+        # No new version: nothing the plan is built from has changed, so an approval stays valid.
+        ir = store.update(scenario_id, ir, note="web suggestions")
+    return {"enabled": True, **summary, "scenario": ir}
 
 
 @router.post("/{scenario_id}/supplement/{item_id}/reopen")
@@ -377,8 +424,8 @@ def reopen_machine_answer(scenario_id: str, item_id: str):
     target = next((item for item in ir.get("missing_items", []) if item.get("id") == item_id), None)
     if target is None:
         raise HTTPException(status_code=404, detail="Missing item not found.")
-    if target.get("resolution_origin") != MACHINE:
-        raise HTTPException(status_code=409, detail="Only a machine-filled answer can be set back to open.")
+    if target.get("resolution_origin") not in AUTOMATIC:
+        raise HTTPException(status_code=409, detail="Only a machine-filled or web answer can be set back to open.")
     retract_machine_answer(ir, target)
     return _save_answers(scenario_id, ir, "machine supplement taken back")
 

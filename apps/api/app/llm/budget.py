@@ -66,10 +66,12 @@ def current_spend() -> Spend:
 
 
 def check_can_spend(model: str, est_input_text: str, max_output_tokens: int,
-                    tier: str = "task") -> float:
-    """Raise BudgetExceeded if this call could push spend past the cap. Returns the max cost."""
+                    tier: str = "task", extra_usd: float = 0.0) -> float:
+    """Raise BudgetExceeded if this call could push spend past the cap. Returns the max cost.
+
+    ``extra_usd`` is what the call can cost besides its own tokens (hosted tools)."""
     in_tok = _est_input_tokens(est_input_text)
-    max_cost = estimate_cost(model, in_tok, max_output_tokens)
+    max_cost = estimate_cost(model, in_tok, max_output_tokens) + extra_usd
     spent = current_spend().total
     if tier == "batch" and spent >= config.BUDGET_STOP_BATCH_USD:
         raise BudgetExceeded(
@@ -87,8 +89,8 @@ def check_can_spend(model: str, est_input_text: str, max_output_tokens: int,
 
 
 def record(purpose: str, model: str, input_tokens: int, output_tokens: int,
-           cached: bool = False, agent: str = "") -> float:
-    cost = 0.0 if cached else estimate_cost(model, input_tokens, output_tokens)
+           cached: bool = False, agent: str = "", extra_usd: float = 0.0) -> float:
+    cost = 0.0 if cached else estimate_cost(model, input_tokens, output_tokens) + extra_usd
     with _LOCK, _conn() as c:
         c.execute(
             "INSERT INTO ledger(ts,purpose,model,input_tokens,output_tokens,est_cost_usd,cached,agent)"

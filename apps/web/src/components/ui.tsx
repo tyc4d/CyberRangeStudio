@@ -1,7 +1,7 @@
 // Shared presentational pieces used by every page.
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
-import type { AnswerOrigin, CheckStatus, EpistemicStatus, Evidence, Source } from "@contracts";
+import type { AnswerOrigin, WebCitation, CheckStatus, EpistemicStatus, Evidence, Source } from "@contracts";
 import type { ApiError } from "../lib/api";
 import { useScenario } from "../lib/scenario";
 import { getLocale, live, t, useT, type MsgKey } from "../i18n";
@@ -152,8 +152,30 @@ const SOURCE_LABEL: Record<Source, string> = live(() => ({ llm: t("source.llm"),
 /** A value the one-click fill picked. It is a guess; no person checked it one by one. */
 export const AutoTag = () => <span className="tag auto" title={t("source.machine.hint")} data-testid="machine-filled">{t("source.machine")}</span>;
 
-export function SourceTag({ source, origin }: { source?: Source; origin?: AnswerOrigin }) {
+/** The pages a web value was cited from, always shown as links beside the value. */
+export function CiteLinks({ citations }: { citations?: WebCitation[] }) {
+  const ok = (citations ?? []).filter((c) => /^https?:\/\//i.test(c.url));
+  if (!ok.length) return null;
+  return (
+    <span className="cites" data-testid="web-citations">
+      {ok.map((c) => <a key={c.url} href={c.url} target="_blank" rel="noopener noreferrer" title={c.url}>{c.title && c.title !== c.url ? `${c.title} (${new URL(c.url).hostname})` : c.url}</a>)}
+    </span>
+  );
+}
+/** A value a web lookup found. Not from the report and not typed by a person. */
+export const WebTag = ({ citations }: { citations?: WebCitation[] }) => (
+  <><span className="tag web" title={t("source.web.hint")} data-testid="web-sourced">{t("source.web")}</span>{citations?.length ? <> <CiteLinks citations={citations} /></> : null}</>
+);
+/** The mark for a host/service field no person supplied; nothing for the rest. */
+export function FieldOriginTag({ of, fields }: { of: { field_origins?: Record<string, "machine" | "web">; field_citations?: Record<string, WebCitation[]> }; fields: string[] }) {
+  const web = fields.filter((f) => of.field_origins?.[f] === "web");
+  const cites = [...new Map(web.flatMap((f) => of.field_citations?.[f] ?? []).map((c) => [c.url, c])).values()];
+  return <>{fields.some((f) => of.field_origins?.[f] === "machine") && <> <AutoTag /></>}{web.length > 0 && <> <WebTag citations={cites} /></>}</>;
+}
+
+export function SourceTag({ source, origin, citations }: { source?: Source; origin?: AnswerOrigin; citations?: WebCitation[] }) {
   if (origin === "machine") return <AutoTag />;
+  if (origin === "web") return <WebTag citations={citations} />;
   if (!source) return null;
   return <span className={`tag ${source === "user" ? "user" : ""}`} title={t("source.title", { source })}>{SOURCE_LABEL[source] ?? source}</span>;
 }

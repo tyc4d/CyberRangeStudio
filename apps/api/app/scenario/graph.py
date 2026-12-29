@@ -65,7 +65,7 @@ def reconcile_graph_sources(ir: dict[str, Any], current: dict[str, Any]) -> None
         relation.setdefault("confirmed", False)
 
 
-_ENTITY_BOOKKEEPING = {"id", "source", "epistemic_status", "field_sources", "field_origins", "evidence_refs", "service_refs"}
+_ENTITY_BOOKKEEPING = {"id", "source", "epistemic_status", "field_sources", "field_origins", "field_citations", "evidence_refs", "service_refs"}
 
 
 def mark_entity_field_edits(ir: dict[str, Any], current: dict[str, Any]) -> None:
@@ -84,11 +84,14 @@ def mark_entity_field_edits(ir: dict[str, Any], current: dict[str, Any]) -> None
             previous = before.get(item.get("id"))
             # Only the server says which fields were machine-filled; an edit cannot add or drop the mark.
             item.pop("field_origins", None)
+            item.pop("field_citations", None)
             if previous is None:
                 item.setdefault("source", "user")
                 continue
             if previous.get("field_origins"):
                 item["field_origins"] = dict(previous["field_origins"])
+            if previous.get("field_citations"):
+                item["field_citations"] = dict(previous["field_citations"])
             for key in set(item) | set(previous):
                 if key in _ENTITY_BOOKKEEPING:
                     continue

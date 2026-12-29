@@ -4,7 +4,11 @@
 export type EpistemicStatus = "supported" | "inferred" | "absent" | "insufficient";
 export type Source = "llm" | "user" | "stix" | "program";
 /** Who picked an answer: a person ("user", also when absent) or the one-click fill ("machine", a guess). */
-export type AnswerOrigin = "user" | "machine";
+export type AnswerOrigin = "user" | "machine" | "web";
+/** A page a web lookup cited. */
+export interface WebCitation { url: string; title: string }
+/** A value a web lookup found: public knowledge about a product, not a report fact. */
+export interface WebSuggestion { value: string; statement: string; citations: WebCitation[]; model?: string; retrieved_at: string }
 export type RelationKind = "temporal" | "dependency";
 export type CheckStatus = "PASS" | "FAIL" | "PARTIAL" | "NOT_TESTED";
 
@@ -81,8 +85,10 @@ export interface Host {
   source?: Source;
   /** Per-field provenance for values not from the record's own source: "user" (supplement) or "source_quote". */
   field_sources?: Record<string, "user" | "source_quote">;
-  /** Fields whose value came from a machine-filled answer (a guess). Removed when a person sets the field. */
-  field_origins?: Record<string, "machine">;
+  /** Fields whose value came from a machine-filled answer (a guess) or a web lookup. Removed when a person sets the field. */
+  field_origins?: Record<string, "machine" | "web">;
+  /** Cited pages for the fields marked "web". */
+  field_citations?: Record<string, WebCitation[]>;
 }
 
 export interface ServiceItem {
@@ -113,11 +119,14 @@ export interface ServiceItem {
   substitute_supplement_ref?: string;
   /** Supplement this service was derived from; such services have source "user". */
   supplement_ref?: string;
-  /** "machine" when that supplement was a machine-filled answer. */
+  /** "machine" or "web" when that supplement was not a person's answer. */
   origin?: AnswerOrigin;
+  citations?: WebCitation[];
   field_sources?: Record<string, "user" | "source_quote">;
-  /** Fields whose value came from a machine-filled answer (a guess). Removed when a person sets the field. */
-  field_origins?: Record<string, "machine">;
+  /** Fields whose value came from a machine-filled answer (a guess) or a web lookup. Removed when a person sets the field. */
+  field_origins?: Record<string, "machine" | "web">;
+  /** Cited pages for the fields marked "web". */
+  field_citations?: Record<string, WebCitation[]>;
 }
 
 export interface MissingItem {
@@ -130,6 +139,10 @@ export interface MissingItem {
   resolution?: string;
   resolution_source?: Source;
   resolution_origin?: AnswerOrigin;
+  resolution_citations?: WebCitation[];
+  web_suggestions?: WebSuggestion[];
+  /** When this question was looked up. Without `web_suggestions`: nothing citable was found. */
+  web_checked_at?: string;
   /** Where an answer to this question is written in the IR. */
   target?: { collection: "hosts" | "services"; id: string; field: string };
   /** Set when the answer was written to that field. */
@@ -179,6 +192,7 @@ export interface Supplement {
   /** "user": added beyond the report. `origin` says whether a person or the one-click fill picked it. */
   source: Source;
   origin?: AnswerOrigin;
+  citations?: WebCitation[];
   /** A machine-filled answer that was replaced or taken back. History only; planning ignores it. */
   superseded?: boolean;
   /** When the supplement fills a concrete field, it is written back to this host/service field. */

@@ -50,6 +50,22 @@ DEFAULT_PRICE = (10.0, 40.0)
 MODEL_CHEAP = os.getenv("CR_MODEL_CHEAP", "gpt-4.1-mini")   # parsing, formatting, small tasks
 MODEL_STRONG = os.getenv("CR_MODEL_STRONG", "gpt-5.1")       # hard attack-behavior analysis
 
+# Reasoning effort for reasoning-capable models (gpt-5.x/6.x). Empty = don't send the param
+# (the default for non-reasoning models like gpt-4.1-mini). Values: none|low|medium|high.
+# Reasoning models share max_output_tokens between reasoning and the answer, so a high effort on
+# a long extraction can exhaust the budget before the JSON finishes; "low" keeps room for output.
+REASONING_EFFORT = os.getenv("CR_REASONING_EFFORT", "").strip()
+
+# Web lookup for gap suggestions (OpenAI's hosted web_search tool). Off unless switched on: it costs
+# extra, and product names and CVE ids leave this system as search queries.
+WEB_SEARCH = os.getenv("CR_WEB_SEARCH", "").strip().lower() in {"1", "true", "yes", "on"}
+WEB_SEARCH_MODEL = os.getenv("CR_WEB_SEARCH_MODEL", "").strip() or MODEL_CHEAP
+WEB_SEARCH_TIMEOUT_S = float(os.getenv("CR_WEB_SEARCH_TIMEOUT_S", "60"))
+WEB_SEARCH_MAX_LOOKUPS = int(os.getenv("CR_WEB_SEARCH_MAX_LOOKUPS", "8"))  # per request
+WEB_SEARCH_MAX_CALLS = 3          # searches the model may run for one lookup
+WEB_SEARCH_CALL_USD = 0.01        # list price per search, on top of tokens
+WEB_SEARCH_CONTENT_TOKENS = 8000  # search text billed as input tokens, per search
+
 # Call limits
 MAX_OUTPUT_TOKENS = int(os.getenv("CR_MAX_OUTPUT_TOKENS", "4000"))
 MAX_RETRIES = int(os.getenv("CR_MAX_RETRIES", "2"))
