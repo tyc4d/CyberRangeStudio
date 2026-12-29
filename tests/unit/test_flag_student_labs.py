@@ -483,3 +483,89 @@ def test_a_cleanup_error_in_plain_words_does_not_name_the_flag_host(farm):
     assert live["state"] == "teardown_failed" and "guest said" in live["error"] and "on web" not in live["error"]
     operational = (farm.tmp / "labs.db").read_bytes() + (farm.tmp / "deployments.db").read_bytes()
     assert b"on web" not in operational and "on web" not in json.dumps(manager.records(SCN))
+
+
+# ----------------------------------------------------------------------------- sixth review
+
+class RemovedByOperator:
+    """The lab backend, plus a recovery that reports: this operation's own VM is gone and it is released."""
+
+    def __init__(self, farm, lab):
+        self.farm, self.lab = farm, lab
+
+    def __getattr__(self, name):
+        return getattr(self.farm, name)
+
+    def recover_flag_operation(self, operation_id, *, destroy=False):
+        return {"found": True, "released": True, "removed": True, "proof": "own_vm_destroyed", "vmid": self.lab["vmid"],
+                "scenario_id": SCN, "host_id": f"lab-s{self.lab['student_id']}", "operation_id": operation_id,
+                "generation_id": self.lab["generation_id"], "lab_host_id": None}
+
+
+def operator_client():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    store_auth.create_user("teach", "pw", "instructor")
+    token = store_auth.create_session(store_auth.get_user_by_username("teach")["id"])["token"]
+    return TestClient(app, headers={"Authorization": f"Bearer {token}"})
+
+
+def lab_state(lab_id):
+    return provisioning._row(lab_id)["state"]
+
+
+def test_recovery_is_not_a_success_while_the_students_lab_is_only_stopping(farm, monkeypatch):
+    """Sixth review: the operator removed the VM, the lab was ready, its teardown has been started but is
+    not finished. The answer must name the lab as still open, and become 200 only once it is closed."""
+    alice = student("alice")
+    lab = start(alice)
+    provisioning.set_backend_factory(lambda: RemovedByOperator(farm, lab))
+    teach = operator_client()
+    url = f"/api/instructor/flag-operations/{'a' * 32}/recover"
+
+    farm.down_fail = 99                                         # the lab's own teardown cannot finish yet
+    answer = teach.post(url, json={"destroy": True})
+    assert answer.status_code == 503, answer.text
+    assert answer.json()["detail"]["code"] == "recovery_not_finished"
+    assert answer.json()["detail"]["remaining"] == ["lab"] and lab_state(lab["lab_id"]) != "stopped"
+    assert provisioning.capacity()["in_use"] == 1               # and it still holds its slot
+
+    provisioning._update(lab["lab_id"], state="stopping")       # a teardown is on its way (the review's state)
+    answer = teach.post(url, json={"destroy": True})
+    assert answer.status_code == 503 and answer.json()["detail"]["remaining"] == ["lab"]
+    assert lab_state(lab["lab_id"]) == "stopping"
+
+    farm.down_fail = 0                                          # the teardown can finish now
+    provisioning._update(lab["lab_id"], state="teardown_failed")
+    answer = teach.post(url, json={"destroy": True})
+    assert answer.status_code == 200, answer.text
+    assert lab_state(lab["lab_id"]) == "stopped" and provisioning.capacity()["in_use"] == 0
+    assert state(alice) == "none"
+    assert teach.post(url, json={}).status_code == 200          # asking again: still closed, still 200
+
+
+@pytest.mark.parametrize("lab_state_now, closes", [
+    ("queued", True),              # nothing was built for it: it is simply stopped
+    ("provisioning", False),       # being built: only a stop request can be left for it
+    ("ready", False),              # its teardown is run at once; here that teardown cannot finish
+    ("stopping", False),           # a teardown is on its way; started is not finished
+    ("teardown_failed", False),    # a teardown that gave up; here it still cannot finish
+    ("stopped", True), ("error", True)])
+def test_every_lab_state_that_is_not_an_end_state_keeps_the_recovery_open(farm, lab_state_now, closes):
+    alice = student("alice")
+    lab = start(alice)
+    provisioning.set_backend_factory(lambda: RemovedByOperator(farm, lab))
+    teach = operator_client()
+    farm.down_fail = 99
+    provisioning._update(lab["lab_id"], state=lab_state_now)
+    answer = teach.post(f"/api/instructor/flag-operations/{'a' * 32}/recover", json={"destroy": True})
+    settle()
+    if closes:
+        assert answer.status_code == 200, answer.text
+        assert lab_state(lab["lab_id"]) in {"stopped", "error"}
+    else:
+        assert answer.status_code == 503 and "lab" in answer.json()["detail"]["remaining"], answer.text
+        assert lab_state(lab["lab_id"]) not in {"stopped", "error"}
+    from app.flags import rounds as flag_rounds
+    results = [e["result"] for e in flag_rounds.audit_log() if e["action"] == "recover_flag_operation"]
+    assert results[0] == "intent" and results[-1].endswith(":records_closed" if closes else ":still_open=lab")

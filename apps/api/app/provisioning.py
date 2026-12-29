@@ -931,13 +931,17 @@ def instance_removed(lab_id: str, vmid: int) -> str | None:
     if row is None:
         return None
     if row["state"] == "stopping":
-        return row["lab_id"]              # its teardown is already on its way
-    if row["state"] == "teardown_failed":
-        # Its teardown gave up while the VM was blocked. Nothing of the lab is left now, so one more run,
-        # done here and not in the background, closes it; the caller sees the lab closed when this returns.
+        return row["lab_id"]              # a teardown is on its way; the lab counts as open until it is done
+    if row["state"] in {"ready", "teardown_failed"}:
+        # Nothing of the lab is left on the farm. Its teardown is run here, not in the background, so that
+        # the caller can read the lab as closed when this returns (and as still open when it could not be
+        # closed). A lab that is ready is taken out of use first, exactly as a stop request does.
         with _Txn() as c:
-            c.execute("UPDATE student_labs SET cleanup_attempts=0, boot=?, updated_at=? WHERE lab_id=?",
-                      (_BOOT, time.time(), lab_id))
+            c.execute("UPDATE student_labs SET state=?, stop_requested=1, stop_reason=COALESCE(stop_reason, ?), "
+                      "cleanup_attempts=0, boot=?, updated_at=? WHERE lab_id=?",
+                      ("stopping" if row["state"] == "ready" else "teardown_failed", "operator_recovery", _BOOT,
+                       time.time(), lab_id))
+        _end_flag_round(lab_id)
         _teardown(lab_id)
     else:
         _request_stop(row["student_id"], "operator_recovery")
@@ -945,12 +949,15 @@ def instance_removed(lab_id: str, vmid: int) -> str | None:
 
 
 def lab_still_holds(lab_id: str, vmid: int) -> bool:
-    """True while this lab's own record still counts the removed VM as its lab: ready, being built or with a
-    teardown that gave up. A lab that is stopping is on its way out by itself."""
+    """True until this lab's own record is in an end state (``stopped`` or ``error``).
+
+    Every other state is open: ready, queued, being built, a teardown that gave up, and also ``stopping``.
+    A teardown that has only been started proves nothing; if the API stopped now, the lab would stay as it
+    is. ``stopped`` is written only after the verified cleanup."""
     with _Txn() as c:
         row = c.execute("SELECT state FROM student_labs WHERE lab_id=? AND (vmid=? OR target_vmid=?)",
                         (lab_id, vmid, vmid)).fetchone()
-    return row is not None and row["state"] in {"ready", "provisioning", "queued", "teardown_failed"}
+    return row is not None and row["state"] in LIVE_STATES
 
 
 def retry_cleanup(lab_id: str) -> dict[str, Any]:
