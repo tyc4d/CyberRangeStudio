@@ -90,16 +90,87 @@
     },
     "approval": {
       "type": "object",
-      "description": "Human approval of this topology and its connection rules. Deployment is refused unless approved=true and connections_digest matches the current plan.",
+      "description": "Human approval of this topology and its connection rules. Deployment is refused unless approved=true and connections_digest and placement_digest match the current plan.",
       "required": ["approved"],
       "properties": {
         "approved": { "type": "boolean" },
         "approved_by": { "type": "string" },
         "approved_at": { "type": "string" },
         "connections_digest": { "type": "string", "description": "sha256 over the plan connections at approval time; a later edit invalidates approval." },
+        "placement_digest": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "sha256 over the scoring objective and the flag placements at approval time; a later change invalidates approval." },
         "note": { "type": "string" }
       }
     },
+    "objectives": {
+      "type": "array",
+      "maxItems": 16,
+      "description": "Teaching objectives composed by the planner. Exactly one is the scoring objective.",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "epistemic_status"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "kind": { "type": "string", "enum": ["exfiltration", "capture_artifact"] },
+          "target_host": { "type": "string" },
+          "target_port": { "type": "integer" },
+          "target_data": { "type": "string" },
+          "description": { "type": "string", "description": "Instructor wording; may name hosts. Never shown to students." },
+          "student_brief": { "type": "string", "enum": ["exfiltration", "capture_artifact"], "description": "Key of the student-facing objective text. That text names no host and no location." },
+          "path": { "type": "array", "items": { "type": "string" } },
+          "reachable": { "type": "boolean", "description": "A search over the planned connections only; not proof that the data can be taken." },
+          "related_actions": { "type": "array", "items": { "type": "string" } },
+          "epistemic_status": { "type": "string", "enum": ["composed"] },
+          "rationale": { "type": "string" },
+          "flag_placement": { "$ref": "#/definitions/flag_placement" },
+          "flag_placement_note": { "type": "string", "maxLength": 800, "description": "Why flag_placement is null." }
+        },
+        "if": { "required": ["flag_placement"], "properties": { "flag_placement": { "type": "null" } } },
+        "then": { "required": ["flag_placement_note"] }
+      }
+    },
+    "scoring_objective_id": { "type": "string", "minLength": 1, "maxLength": 120, "description": "The one objective whose flag scores a lab round." },
     "notes": { "type": "array", "items": { "type": "string" } }
+  },
+  "definitions": {
+    "flag_placement": {
+      "description": "Where the platform plants the exercise flag: one whitelisted profile on one deployed host. Composed lab scaffolding. Never a flag value and never runtime state.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "profile", "host", "path", "mode", "basis", "epistemic_status", "rationale", "evidence_refs"],
+          "properties": {
+            "kind": { "const": "file" },
+            "profile": { "type": "string", "enum": ["container-tmp-file-v1"] },
+            "host": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "path": { "type": "string", "enum": ["/tmp/.cr-exercise/flag.txt"] },
+            "mode": { "type": "string", "enum": ["0444"] },
+            "basis": { "type": "string", "enum": ["exercise_artifact"], "description": "A file the platform placed for the exercise; never the source's own data." },
+            "epistemic_status": { "type": "string", "enum": ["composed"] },
+            "rationale": { "type": "string", "maxLength": 600 },
+            "evidence_refs": { "type": "array", "maxItems": 50, "items": { "type": "string", "maxLength": 200 } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "profile", "host", "database", "table", "column", "row_key", "basis", "epistemic_status", "rationale", "evidence_refs"],
+          "properties": {
+            "kind": { "const": "db_row" },
+            "profile": { "type": "string", "enum": ["postgres-synthetic-row-v1", "mysql-synthetic-row-v1", "mariadb-synthetic-row-v1"] },
+            "host": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "database": { "type": "string", "enum": ["postgres", "app"] },
+            "table": { "type": "string", "enum": ["customer_records", "app_accounts"] },
+            "column": { "type": "string", "enum": ["exercise_note"] },
+            "row_key": { "type": "integer", "enum": [9001] },
+            "basis": { "type": "string", "enum": ["source_sensitive_data"], "description": "One added row beside the synthetic data that the source's wording implies. The row is not source data." },
+            "epistemic_status": { "type": "string", "enum": ["composed"] },
+            "rationale": { "type": "string", "maxLength": 600 },
+            "evidence_refs": { "type": "array", "maxItems": 50, "items": { "type": "string", "maxLength": 200 } }
+          }
+        }
+      ]
+    }
   }
 }

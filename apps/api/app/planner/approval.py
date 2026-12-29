@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.flags.profiles import placement_digest
 from app.planner.topology import connections_digest
 
 
@@ -90,6 +91,13 @@ def topology_approval_state(ir: Any) -> dict[str, Any]:
     if approval.get("connections_digest") != connections_digest(plan):
         state.update(stale=True, code="topology_changed",
                      message="核准後拓樸連線已變更；請重新產生拓樸並核准。")
+        return state
+
+    # The flag placement is part of what was approved. A plan from before the flag contract has
+    # none and its approval records none; adding or changing one needs a new approval.
+    if approval.get("placement_digest") != placement_digest(plan):
+        state.update(stale=True, code="placement_changed",
+                     message="核准後旗標放置位置已變更；請重新核准拓樸。")
         return state
 
     state.update(deployable=True, code="approved",

@@ -152,7 +152,11 @@ def test_import_records_only_what_the_report_says(platform):
 
 def test_personal_data_report_becomes_a_deployable_plan_with_a_goal(platform):
     sid, generated = prepare(platform.api)
-    plan = ok(platform.api.get(f"/api/planning/{sid}/topology"))
+    # Where the objective (and so the flag) sits is shown to an instructor session only.
+    plan = ok(platform.as_user("teach").get(f"/api/planning/{sid}/topology"))
+    for client in (platform.api, platform.as_user("alice")):
+        (hidden,) = ok(client.get(f"/api/planning/{sid}/topology"))["objectives"]
+        assert not {"flag_placement", "target_host", "path", "description"} & set(hidden)
 
     (database,) = composed(plan["hosts"])
     assert database["id"] == DB and database["seed_data"]["synthetic"] is True and database["rationale"]

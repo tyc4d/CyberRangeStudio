@@ -38,6 +38,15 @@ def host(plan, host_id):
     return next(item for item in plan["hosts"] if item["id"] == host_id)
 
 
+def capture_only(plan):
+    """The plan without the platform's own capture objective, after proving that is all there is."""
+    (objective,) = plan["objectives"]
+    assert objective["kind"] == "capture_artifact" and plan["scoring_objective_id"] == objective["id"]
+    rest = {key: value for key, value in plan.items() if key not in {"objectives", "scoring_objective_id"}}
+    rest["notes"] = [note for note in rest.get("notes", []) if not note.startswith("No automatic flag")]
+    return rest if rest["notes"] else {key: value for key, value in rest.items() if key != "notes"}
+
+
 NGINX = [("a1", "exploited the nginx web server", "h1", "T1190")]
 
 
@@ -122,7 +131,8 @@ def test_generate_writes_a_safe_multi_host_compose_with_an_internal_only_databas
 ])
 def test_no_database_without_an_affirmed_personal_data_signal(name):
     ir = scenario(service="nginx", actions=[("a1", name, "h1", "T1190")])
-    assert attach_environment_plan(ir)["environment_plan"] == build_environment_plan(ir)
+    # Nothing from the source is added. The exercise still gets the platform's own capture objective.
+    assert capture_only(attach_environment_plan(ir)["environment_plan"]) == build_environment_plan(ir)
 
 
 def test_only_verified_evidence_counts_as_a_signal():
@@ -136,8 +146,11 @@ def test_only_verified_evidence_counts_as_a_signal():
 def test_nothing_is_composed_without_a_deployable_application():
     plan = attach_environment_plan(scenario(service="MOVEit Transfer", role="file transfer application", actions=[
         ("a1", "stole customer records from MOVEit Transfer", "h1", "T1041")]))["environment_plan"]
-    assert not composed(plan["hosts"]) and "objectives" not in plan
+    assert not composed(plan["hosts"])
     assert any("no application target can be deployed" in note for note in plan["notes"])
+    (objective,) = plan["objectives"]            # nothing deployable: no flag, and the plan says why
+    assert objective["kind"] == "capture_artifact" and objective["flag_placement"] is None
+    assert objective["flag_placement_note"] in plan["notes"]
 
 
 def test_an_extracted_internal_database_is_reused_not_duplicated():
@@ -182,7 +195,8 @@ def test_application_accounts_imply_an_identity_store_unless_the_source_names_on
     actions = [("a1", "exploited the nginx login portal", "h1", "T1190")]
     plan = attach_environment_plan(scenario(service="nginx", actions=actions))["environment_plan"]
     assert [h["id"] for h in composed(plan["hosts"])] == ["composed_identity_db"]
-    assert "objectives" not in plan
+    # An account store is no personal-data objective, and the flag never becomes an account in it.
+    assert [(o["kind"], o["flag_placement"]["host"]) for o in plan["objectives"]] == [("capture_artifact", "h1")]
     named = scenario(service="nginx", actions=actions, hosts=[{"id": "h2", "role": "Active Directory domain controller"}])
     assert not composed(attach_environment_plan(named)["environment_plan"]["hosts"])
 

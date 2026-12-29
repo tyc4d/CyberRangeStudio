@@ -209,11 +209,43 @@ export interface EnvNetwork { id: string; segment?: string; internal?: boolean; 
 export interface EnvConnection { from_host: string; to_host: string; port?: number; protocol?: "tcp" | "udp"; reason?: string; }
 export interface EnvAccessRule { from?: string; to?: string; port?: number; action?: "allow" | "deny"; }
 
+interface FlagPlacementBase { host: string; epistemic_status: "composed"; rationale: string; evidence_refs: string[]; }
+/** Where the platform plants the exercise flag. A whitelisted profile; never a flag value or runtime state. */
+export type FlagPlacement =
+  | (FlagPlacementBase & { kind: "file"; profile: "container-tmp-file-v1"; path: string; mode: string; basis: "exercise_artifact" })
+  | (FlagPlacementBase & { kind: "db_row"; profile: "postgres-synthetic-row-v1" | "mysql-synthetic-row-v1" | "mariadb-synthetic-row-v1";
+      database: string; table: string; column: string; row_key: number; basis: "source_sensitive_data" });
+export type ObjectiveKind = "exfiltration" | "capture_artifact";
+export interface EnvObjective {
+  id: string;
+  kind: ObjectiveKind;
+  epistemic_status: "composed";
+  target_host?: string;
+  target_port?: number;
+  target_data?: string;
+  /** Instructor wording; may name hosts. */
+  description?: string;
+  /** Key of the student-facing objective text; that text names no host. */
+  student_brief?: ObjectiveKind;
+  path?: string[];
+  /** A search over the planned connections only. */
+  reachable?: boolean;
+  related_actions?: string[];
+  rationale?: string;
+  /** Absent for a student. null means no flag can be planted; see flag_placement_note. */
+  flag_placement?: FlagPlacement | null;
+  flag_placement_note?: string;
+}
+/** Runtime state of one lab round's flag. Never part of the Scenario IR. */
+export type FlagState = "planned" | "planting" | "planted" | "failed" | "unsupported" | "unknown";
+
 export interface EnvironmentPlan {
   hosts: EnvHost[];
   networks: EnvNetwork[];
   connections?: EnvConnection[];
   access_rules?: EnvAccessRule[];
+  objectives?: EnvObjective[];
+  scoring_objective_id?: string;
   notes?: string[];
 }
 

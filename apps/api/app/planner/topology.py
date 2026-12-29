@@ -11,6 +11,7 @@ from cr_contracts import iter_errors
 
 from app.cti.answers import MACHINE, machine_filled
 from app.cti.missing import is_attacker_role, is_communication_description, literal_external_destinations
+from app.flags.profiles import add_flag_objective
 from app.planner.catalogue import component_by_id
 from app.planner.synthetic_data import IDENTITY_DATASET, PII_DATASET, SEED_TABLES
 
@@ -802,7 +803,7 @@ def compose_environment_plan(ir: dict[str, Any], base_plan: dict[str, Any], *, m
             plan.setdefault("notes", []).append(
                 "Personal data is involved, but no application target can be deployed from verified evidence, so no "
                 "supporting infrastructure was composed. Supply a deployable service for the application first.")
-        return plan
+        return _with_flag_objective(plan, None)
     app_service, app_refs = _application_evidence(ir, primary) or ("", [])
 
     def add_host(name: str, role: str, component_id: str, rationale: str, signal_refs: list[str] = (),
@@ -904,6 +905,12 @@ def compose_environment_plan(ir: dict[str, Any], base_plan: dict[str, Any], *, m
         plan["verify_blocked"] = [*plan.get("verify_blocked", []), *blocked]
     if notes:
         plan["notes"] = list(dict.fromkeys([*plan.get("notes", []), *notes]))
+    return _with_flag_objective(plan, pii[1] if pii else None)
+
+
+def _with_flag_objective(plan: dict[str, Any], pii_refs: list[str] | None) -> dict[str, Any]:
+    """Every teaching plan names its one scoring objective and where its flag goes, before approval."""
+    add_flag_objective(plan, pii_refs=pii_refs)
     errors = iter_errors("environment-plan", plan)
     if errors:
         raise ValueError(f"Composed environment_plan failed validation: {errors}")

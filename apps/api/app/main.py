@@ -1,9 +1,11 @@
 """CyberRange API. Single FastAPI process. Routers are owned per-module (see docs/decisions/0001)."""
 from __future__ import annotations
 
+import json
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from app.llm import budget
 from app.net_guard import CORS_ORIGINS, WebSocketGuard, source_allowed
@@ -25,6 +27,31 @@ async def restrict_source_ip(request: Request, call_next):
     if not source_allowed(request.client.host if request.client else None):
         return JSONResponse({"detail": "source address not allowed"}, status_code=403)
     return await call_next(request)
+
+
+@app.middleware("http")
+async def hide_flag_placement(request: Request, call_next):
+    """Where an exercise flag is planted is for instructors only, whichever route returns a plan.
+
+    Any JSON response that carries a flag placement is rewritten without it unless the caller holds an
+    instructor session. Fail closed: no session, a student session or an unreadable body all get the
+    filtered form (or, for an unreadable body, an error)."""
+    response = await call_next(request)
+    if not response.headers.get("content-type", "").startswith("application/json"):
+        return response
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    headers = {key: value for key, value in response.headers.items() if key.lower() != "content-length"}
+    if b"flag_placement" in body:
+        from app import store_auth
+        from app.auth import bearer_token
+        from app.flags.profiles import hide_placement
+        user = store_auth.get_session_user(bearer_token(request.headers.get("authorization")) or "")
+        if user is None or user["role"] != "instructor":
+            try:
+                body = json.dumps(hide_placement(json.loads(body)), ensure_ascii=False).encode("utf-8")
+            except ValueError:
+                return JSONResponse({"detail": "response could not be filtered"}, status_code=500)
+    return Response(content=body, status_code=response.status_code, headers=headers)
 
 
 @app.get("/api/health")
