@@ -16,6 +16,7 @@ from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from app import store
+from app.cti.answers import MACHINE, retract_machine_answer, set_field_origin, snapshot
 from app.cti.analysis import AnalysisError, analyze_source
 from app.cti.missing import refresh_missing_items
 from app.cti.parser import SourceParseError, parse_source
@@ -49,6 +50,8 @@ class SupplementRequest(BaseModel):
     service_id: str | None = None
     field: str | None = None
     value: str | int | None = None
+    # Who picked the answer: a person, or the one-click fill (a guess, shown as one).
+    origin: Literal["user", "machine"] = "user"
 
     def target_id(self) -> str | None:
         return self.missing_item_id or self.targets_missing_item
@@ -221,7 +224,8 @@ _NON_ANSWER_RE = re.compile(
     r"\b(?:maybe|perhaps|probably|possibly|might\s+be|i\s+(?:think|guess)|not\s+certain)\b", re.IGNORECASE)
 
 
-def _write_back(ir: dict, collection: str, entity_id: str, field: str, value, *, strict: bool) -> tuple[bool, str]:
+def _write_back(ir: dict, collection: str, entity_id: str, field: str, value, *, strict: bool,
+                origin: str = "user") -> tuple[bool, str]:
     """Write one user-supplied value into a host/service field, with per-field provenance.
 
     Only the supplied field becomes user-sourced: the record's own source and
@@ -247,11 +251,14 @@ def _write_back(ir: dict, collection: str, entity_id: str, field: str, value, *,
             # Free text by nature. What matters to planning is whether the service runs at all.
             entity["configuration"] = value
             entity.setdefault("field_sources", {})["configuration"] = "user"
+            set_field_origin(entity, "configuration", origin)
             if _NOT_ENABLED_RE.search(value):
                 entity["lab_enabled"] = False
                 entity["field_sources"]["lab_enabled"] = "user"
+                set_field_origin(entity, "lab_enabled", origin)
             else:
                 entity.pop("lab_enabled", None)
+                set_field_origin(entity, "lab_enabled", "user")
             return True, ""
         if not strict and (len(value) > _MAX_FIELD_VALUE_CHARS or "\n" in value):
             return False, "回答是一段說明而不是單一欄位值，已保留為補充文字，未寫入欄位。"
@@ -273,7 +280,21 @@ def _write_back(ir: dict, collection: str, entity_id: str, field: str, value, *,
             return fail(422, "OS and OS version are inconsistent.")
     entity[field] = value
     entity.setdefault("field_sources", {})[field] = "user"
+    set_field_origin(entity, field, origin)
     return True, ""
+
+
+def _write_answer(ir: dict, item: dict | None, where: dict, value, *, strict: bool, origin: str) -> tuple[bool, str]:
+    """Write an answer into the field ``where`` names, and note on the item where it went."""
+    collection, entity_id, field = str(where.get("collection")), str(where.get("id")), str(where.get("field"))
+    entity = next((entry for entry in ir.get(collection, []) or [] if entry.get("id") == entity_id), None)
+    before = snapshot(entity, (field, "lab_enabled") if field == "configuration" else (field,)) if entity else None
+    applied, reason = _write_back(ir, collection, entity_id, field, value, strict=strict, origin=origin)
+    if applied and item is not None:
+        item["applied_to"] = {"collection": collection, "id": entity_id, "field": field}
+        if origin == MACHINE and before:
+            item["machine_replaced"] = before
+    return applied, reason
 
 
 @router.post("/{scenario_id}/supplement")
@@ -290,18 +311,29 @@ def supplement(scenario_id: str, request: SupplementRequest):
     if target_id and target is None:
         raise HTTPException(status_code=404, detail="Missing item not found.")
 
+    if request.origin == MACHINE:
+        if target is None:
+            raise HTTPException(status_code=422, detail="A machine-filled answer must target a missing item.")
+        if target.get("status") != "open" and target.get("resolution_origin") != MACHINE:
+            raise HTTPException(status_code=409, detail="This item already has an answer. A machine-filled answer does not replace it.")
+    if target is not None:
+        # A new answer replaces a machine-filled one completely, also when the new answer is "unknown".
+        retract_machine_answer(ir, target)
+
     supplement_id = "supplement-" + uuid.uuid4().hex[:12]
     ir.setdefault("supplements", []).append({
         "id": supplement_id,
         "text": text,
         **({"targets_missing_item": target_id} if target_id else {}),
         "source": "user",
+        "origin": request.origin,
     })
     if target is not None:
         _allowed = {"user_supplied", "substitute_chosen", "accepted_unknown"}
         target["status"] = request.status if request.status in _allowed else "user_supplied"
         target["resolution"] = text
         target["resolution_source"] = "user"
+        target["resolution_origin"] = request.origin
 
     # Structured answers can be written directly to one selected entity. When
     # resolving a host-scoped missing item, its host_ref also selects the host.
@@ -315,16 +347,14 @@ def supplement(scenario_id: str, request: SupplementRequest):
             collection, entity_id = "hosts", host_id
         else:
             raise HTTPException(status_code=422, detail="host_id or service_id is required for a structured supplement.")
-        _write_back(ir, collection, entity_id, request.field, request.value, strict=True)
-        if target is not None:
-            target["applied_to"] = {"collection": collection, "id": entity_id, "field": request.field}
+        _write_answer(ir, target, {"collection": collection, "id": entity_id, "field": request.field}, request.value,
+                      strict=True, origin=request.origin)
     elif target is not None and isinstance(target.get("target"), dict) and target["status"] != "accepted_unknown":
         # The question itself says where its answer belongs; without this the answer would
         # only live in the resolution text and the planning modules would never see it.
         where = target["target"]
-        applied, reason = _write_back(ir, str(where.get("collection")), str(where.get("id")), str(where.get("field")), text, strict=False)
+        applied, reason = _write_answer(ir, target, where, text, strict=False, origin=request.origin)
         if applied:
-            target["applied_to"] = dict(where)
             target.pop("write_back", None)
         else:
             target["write_back"] = reason
@@ -335,8 +365,27 @@ def supplement(scenario_id: str, request: SupplementRequest):
                 # A hedged guess settles nothing: keep the note, leave the question open.
                 target["status"] = "open"
 
+    return _save_answers(scenario_id, ir, "machine supplement" if request.origin == MACHINE else "user supplement")
+
+
+@router.post("/{scenario_id}/supplement/{item_id}/reopen")
+def reopen_machine_answer(scenario_id: str, item_id: str):
+    """Take back a machine-filled answer: undo what it wrote and set the item to open again."""
+    ir = store.get(scenario_id)
+    if ir is None:
+        raise HTTPException(status_code=404, detail="Scenario not found.")
+    target = next((item for item in ir.get("missing_items", []) if item.get("id") == item_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Missing item not found.")
+    if target.get("resolution_origin") != MACHINE:
+        raise HTTPException(status_code=409, detail="Only a machine-filled answer can be set back to open.")
+    retract_machine_answer(ir, target)
+    return _save_answers(scenario_id, ir, "machine supplement taken back")
+
+
+def _save_answers(scenario_id: str, ir: dict, note: str):
     ir["missing_items"] = refresh_missing_items(ir)
     errors = iter_errors("scenario-ir", ir)
     if errors:
         raise HTTPException(status_code=500, detail={"message": "Supplemented Scenario IR failed contract validation.", "errors": errors})
-    return store.update(scenario_id, ir, note="user supplement", bump_version=True)
+    return store.update(scenario_id, ir, note=note, bump_version=True)

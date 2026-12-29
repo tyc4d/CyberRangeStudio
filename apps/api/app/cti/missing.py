@@ -1280,7 +1280,8 @@ def calculate_missing_items(ir: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
-_RESOLUTION_KEYS = ("status", "resolution", "resolution_source", "applied_to", "write_back")
+_RESOLUTION_KEYS = ("status", "resolution", "resolution_source", "resolution_origin", "applied_to", "write_back",
+                    "machine_replaced")
 
 
 def refresh_missing_items(ir: dict[str, Any], *, add_new: bool = True) -> list[dict[str, Any]]:

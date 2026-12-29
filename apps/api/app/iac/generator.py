@@ -605,6 +605,8 @@ def inspect_plan(plan: Any, scenario_id: str) -> tuple[dict[str, Any], dict[str,
             host_report["substitute"] = True
             host_report["substitute_for"] = str(host["substitute_for"])
             host_report["substitute_basis"] = str(host.get("substitute_basis") or "catalogue_substitute")
+            if host.get("substitute_origin"):
+                host_report["substitute_origin"] = str(host["substitute_origin"])
         if resolved.get("base_image"):
             host_report["base_image"] = resolved["base_image"]
         if resolved.get("catalogue"):

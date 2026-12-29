@@ -12,7 +12,7 @@ import {
 } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
-import { ApiNotice, Empty, Notice } from "./ui";
+import { ApiNotice, AutoTag, Empty, Notice } from "./ui";
 import { useI18n, type MsgKey, type Vars } from "../i18n";
 
 /* ---------- shared UI translations ---------- */
@@ -236,7 +236,14 @@ function OverrideEditor({ item, entries, busy, onApply, s }: {
 }
 
 /* ---------- one row (+ its editor) ---------- */
-function Row({ item, open, onToggle, s }: { item: InventoryItem; open: boolean; onToggle: () => void; s: S }) {
+/** Where a version that is not from the report came from. The resolver only sees the value and would call it "stated". */
+type Given = "machine" | "user" | null;
+function givenVersion(ir: ScenarioIR, item: InventoryItem): Given {
+  const rec = item.ref_kind === "host" ? ir.hosts?.find((h) => h.id === item.ref_id) : ir.services?.find((x) => x.id === item.ref_id);
+  const field = item.ref_kind === "host" ? "os_version" : "version";
+  return rec?.field_origins?.[field] ? "machine" : rec?.field_sources?.[field] === "user" ? "user" : null;
+}
+function Row({ item, given, open, onToggle, s }: { item: InventoryItem; given: Given; open: boolean; onToggle: () => void; s: S }) {
   const r = item.resolution;
   const ov = item.override;
   const ovLabel: Key | null = ov ? (ov.action === "accept" ? "overriddenAccept" : ov.action === "replace" ? "overriddenReplace" : "overriddenVersion") : null;
@@ -244,7 +251,7 @@ function Row({ item, open, onToggle, s }: { item: InventoryItem; open: boolean; 
     <tr data-testid={`inv-row-${item.ref_id}`}>
       <td>
         <div style={{ fontWeight: 600 }}>{item.name}</div>
-        <div className="muted" style={{ fontSize: 14 }}>{item.version ? s("stated", { v: item.version }) : s("noVersion")}</div>
+        <div className="muted" style={{ fontSize: 14 }}>{item.version ? (given ? `${s("versionLabel")} ${item.version}` : s("stated", { v: item.version })) : s("noVersion")}</div>
         {item.cves?.length ? <div className="muted mono" style={{ fontSize: 14 }}>{s("cited", { c: item.cves.join(", ") })}</div> : null}
         <div className="mono muted" style={{ fontSize: 14 }}>{item.ref_kind}:{item.ref_id}</div>
       </td>
@@ -277,7 +284,7 @@ function Row({ item, open, onToggle, s }: { item: InventoryItem; open: boolean; 
         )}
       </td>
       <td>{r.reproduces_cve.length ? r.reproduces_cve.map((c) => <div key={c} className="mono">{c}</div>) : <span className="muted">{s("noCve")}</span>}</td>
-      <td><BasisTag basis={r.version_basis} s={s} /></td>
+      <td>{given === "machine" && r.version_basis !== "substituted" && !ov ? <AutoTag /> : <BasisTag basis={given && r.version_basis === "stated" ? "user_supplied" : r.version_basis} s={s} />}</td>
       <td style={{ textAlign: "right" }}>
         <button className="small" disabled={item.ref_kind === "host" && !ov} title={item.ref_kind === "host" ? s("hostOverrideUnavailable") : undefined}
           aria-expanded={open} onClick={onToggle} data-testid={`inv-edit-${item.ref_id}`}>{open ? s("close") : s("edit")}</button>
@@ -347,7 +354,7 @@ export function InventoryPanel({ ir }: { ir: ScenarioIR }) {
               <tbody>
                 {list.map((item) => {
                   const open = openId === item.ref_id;
-                  return <Row key={item.ref_id} item={item} open={open} s={s} onToggle={() => setOpenId(open ? null : item.ref_id)} />;
+                  return <Row key={item.ref_id} item={item} given={givenVersion(ir, item)} open={open} s={s} onToggle={() => setOpenId(open ? null : item.ref_id)} />;
                 })}
               </tbody>
             </table>

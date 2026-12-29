@@ -6,6 +6,8 @@ from typing import Any
 
 from cr_contracts import iter_errors
 
+from app.cti.answers import set_field_origin
+
 
 def validate_ir(ir: dict[str, Any]) -> list[str]:
     errors = iter_errors("scenario-ir", ir)
@@ -63,7 +65,7 @@ def reconcile_graph_sources(ir: dict[str, Any], current: dict[str, Any]) -> None
         relation.setdefault("confirmed", False)
 
 
-_ENTITY_BOOKKEEPING = {"id", "source", "epistemic_status", "field_sources", "evidence_refs", "service_refs"}
+_ENTITY_BOOKKEEPING = {"id", "source", "epistemic_status", "field_sources", "field_origins", "evidence_refs", "service_refs"}
 
 
 def mark_entity_field_edits(ir: dict[str, Any], current: dict[str, Any]) -> None:
@@ -80,12 +82,17 @@ def mark_entity_field_edits(ir: dict[str, Any], current: dict[str, Any]) -> None
             if not isinstance(item, dict):
                 continue
             previous = before.get(item.get("id"))
+            # Only the server says which fields were machine-filled; an edit cannot add or drop the mark.
+            item.pop("field_origins", None)
             if previous is None:
                 item.setdefault("source", "user")
                 continue
+            if previous.get("field_origins"):
+                item["field_origins"] = dict(previous["field_origins"])
             for key in set(item) | set(previous):
                 if key in _ENTITY_BOOKKEEPING:
                     continue
                 old, new = previous.get(key), item.get(key)
                 if old != new and not (old in _EMPTY and new in _EMPTY):
                     item.setdefault("field_sources", {})[key] = "user"
+                    set_field_origin(item, key, "user")

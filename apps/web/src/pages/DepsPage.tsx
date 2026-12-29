@@ -7,7 +7,7 @@ import { useScenario } from "../lib/scenario";
 import { BasisTag, basisOf, type Versioned } from "../components/VersionBasis";
 import { RefIssuesNotice } from "../components/RefIssues";
 import { InventoryPanel } from "../components/InventoryPanel";
-import { ApiNotice, Busy, DataView, Empty, EpistemicBadge, Metric, NextStep, Notice, PageHead, ScenarioGate, SourceTag } from "../components/ui";
+import { ApiNotice, AutoTag, Busy, DataView, Empty, EpistemicBadge, Metric, NextStep, Notice, PageHead, ScenarioGate, SourceTag } from "../components/ui";
 
 function ServiceRow({ s, hosts }: { s: ServiceItem; hosts?: string[] }) {
   return (
@@ -18,6 +18,7 @@ function ServiceRow({ s, hosts }: { s: ServiceItem; hosts?: string[] }) {
       </td>
       <td>
         <span className="mono">{s.version ?? <span className="muted">{t("dep.notStated")}</span>}</span>
+        {(s.field_origins?.version || s.field_origins?.lab_version) && <> <AutoTag /></>}
         {basisOf(s as Versioned) && (
           <div style={{ marginTop: 4, fontSize: 13 }}>
             <BasisTag of={s as Versioned} />
@@ -31,11 +32,12 @@ function ServiceRow({ s, hosts }: { s: ServiceItem; hosts?: string[] }) {
           : (s as { no_component?: boolean }).no_component
             ? <span className="status-FAIL" title={t("dep.noComp.hint")}>{t("dep.noComp")}</span>
             : <span className="muted">{t("dep.unmapped")}</span>}
-        {s.is_substitute && <span className="tag sub" style={{ marginLeft: 6 }} title={t("dep.sub.hint")}>{(s as { substitute_basis?: string }).substitute_basis === "user_chosen" ? t("dep.subMine") : t("dep.sub")}</span>}
+        {s.is_substitute && <span className="tag sub" style={{ marginLeft: 6 }} title={t("dep.sub.hint")}>{(s as { substitute_basis?: string }).substitute_basis === "user_chosen" && !s.field_origins?.catalogue_component ? t("dep.subMine") : t("dep.sub")}</span>}
+        {s.field_origins?.catalogue_component && <> <AutoTag /></>}
       </td>
       <td>{s.cve?.length ? s.cve.map((c) => <div key={c} className="mono">{c}</div>) : <span className="muted">—</span>}</td>
       <td><EpistemicBadge status={s.epistemic_status} /></td>
-      <td><SourceTag source={s.source} /></td>
+      <td><SourceTag source={s.source} origin={s.origin} /></td>
     </tr>
   );
 }
@@ -115,7 +117,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
                   {hosts.map((h) => (
                     <tr key={h.id}>
                       <td><div style={{ fontWeight: 600 }}>{h.role}</div><div className="mono muted">{h.id}</div></td>
-                      <td>{h.os ? `${h.os}${h.os_version ? ` ${h.os_version}` : ""}` : <span className="muted">{t("dep.unknown")}</span>}</td>
+                      <td>{h.os ? `${h.os}${h.os_version ? ` ${h.os_version}` : ""}` : <span className="muted">{t("dep.unknown")}</span>}{(h.field_origins?.os || h.field_origins?.os_version) && <> <AutoTag /></>}</td>
                       <td>
                         {h.service_refs?.length ? h.service_refs.map((r) => {
                           const s = svcById.get(r);

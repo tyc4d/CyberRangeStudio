@@ -3,7 +3,7 @@ import { t } from "../i18n";
 // Endpoint paths other than health/budget/_routers, /scenario/list, /scenario/{id} and /ingest/analyze
 // are the frontend's working assumption (see apps/web/README.md). They live only in this file.
 import type {
-  ScenarioIR, ValidationReport, InventoryOverride,
+  AnswerOrigin, ScenarioIR, ValidationReport, InventoryOverride,
   ValidationPlan, PocManifest, ExecutionResult, ChainValidation, ExportManifest,
 } from "@contracts";
 
@@ -327,9 +327,12 @@ export const api = {
     }
     return body as { input_kind: string; content: string; source_name: string; filename: string; chars: number; sha256: string; upload_token?: string };
   },
-  supplement: (id: string, body: { text: string; targets_missing_item?: string; status?: string }) =>
+  supplement: (id: string, body: { text: string; targets_missing_item?: string; status?: string; origin?: AnswerOrigin }) =>
     // `missing_item_id` duplicates `targets_missing_item` for backends that named the field that way.
     post<any>(`/api/ingest/${enc(id)}/supplement`, { ...body, ...(body.targets_missing_item ? { missing_item_id: body.targets_missing_item } : {}) }),
+
+  /** Take back a machine-filled answer: the item is open again and what the answer wrote is undone. */
+  reopenSupplement: (id: string, itemId: string) => post<any>(`/api/ingest/${enc(id)}/supplement/${enc(itemId)}/reopen`),
 
   // module 4-5 planning
   analyzeDependencies: (id: string) => post<any>(`/api/planning/${enc(id)}/dependencies`),

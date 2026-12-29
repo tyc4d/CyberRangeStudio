@@ -74,9 +74,13 @@ export function VersionBasisCard({ ir, context }: { ir: ScenarioIR; context: "ia
 /* ---------- substitutes: a host whose image stands in for the software the report names ---------- */
 export const SUBSTITUTE_BASIS: Record<string, { label: string; explain: string }> = live(() => ({
   user_chosen: { label: t("sub.user"), explain: t("sub.user.explain") },
+  machine: { label: t("sub.machine"), explain: t("sub.machine.explain") },
   catalogue_substitute: { label: t("sub.catalogue"), explain: t("sub.catalogue.explain") },
 }));
-interface PlanHostX { id: string; role?: string; image_hint?: string; substitute_for?: string; substitute_basis?: string; services?: { name?: string; port?: number; stated_port?: number; port_basis?: string }[] }
+/** Who picked the stand-in. The one-click fill is not a person's choice, whatever the basis says. */
+export const substituteBasis = (h: { substitute_basis?: string; substitute_origin?: string }): string =>
+  h.substitute_origin === "machine" ? "machine" : h.substitute_basis ?? "";
+interface PlanHostX { id: string; role?: string; image_hint?: string; substitute_for?: string; substitute_basis?: string; substitute_origin?: string; services?: { name?: string; port?: number; stated_port?: number; port_basis?: string }[] }
 export interface SubstituteRow { hostId: string; hostName: string; original: string; image?: string; basis: string; ports: { name?: string; port?: number; stated: number }[] }
 /** Hosts the plan deploys with a stand-in, and services whose port had to follow the stand-in. Straight from the plan. */
 export function substituteRows(ir: ScenarioIR): SubstituteRow[] {
@@ -84,7 +88,7 @@ export function substituteRows(ir: ScenarioIR): SubstituteRow[] {
   return hosts.flatMap((h) => {
     const ports = (h.services ?? []).filter((s) => s.port_basis === "substitute_default" && typeof s.stated_port === "number").map((s) => ({ name: s.name, port: s.port, stated: s.stated_port! }));
     if (!h.substitute_for && !ports.length) return [];
-    return [{ hostId: h.id, hostName: h.role || h.id, original: h.substitute_for ?? "", image: h.image_hint, basis: h.substitute_basis ?? "", ports }];
+    return [{ hostId: h.id, hostName: h.role || h.id, original: h.substitute_for ?? "", image: h.image_hint, basis: substituteBasis(h), ports }];
   });
 }
 

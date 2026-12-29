@@ -53,6 +53,12 @@ Schema JSON 本身未改；下列欄位已加進 `src/types.ts`，由模組 1/2/
 | environment_plan.hosts[] | `version_basis`、`deployed_version` | 同上，僅在 `assumed`／`substituted` 時出現 |
 | environment_plan.hosts[] | `substitute_for`、`substitute_basis` | 這台主機的映像是替代品：被頂替的原服務名稱；`user_chosen` 或 `catalogue_substitute` |
 | environment_plan.hosts[].services[] | `stated_port`、`port_basis` | 替代品不支援原埠時：原文的埠；`substitute_default` 表示 `port` 是替代元件的埠 |
+| supplements[]、missing_items[] | `origin`、`resolution_origin` | 答案由誰選定：`user`（人，未填視同）或 `machine`（一鍵自動補齊，屬推論）。`source` 仍為 `user`，表示內容不在原文 |
+| supplements[] | `superseded` | 自動補齊的答案已被取代或收回；保留為紀錄，規劃不採用 |
+| host、service | `field_origins` | 由自動補齊寫入的欄位（值為 `machine`）；人員修改該欄位後移除 |
+| service | `origin` | `machine`：此服務由自動補齊的答案產生 |
+| environment_plan.hosts[] | `substitute_origin` | `machine`：替代品由自動補齊選定，不是人員選定 |
+| missing_items[] | `machine_replaced` | 自動補齊寫入前的原值，供收回時還原 |
 
 ## 2026-11-16 Round-2 新增的選用欄位
 

@@ -1,4 +1,4 @@
-import { BasisTag, SUBSTITUTE_BASIS, type Versioned } from "../components/VersionBasis";
+import { BasisTag, SUBSTITUTE_BASIS, substituteBasis, type Versioned } from "../components/VersionBasis";
 import { t, useI18n } from "../i18n";
 import { RefIssuesNotice } from "../components/RefIssues";
 import { useMemo, useState } from "react";
@@ -13,10 +13,10 @@ import { BARRIER, EDGE, GRID, ROUTE } from "../lib/palette";
 import type { PlanX } from "../lib/plan";
 import { layeredLayout } from "../lib/layout";
 import { useScenario } from "../lib/scenario";
-import { ApiNotice, Busy, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGate } from "../components/ui";
+import { ApiNotice, AutoTag, Busy, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGate } from "../components/ui";
 
 /** Plan-host fields the backend writes that the shared TS type may not list yet. `ip` is shown only when the plan really carries one. */
-type HostX = EnvHost & { exposure_basis?: string; deployable?: boolean; substitute_for?: string; substitute_basis?: string; ip?: string };
+type HostX = EnvHost & { exposure_basis?: string; deployable?: boolean; substitute_for?: string; substitute_basis?: string; substitute_origin?: string; ip?: string };
 
 /** A zone groups the hosts whose first network is this one. `net` is absent for hosts the plan places on no known network. */
 function ZoneNode({ data }: NodeProps<{ net?: EnvNetwork; w: number; h: number }>) {
@@ -94,10 +94,11 @@ function HostNode({ data }: NodeProps<{ host: EnvHost }>) {
               return <span key={i} className={`tag ${moved ? "sub" : ""}`} title={moved ? t("tp.portMoved", { stated: sx.stated_port, port: s.port }) : s.protocol ?? "tcp"}>{s.name}:{s.port}{moved && t("tp.portWas", { stated: sx.stated_port })}</span>;
             })}
             {h.substitute_for && (
-              <span className="tag sub" data-testid="host-substitute" title={t("tp.subTitle", { explain: SUBSTITUTE_BASIS[h.substitute_basis ?? ""]?.explain ?? "", orig: h.substitute_for })}>
+              <span className="tag sub" data-testid="host-substitute" title={t("tp.subTitle", { explain: SUBSTITUTE_BASIS[substituteBasis(h)]?.explain ?? "", orig: h.substitute_for })}>
                 {t("tp.sub", { orig: h.substitute_for })}
               </span>
             )}
+            {h.substitute_origin === "machine" && <AutoTag />}
             {(h as Versioned).version_basis && <><BasisTag of={h as Versioned} />{(h as Versioned).deployed_version && <span className="mono muted" style={{ fontSize: 11 }}>{(h as Versioned).deployed_version}</span>}</>}
             {h.exposure_basis === "inferred_entry_point" && <span className="tag sub" title={t("tp.entry.hint")}>{t("tp.entry")}</span>}
             {h.deployable === false && <span className="tag" style={{ color: "var(--err-ink)" }} title={t("tp.notDeployable.hint")}>{t("tp.notDeployable")}</span>}
@@ -130,7 +131,7 @@ const CARD_W = 270, COL_W = 380, CARD_GAP = 22, ZONE_PAD = 24, ZONE_HEAD = 46, Z
 function cardHeight(h: EnvHost): number {
   const hx = h as HostX;
   const lines = (text: string, perLine: number) => Math.max(1, Math.ceil([...text].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e80 ? 2 : 1), 0) / perLine));
-  const tags = [...(h.services ?? []).map((s) => `${s.name}:${s.port}`), hx.substitute_for ? `xxxxxxxxxx ${hx.substitute_for}` : "", hx.exposure_basis ? "xxxxxxxxxx" : "", hx.deployable === false ? "xxxxxx" : "", (h as Versioned).version_basis ? "xxxxxxxxxxxx" : ""].filter(Boolean);
+  const tags = [...(h.services ?? []).map((s) => `${s.name}:${s.port}`), hx.substitute_for ? `xxxxxxxxxx ${hx.substitute_for}` : "", hx.substitute_origin ? "xxxxxxxxxx" : "", hx.exposure_basis ? "xxxxxxxxxx" : "", hx.deployable === false ? "xxxxxx" : "", (h as Versioned).version_basis ? "xxxxxxxxxxxx" : ""].filter(Boolean);
   const tagRows = tags.length ? lines(tags.join("  "), 30) : 0;
   return 24 + lines(`${h.role}(${h.id})`, 24) * 19 + (hx.ip ? 26 : 0) + (h.image_hint ? lines(h.image_hint, 32) * 17 + 3 : 0) + tagRows * 26 + 8;
 }

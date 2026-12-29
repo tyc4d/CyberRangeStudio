@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from app.cti.answers import machine_filled
+
 _WINDOWS = re.compile(r"\b(windows|iis|internet information services|active directory|\bad\b|gpo|group policy|winrm|registry)\b", re.I)
 _AD = re.compile(r"\b(active directory|\bad ds\b|domain controller|kerberos|gpo|group policy|domain join)\b", re.I)
 _HORIZON = re.compile(r"\b(vmware horizon|horizon (?:connection|agent|desktop|pool))\b", re.I)
@@ -16,6 +18,11 @@ _EXPLOIT_WORDS = re.compile(r"\b(?:exploit\w*|vulnerab\w*|zero-day|injection)\b"
 
 def _all_text(action: dict[str, Any]) -> str:
     return " ".join(str(action.get(key, "")) for key in ("name", "description", "attack_technique", "attack_tactic"))
+
+def _chooser(service: dict[str, Any], *fields: str) -> str:
+    """Who set these fields. A one-click fill is a guess and must not be reported as a person's choice."""
+    return "an automatic fill" if any(machine_filled(service, field) for field in fields) else "the user's choice"
+
 
 def classify_action(action: dict[str, Any], ir: dict[str, Any]) -> tuple[str, str]:
     """Return (reproducibility, reason) without claiming an attack was executed."""
@@ -72,7 +79,7 @@ def classify_action(action: dict[str, Any], ir: dict[str, Any]) -> tuple[str, st
 
     disabled = [s for s in services if s.get("lab_enabled") is False and concerns(s, component_by_id(s.get("catalogue_component")) or {})]
     if disabled:
-        return "not_reproducible", f"{disabled[0].get('name')} is not enabled in the lab by the user's choice; this step is not reproduced."
+        return "not_reproducible", f"{disabled[0].get('name')} is not enabled in the lab by {_chooser(disabled[0], 'lab_enabled')}; this step is not reproduced."
 
     buildable: list[str] = []
     for service in services:
@@ -90,7 +97,8 @@ def classify_action(action: dict[str, Any], ir: dict[str, Any]) -> tuple[str, st
             basis = service.get("version_basis")
             caveat = (" The deployed release is assumed, not stated by the source." if basis == "assumed" else
                       " The deployed release differs from the one the source states." if basis == "substituted" else
-                      " The deployed release was chosen by the user." if basis == "user_supplied" else "")
+                      f" The deployed release was set by {_chooser(service, 'version', 'lab_version')}."
+                      if basis == "user_supplied" else "")
             return "reproducible", (f"Pinned catalogue component {component_id} provides the software this step acts on, "
                                     f"so a step-specific check can be run against it; this does not mean the step was executed.{caveat}")
     if target and not [s for s in services if s.get("catalogue_component") and s.get("lab_enabled") is not False]:

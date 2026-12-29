@@ -1,7 +1,7 @@
 // Shared presentational pieces used by every page.
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
-import type { CheckStatus, EpistemicStatus, Evidence, Source } from "@contracts";
+import type { AnswerOrigin, CheckStatus, EpistemicStatus, Evidence, Source } from "@contracts";
 import type { ApiError } from "../lib/api";
 import { useScenario } from "../lib/scenario";
 import { getLocale, live, t, useT, type MsgKey } from "../i18n";
@@ -149,7 +149,11 @@ export function QuoteSnippet({ evidence, id, max = 26, basis }: { evidence?: Evi
 }
 
 const SOURCE_LABEL: Record<Source, string> = live(() => ({ llm: t("source.llm"), user: t("source.user"), stix: t("source.stix"), program: t("source.program") }));
-export function SourceTag({ source }: { source?: Source }) {
+/** A value the one-click fill picked. It is a guess; no person checked it one by one. */
+export const AutoTag = () => <span className="tag auto" title={t("source.machine.hint")} data-testid="machine-filled">{t("source.machine")}</span>;
+
+export function SourceTag({ source, origin }: { source?: Source; origin?: AnswerOrigin }) {
+  if (origin === "machine") return <AutoTag />;
   if (!source) return null;
   return <span className={`tag ${source === "user" ? "user" : ""}`} title={t("source.title", { source })}>{SOURCE_LABEL[source] ?? source}</span>;
 }

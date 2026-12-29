@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { joinList, live, t, t as tr, type MsgKey } from "../i18n";
-import type { MissingItem, ScenarioIR } from "@contracts";
+import type { AnswerOrigin, MissingItem, ScenarioIR } from "@contracts";
 import { api, ApiError, extractIr } from "../lib/api";
 import { useAction } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
@@ -411,10 +411,10 @@ const UNKNOWN_DEFAULT_NOTE = "接受未知（使用者未填寫備註）"; // i1
  * Save one answer for each of the given items, one request at a time. A card and the one-click fill both use this.
  * Whatever was saved before a failure is handed to `onDone`, so the list always shows the real state.
  */
-async function saveAnswer(scenarioId: string, items: MissingItem[], mode: Resolution, text: string, onDone: (resp: unknown) => Promise<void>): Promise<unknown> {
+async function saveAnswer(scenarioId: string, items: MissingItem[], mode: Resolution, text: string, origin: AnswerOrigin, onDone: (resp: unknown) => Promise<void>): Promise<unknown> {
   let last: unknown;
   try {
-    for (const it of items) last = await api.supplement(scenarioId, { text: text.trim() || (mode === "accepted_unknown" ? UNKNOWN_DEFAULT_NOTE : ""), targets_missing_item: it.id, status: mode });
+    for (const it of items) last = await api.supplement(scenarioId, { text: text.trim() || (mode === "accepted_unknown" ? UNKNOWN_DEFAULT_NOTE : ""), targets_missing_item: it.id, status: mode, origin });
   } finally {
     if (last !== undefined) await onDone(last);
   }
@@ -523,10 +523,20 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
 
   const submit = useAction(async () => {
     // A merged card answers every item it stands for.
-    await saveAnswer(scenarioId, group.items, mode, text, onDone);
+    await saveAnswer(scenarioId, group.items, mode, text, "user", onDone);
     setOpen(false);
     setText("");
     setNote(null);
+  });
+  const autoItems = group.items.filter((m) => m.resolution_origin === "machine");
+  const auto = autoItems.length > 0;
+  const reopen = useAction(async () => {
+    let last: unknown;
+    try {
+      for (const it of autoItems) last = await api.reopenSupplement(scenarioId, it.id);
+    } finally {
+      if (last !== undefined) await onDone(last);
+    }
   });
 
   const { choices, hints, ranked } = readChoices(item);
@@ -554,7 +564,7 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
         <span style={{ fontWeight: 600 }}>{group.title}</span>
         <span className="tag">{CATEGORY[item.category] ?? CATEGORY.other}</span>
         {group.tier.label && <span className={`tag ${group.tier.cls}`} title={group.tier.why} data-testid="item-priority">{group.tier.label}</span>}
-        <span style={{ marginLeft: "auto", fontSize: 13 }} className={isOpen ? "status-PARTIAL" : item.status === "llm_suggested" ? "muted" : "status-PASS"}>
+        <span style={{ marginLeft: "auto", fontSize: 13 }} className={isOpen ? "status-PARTIAL" : item.status === "llm_suggested" || auto ? "muted" : "status-PASS"}>
           {STATUS[item.status] ?? item.status}
         </span>
       </div>
@@ -603,9 +613,9 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
 
       {item.resolution && (
         <div style={{ fontSize: 14 }}>
-          <span className="muted">{t("ms.resolution")}</span> {item.resolution} <SourceTag source={item.resolution_source} />
+          <span className="muted">{t("ms.resolution")}</span> {item.resolution} <SourceTag source={item.resolution_source} origin={auto ? "machine" : undefined} />
           {item.status === "llm_suggested" && <span className="muted" style={{ fontSize: 13 }}>{t("ms.llmPending")}</span>}
-          {whereText(itemX(item).applied_to, ir) && <div className="muted" style={{ fontSize: 13 }} data-testid="applied-to">{t("ms.applied", { where: whereText(itemX(item).applied_to, ir) })}</div>}
+          {whereText(itemX(item).applied_to, ir) && <div className="muted" style={{ fontSize: 13 }} data-testid="applied-to">{t(auto ? "ms.auto.applied" : "ms.applied", { where: whereText(itemX(item).applied_to, ir) })}</div>}
           {!itemX(item).applied_to && itemX(item).write_back && <div className="muted" style={{ fontSize: 13 }} data-testid="write-back">{t("ms.textOnly", { text: itemX(item).write_back })}</div>}
           {!itemX(item).applied_to && !itemX(item).write_back && item.status !== "open" && item.status !== "accepted_unknown" && <div className="muted" style={{ fontSize: 13 }}>{t("ms.textOnlyNote")}</div>}
         </div>
@@ -649,9 +659,11 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
         </div>
       )}
 
+      <ApiNotice error={reopen.error} what={t("ms.auto.reopen")} />
       {!open ? (
         <div className="row" style={{ gap: 6 }}>
-          <button className="small" disabled={locked} onClick={() => setOpen(true)}>{isOpen ? t("ms.answer") : t("ms.edit")}</button>
+          <button className="small" disabled={locked || reopen.busy} onClick={() => setOpen(true)}>{isOpen ? t("ms.answer") : t("ms.edit")}</button>
+          {auto && <button className="small" data-testid="reopen" disabled={locked || reopen.busy} onClick={() => void reopen.run()}>{t("ms.auto.reopen")}</button>}
           {canLocate && <button className="small" onClick={() => locate!(canLocate)} title={t("ms.locate.hint")}>{t("ms.locate")}</button>}
         </div>
       ) : (
@@ -674,7 +686,7 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
           {note && <div className="muted" style={{ fontSize: 13 }}>{t("ms.note", { note })}</div>}
           {group.items.length > 1 && <div className="muted" style={{ fontSize: 13 }}>{t("ms.merged", { n: group.items.length })}</div>}
           <div className="row">
-            <button className="primary small" disabled={submit.busy || locked || (res.needText && !text.trim())} onClick={() => submit.run()}>
+            <button className="primary small" disabled={submit.busy || locked || reopen.busy || (res.needText && !text.trim())} onClick={() => submit.run()}>
               {submit.busy ? <><span className="spinner" /> {t("ms.sending")}</> : t("ms.send")}
             </button>
             <button className="small" onClick={() => { setOpen(false); submit.clearError(); }} disabled={submit.busy}>{t("ms.cancel")}</button>
@@ -788,7 +800,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
         for (const it of group.items) {
           // An earlier answer can settle or remove a later question. Never answer one that is no longer open.
           if (!latest.missing_items?.some((m) => m.id === it.id && m.status === "open")) continue;
-          latest = extractIr(await saveAnswer(ir.id, [it], answer.mode, answer.value, absorb)) ?? latest;
+          latest = extractIr(await saveAnswer(ir.id, [it], answer.mode, answer.value, "machine", absorb)) ?? latest;
           any = true;
         }
         if (any) done++; else skipped++;
@@ -909,7 +921,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
                 <tr key={s.id}>
                   <td style={{ whiteSpace: "pre-wrap" }}>{s.text}</td>
                   <td className="muted">{s.targets_missing_item ? titleOf.get(s.targets_missing_item) ?? t("ms.itemGone") : "—"}</td>
-                  <td><SourceTag source={s.source} /></td>
+                  <td><SourceTag source={s.source} origin={s.origin} />{s.superseded && <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>{t("ms.auto.superseded")}</div>}</td>
                 </tr>
               ))}
             </tbody>

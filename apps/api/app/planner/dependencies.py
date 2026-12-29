@@ -6,6 +6,7 @@ import json
 import re
 from typing import Any
 
+from app.cti.answers import MACHINE, machine_filled, machine_supplement_ids, set_field_origin
 from app.cti.missing import is_attacker_role, is_communication_description, refresh_missing_items
 from app.planner.catalogue import component_by_id, load_components, match_software
 from app.planner.inventory import resolve as resolve_inventory, resolve_with_override
@@ -548,8 +549,13 @@ def _apply_chosen_substitutes(ir: dict[str, Any]) -> None:
             continue
         item = _answered_item(ir, supplement)
         service = services.get((item or {}).get("service_ref"))
-        if service is None or item.get("status") not in {"substitute_chosen", "user_supplied"}:
+        if (service is None or supplement.get("superseded")
+                or item.get("status") not in {"substitute_chosen", "user_supplied"}):
             continue
+        origin = supplement.get("origin") or "user"
+        if (origin == MACHINE and (service.get("field_sources") or {}).get("catalogue_component") == "user"
+                and not machine_filled(service, "catalogue_component")):
+            continue  # a person has chosen a component since then
         chosen = {}
         for mention in _candidate_from_mentions(supplement["text"]):
             component, _ = match_software(mention["name"])
@@ -562,6 +568,7 @@ def _apply_chosen_substitutes(ir: dict[str, Any]) -> None:
         service.update({"catalogue_component": component["id"], "is_substitute": True,
                         "substitute_basis": "user_chosen", "substitute_supplement_ref": str(supplement.get("id") or "")})
         service.setdefault("field_sources", {})["catalogue_component"] = "user"
+        set_field_origin(service, "catalogue_component", origin)
 
 
 def _answered_host(ir: dict[str, Any], supplement: dict[str, Any]) -> str | None:
@@ -722,6 +729,8 @@ def _collect_candidates(ir: dict[str, Any], hosts: dict[str, dict[str, Any]]) ->
     for supplement in ir.get("supplements", []) or []:
         if not isinstance(supplement, dict) or not isinstance(supplement.get("text"), str):
             continue
+        if supplement.get("superseded"):
+            continue  # a machine-filled answer that was replaced or taken back
         if supplement.get("planned") and not any(
                 service.get("supplement_ref") == supplement.get("id") or service.get("from_supplement") == supplement.get("id")
                 for service in ir.get("services", []) or [] if isinstance(service, dict)):
@@ -936,7 +945,8 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
         earlier = previous_planner_items.get(ident)
         if earlier and earlier.get("resolution_source") == "user":
             # Re-planning must not discard a decision the user already made on this question.
-            for key in ("status", "resolution", "resolution_source", "applied_to", "write_back"):
+            for key in ("status", "resolution", "resolution_source", "resolution_origin", "applied_to", "write_back",
+                        "machine_replaced"):
                 if key in earlier:
                     entry[key] = earlier[key]
         missing.append(entry)
@@ -944,8 +954,10 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
     used_ids: set[str] = set()
     used_user_ids: set[str] = set()
     unattached: list[dict[str, Any]] = []
+    machine_supplements = machine_supplement_ids(result)
     for candidate in candidates:
         name = candidate["name"]
+        supplement_origin = MACHINE if candidate.get("from_supplement") in machine_supplements else "user"
         legacy_component, legacy_substitute = _match_component(name)
         existing_user = next((item for item in existing_user_services
                               if item.get("name", "").casefold() == name.casefold()
@@ -1056,6 +1068,7 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
                     service["version_basis"] = inventory["version_basis"]
                     service["reproduces_cve"] = list(inventory.get("reproduces_cve", []))
                     service.pop("no_component", None)
+                    set_field_origin(service, "catalogue_component", "user")  # the override is a person's decision
                     if is_substitute:
                         service["substitute_of"] = inventory.get("substitute_of") or name
                     else:
@@ -1097,12 +1110,16 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
                     service["lab_version"] = candidate["lab_version"]
                     service["from_supplement"] = candidate.get("from_supplement")
                     service.setdefault("field_sources", {})["lab_version"] = "user"
+                    set_field_origin(service, "lab_version", supplement_origin)
                 for key in ("version", "port"):
                     if candidate.get(key) and service.get(key) != candidate[key]:
                         # Filled from a supplement or a verified source quote, not by the analysis record.
                         service[key] = candidate[key]
                         service.setdefault("field_sources", {})[key] = (
                             "user" if candidate.get("from_supplement") else "source_quote")
+                        set_field_origin(service, key, supplement_origin)
+                        if supplement_origin == MACHINE:
+                            service["from_supplement"] = candidate["from_supplement"]  # lets the answer be taken back
                 services.append(service)
                 used_user_ids.add(service_id)
                 used_ids.add(service_id)
@@ -1127,7 +1144,10 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
                                         if name.casefold() in {n.casefold() for n in entry.get("names", [])}), {})
                 explanation = substitute_info.get("reason") or "This component is a functional substitute and does not fully reproduce the original software."
                 add_missing(f"substitute-{name}", f"exact software fidelity: {name}", explanation,
-                            status="substitute_chosen", resolution=f"Using {component['name']} ({component['id']}) as a substitute. It is not a full recreation of {name}.")
+                            status="substitute_chosen", resolution=(
+                                f"Using {component['name']} ({component['id']}) as a substitute. It is not a full recreation of {name}."
+                                + (" The automatic fill picked it, not a person."
+                                   if not inventory_override and machine_filled(existing_user, "catalogue_component") else "")))
             if (not inventory_override and not function_substitute and not candidate.get("version") and not existing_user.get("version")
                     and not version_already_asked(name, service_id)):
                 add_missing(f"version-{name}-{candidate.get('host_ref') or 'unassigned'}",
@@ -1182,9 +1202,12 @@ def plan_dependencies(ir: dict[str, Any]) -> dict[str, Any]:
             # "absent": the source does not provide it; the user did (USER_SUPPLIED).
             service.update({"source": "user", "epistemic_status": "absent", "provenance_class": "USER_SUPPLIED",
                             "supplement_ref": candidate["from_supplement"]})
+            if supplement_origin == MACHINE:
+                service["origin"] = MACHINE
             if candidate.get("lab_version"):
                 service["lab_version"] = candidate["lab_version"]
                 service.setdefault("field_sources", {})["lab_version"] = "user"
+                set_field_origin(service, "lab_version", supplement_origin)
         if candidate.get("version"):
             service["version"] = candidate["version"]
         if candidate.get("port"):

@@ -9,6 +9,7 @@ from typing import Any
 
 from cr_contracts import iter_errors
 
+from app.cti.answers import MACHINE, machine_filled
 from app.cti.missing import is_attacker_role, is_communication_description, literal_external_destinations
 from app.planner.catalogue import component_by_id
 from app.planner.synthetic_data import IDENTITY_DATASET, PII_DATASET, SEED_TABLES
@@ -416,7 +417,8 @@ def build_environment_plan(ir: dict[str, Any]) -> dict[str, Any]:
         if switched_off:
             # The user answered that the lab will not run these; no port, no path, not reproduced.
             assigned[hid] = [service for service in assigned[hid] if service.get("lab_enabled") is not False]
-            notes.append(f"Host {hid}: not enabled in the lab by the user's choice: "
+            automatic = any(machine_filled(service, "lab_enabled") for service in switched_off)
+            notes.append(f"Host {hid}: not enabled in the lab by {'an automatic fill' if automatic else 'the user' + chr(39) + 's choice'}: "
                          + ", ".join(str(service.get("name")) for service in switched_off)
                          + ". Steps that rely on them are not reproduced.")
         unplaced = [service for service in assigned.get(hid, []) if service.get("placement") == "conflict"]
@@ -482,6 +484,8 @@ def build_environment_plan(ir: dict[str, Any]) -> dict[str, Any]:
                         # The image is real software, but it stands in for what the source names.
                         env_host["substitute_for"] = str(service.get("name") or service.get("id"))
                         env_host["substitute_basis"] = str(service.get("substitute_basis") or "catalogue_substitute")
+                        if machine_filled(service, "catalogue_component"):
+                            env_host["substitute_origin"] = MACHINE  # picked by the one-click fill, not by a person
                     if service.get("version_basis") in {"assumed", "substituted"}:
                         # Real software, but not a release the source establishes.
                         env_host["version_basis"] = service["version_basis"]
@@ -716,7 +720,7 @@ def _pii_signal(ir: dict[str, Any]) -> tuple[str, list[str]] | None:
     items += [{"name": item.get("quote"), "evidence_refs": [item.get("id")]} for item in ir.get("evidence", []) or []
               if isinstance(item, dict)]
     items += [{"name": item.get("text"), "source": "user"} for item in ir.get("supplements", []) or []
-              if isinstance(item, dict) and item.get("source") == "user"]
+              if isinstance(item, dict) and item.get("source") == "user" and not item.get("superseded")]
     return _first_signal(ir, _PII_RE, items)
 
 

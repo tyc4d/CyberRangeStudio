@@ -265,6 +265,9 @@
           "epistemic_status": {
             "$ref": "#/definitions/epistemic_status"
           },
+          "field_origins": {
+            "$ref": "#/definitions/field_origins"
+          },
           "source": {
             "$ref": "#/definitions/source"
           }
@@ -317,6 +320,12 @@
           },
           "epistemic_status": {
             "$ref": "#/definitions/epistemic_status"
+          },
+          "origin": {
+            "$ref": "#/definitions/answer_origin"
+          },
+          "field_origins": {
+            "$ref": "#/definitions/field_origins"
           },
           "source": {
             "$ref": "#/definitions/source"
@@ -386,6 +395,13 @@
           "resolution_source": {
             "$ref": "#/definitions/source"
           },
+          "resolution_origin": {
+            "$ref": "#/definitions/answer_origin"
+          },
+          "machine_replaced": {
+            "type": "object",
+            "description": "What the field held before a machine-filled answer was written, so that answer can be undone."
+          },
           "question": {
             "type": "string",
             "description": "plain-language question for the user"
@@ -437,6 +453,13 @@
           },
           "targets_missing_item": {
             "type": "string"
+          },
+          "origin": {
+            "$ref": "#/definitions/answer_origin"
+          },
+          "superseded": {
+            "type": "boolean",
+            "description": "A machine-filled answer that was replaced or taken back; kept as history, ignored by planning."
           },
           "source": {
             "$ref": "#/definitions/source"
@@ -668,6 +691,21 @@
         "at": {"type": "string", "format": "date-time"}
       },
       "additionalProperties": false
+    },
+    "answer_origin": {
+      "type": "string",
+      "enum": [
+        "user",
+        "machine"
+      ],
+      "description": "Who picked an answer: a person (user, also when absent) or the one-click fill (machine). A machine answer is a guess and must be shown as one."
+    },
+    "field_origins": {
+      "type": "object",
+      "additionalProperties": {
+        "const": "machine"
+      },
+      "description": "Fields whose user-level value came from a machine-filled answer. Removed when a person sets the field."
     },
     "source": {
       "type": "string",

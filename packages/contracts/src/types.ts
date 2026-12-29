@@ -3,6 +3,8 @@
 
 export type EpistemicStatus = "supported" | "inferred" | "absent" | "insufficient";
 export type Source = "llm" | "user" | "stix" | "program";
+/** Who picked an answer: a person ("user", also when absent) or the one-click fill ("machine", a guess). */
+export type AnswerOrigin = "user" | "machine";
 export type RelationKind = "temporal" | "dependency";
 export type CheckStatus = "PASS" | "FAIL" | "PARTIAL" | "NOT_TESTED";
 
@@ -79,6 +81,8 @@ export interface Host {
   source?: Source;
   /** Per-field provenance for values not from the record's own source: "user" (supplement) or "source_quote". */
   field_sources?: Record<string, "user" | "source_quote">;
+  /** Fields whose value came from a machine-filled answer (a guess). Removed when a person sets the field. */
+  field_origins?: Record<string, "machine">;
 }
 
 export interface ServiceItem {
@@ -109,7 +113,11 @@ export interface ServiceItem {
   substitute_supplement_ref?: string;
   /** Supplement this service was derived from; such services have source "user". */
   supplement_ref?: string;
+  /** "machine" when that supplement was a machine-filled answer. */
+  origin?: AnswerOrigin;
   field_sources?: Record<string, "user" | "source_quote">;
+  /** Fields whose value came from a machine-filled answer (a guess). Removed when a person sets the field. */
+  field_origins?: Record<string, "machine">;
 }
 
 export interface MissingItem {
@@ -121,6 +129,7 @@ export interface MissingItem {
   status: "open" | "user_supplied" | "llm_suggested" | "substitute_chosen" | "accepted_unknown";
   resolution?: string;
   resolution_source?: Source;
+  resolution_origin?: AnswerOrigin;
   /** Where an answer to this question is written in the IR. */
   target?: { collection: "hosts" | "services"; id: string; field: string };
   /** Set when the answer was written to that field. */
@@ -167,7 +176,11 @@ export interface Supplement {
   id: string;
   text: string;
   targets_missing_item?: string;
+  /** "user": added beyond the report. `origin` says whether a person or the one-click fill picked it. */
   source: Source;
+  origin?: AnswerOrigin;
+  /** A machine-filled answer that was replaced or taken back. History only; planning ignores it. */
+  superseded?: boolean;
   /** When the supplement fills a concrete field, it is written back to this host/service field. */
   host_id?: string;
   service_id?: string;

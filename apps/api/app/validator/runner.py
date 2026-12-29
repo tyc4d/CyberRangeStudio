@@ -462,7 +462,8 @@ def _build_substitutes(components: list[dict[str, Any]]) -> list[dict[str, Any]]
             "difference": difference,
         }
         if component.get("substitute_basis"):
-            entry["difference"] = f"{difference}（依據：{component['substitute_basis']}）"
+            picked = "；由系統自動補齊，未經人員逐項確認" if component.get("substitute_origin") == "machine" else ""
+            entry["difference"] = f"{difference}（依據：{component['substitute_basis']}{picked}）"
         out.append(entry)
     return out
 
