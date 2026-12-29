@@ -4,7 +4,7 @@ import type { AnswerOrigin, MissingItem, ScenarioIR } from "@contracts";
 import { api, ApiError, extractIr } from "../lib/api";
 import { useAction } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
-import { ApiNotice, Empty, NextStep, Notice, PageHead, ScenarioGate, SourceTag } from "../components/ui";
+import { ApiNotice, AutoTag, Empty, NextStep, Notice, PageHead, ScenarioGate, SourceTag } from "../components/ui";
 import { PdfViewer, usePdfSource, type PdfAnchor, type PdfLocateResult } from "../components/PdfViewer";
 
 /* ---------- defensive readers (backend fields may still be changing) ---------- */
@@ -699,6 +699,21 @@ function ItemCard({ group, ir, scenarioId, onDone, hasPdf, locate, located, lock
   );
 }
 
+/** What "Fill all gaps" is about to send. A substitute here was picked by the machine, so it carries the same tag as after saving. */
+function PlanList({ rows }: { rows: { group: Group; answer: ReturnType<typeof topAnswer> }[] }) {
+  return (
+    <ul style={{ margin: "8px 0 0", paddingLeft: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+      {rows.map(({ group, answer }) => (
+        <li key={group.id} style={{ overflowWrap: "anywhere" }}>
+          <div className="muted">{group.title}</div>
+          <div>{answer.value && <><strong style={{ fontWeight: 600 }}>{answer.value}</strong> </>}<span className="tag">{STATUS[answer.mode]}</span>{answer.mode === "substitute_chosen" && <> <AutoTag /></>}</div>
+          {answer.note && <div className="muted" style={{ fontSize: 13 }}>{t("ms.note", { note: answer.note })}</div>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function Body({ ir }: { ir: ScenarioIR }) {
   const { absorb } = useScenario();
   const [show, setShow] = useState<"open" | "all">("open");
@@ -780,6 +795,9 @@ function Body({ ir }: { ir: ScenarioIR }) {
   // One-click fill: every open card gets its first option, or "leave unknown" when it has none.
   const plan = openGroups.map((g) => ({ group: g, answer: topAnswer(g.items[0]) }));
   const planUnknown = plan.filter((p) => p.answer.mode === "accepted_unknown").length;
+  // Substitutes change what gets deployed, so the confirmation always shows them, outside the folded list.
+  const planSubs = plan.filter((p) => p.answer.mode === "substitute_chosen");
+  const planRest = plan.filter((p) => p.answer.mode !== "substitute_chosen");
   const [confirming, setConfirming] = useState(false);
   const confirmRef = useRef<HTMLHeadingElement>(null);
   useEffect(() => { if (confirming) confirmRef.current?.focus(); }, [confirming]);
@@ -840,18 +858,19 @@ function Body({ ir }: { ir: ScenarioIR }) {
           <h2 id="fill-all-title" tabIndex={-1} ref={confirmRef} style={{ margin: 0, outline: "none" }}>{t("ms.auto.title")}</h2>
           <div>{t("ms.auto.sum", { n: plan.length - planUnknown, m: planUnknown })}</div>
           <div className="muted" style={{ fontSize: 14 }}>{t("ms.auto.guess")} {t("ms.auto.source")}</div>
-          <details style={{ fontSize: 14 }} open={plan.length <= 5}>
-            <summary style={{ cursor: "pointer", width: "fit-content" }}>{t("ms.auto.list", { n: plan.length })}</summary>
-            <ul style={{ margin: "8px 0 0", paddingLeft: 18, display: "flex", flexDirection: "column", gap: 8 }}>
-              {plan.map(({ group, answer }) => (
-                <li key={group.id} style={{ overflowWrap: "anywhere" }}>
-                  <div className="muted">{group.title}</div>
-                  <div>{answer.value && <><strong style={{ fontWeight: 600 }}>{answer.value}</strong> </>}<span className="tag">{STATUS[answer.mode]}</span></div>
-                  {answer.note && <div className="muted" style={{ fontSize: 13 }}>{t("ms.note", { note: answer.note })}</div>}
-                </li>
-              ))}
-            </ul>
-          </details>
+          {planSubs.length > 0 && (
+            <div data-testid="fill-all-substitutes" style={{ fontSize: 14 }}>
+              <div style={{ fontWeight: 600 }}>{t("ms.auto.subs", { n: planSubs.length })}</div>
+              <div className="muted">{t("ms.auto.subs.hint")}</div>
+              <PlanList rows={planSubs} />
+            </div>
+          )}
+          {planRest.length > 0 && (
+            <details style={{ fontSize: 14 }} open={plan.length <= 5}>
+              <summary style={{ cursor: "pointer", width: "fit-content" }}>{t(planSubs.length > 0 ? "ms.auto.rest" : "ms.auto.list", { n: planRest.length })}</summary>
+              <PlanList rows={planRest} />
+            </details>
+          )}
           <div className="row">
             <button className="primary" onClick={() => void fillAll.run()}>{t("ms.auto.go")}</button>
             <button onClick={() => setConfirming(false)}>{t("ms.cancel")}</button>
