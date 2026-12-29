@@ -4,7 +4,7 @@ This folder contains a complete, Overleaf-compilable ACL-formatted paper.
 
 ## Files
 - `main.tex` — the paper (preamble, abstract, Sections 1–9, Contributions, bibliography). Figures are drawn as self-contained **pgfplots/TikZ** charts — no external image files are needed.
-- `references.bib` — the 7 references, cited from the body with natbib `\citep{}`.
+- `references.bib` — the 10 references, cited from the body with natbib `\citep{}`.
 - `acl.sty` — official ACL style file.
 - `acl_natbib.bst` — ACL bibliography style (author–year).
 - `acl_latex.tex`, `custom.bib` — the original ACL template scaffold (not needed to compile `main.tex`, kept for reference).

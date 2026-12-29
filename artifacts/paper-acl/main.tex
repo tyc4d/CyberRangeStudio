@@ -34,24 +34,34 @@
 \maketitle
 
 \begin{abstract}
-Cyber-range training labs --- isolated networks of vulnerable machines that students attack to learn security --- are costly to author by hand, so the exercises students practice on lag behind the threats they most need to understand. We present \textbf{CyberRange}, a pipeline that turns an unstructured Cyber Threat Intelligence (CTI) report into a deployable, network-isolated lab in which a student attacks a target and captures a flag. The central difficulty is a tension between \emph{faithfulness} and \emph{deployability}: a runnable lab must contain infrastructure the report never names (a database to hold the records a breach exfiltrates, a network to segment the target), yet a security artifact must never present invented infrastructure as an extracted threat fact. CyberRange resolves this by separating a \emph{faithful extraction} stage --- whose every claim is a quote the program re-verifies against the source and labels \texttt{supported}, \texttt{inferred}, \texttt{absent}, or \texttt{insufficient} --- from a \emph{guarded composition} stage that adds the missing scaffolding under a distinct, architecturally quarantined \texttt{composed} label, and only downstream of evidence-backed targets. The plan is rendered to hardened, egress-isolated Infrastructure-as-Code and the live lab is probed with real exploits rather than assumed verdicts. We evaluate the pipeline on a corpus of real public advisories; Section 7 reports deployability, attack-surface, and faithfulness results.
+Preparing a cyber-range scenario by hand is slow: the literature we could open describes manual scenario development as ``often taking weeks of effort per scenario''. We present \textbf{CyberRange}, a pipeline that turns an unstructured Cyber Threat Intelligence (CTI) report into a reviewable lab plan --- attack steps, dependencies, topology, and Infrastructure-as-Code --- and we report objective numbers for what it changes. \textbf{Time:} over 61 sources the plan is ready in a median of \textbf{77.4 s} (maximum 178 s) with \texttt{gpt-4.1-mini}; all non-LLM stages together take about 0.1 s. Instructor review, approval, and deployment time were not measured, and we ran no controlled manual timing, so we state an order of magnitude, not a speed-up factor. \textbf{Faithfulness is the condition under which that time is saved.} In a guard ablation over 60 real reports and three models, the same model without our guards presents every item that has no verbatim support as fact (216/216, 76/76, 88/88); with the guards, none is labelled \texttt{supported} (0/441, 0/58, 0/63). No unguarded lab file passes the product's safety check (0/60, 0/58, 0/52) while every guarded one does (14/14, 11/11, 19/19), and the unguarded model still writes a lab file in 45/45, 47/49, and 36/41 of the cases where the system refuses. A four-model comparison (\texttt{gpt-4.1-mini}, \texttt{gpt-5.6-sol}, \texttt{claude-haiku-5-5}, \texttt{claude-sonnet-5-6}) shows the guards run unchanged across providers. We also state what the ablation does \emph{not} show: we found no invented version numbers or CVE ids in either arm, and word-for-word quoting depends mostly on the model.
 \end{abstract}
+
 
 
 \section{Introduction}
 
-Hands-on cyber ranges are the standard way to teach offensive and defensive security: a student is given an isolated environment of vulnerable hosts and must exploit a weakness, pivot, and recover a marker (a ``flag''). Building these environments is slow expert work --- an instructor must choose a vulnerable service, stand up the hosts and networks, wire in the data the attack touches, and prove the result is both exploitable and safely contained. Because authoring is the bottleneck, course content drifts away from the live threat landscape that threat-intelligence teams publish daily.
+Hands-on cyber ranges are the standard way to teach offensive and defensive security: a student is given an isolated environment of vulnerable hosts and must exploit a weakness, pivot, and recover a marker (a ``flag''). Building these environments is slow expert work --- an instructor must read the report, choose a vulnerable service, stand up the hosts and networks, wire in the data the attack touches, and prove the result is both exploitable and safely contained. A recent survey of 107 publications describes manual scenario development as ``labor-intensive and not easily scalable, often taking weeks of effort per scenario'' \citep{garg2025survey}. Because authoring is the bottleneck, course content drifts away from the live threat landscape that threat-intelligence teams publish daily.
 
-We ask a focused research question: \textbf{can a language-model pipeline convert an unstructured CTI report into a deployable, attackable training lab while remaining provably faithful to its source --- never reporting infrastructure it invented to make the lab run as though that infrastructure were an extracted fact --- and what does that faithfulness cost in deployability?} The question matters because the two goals pull against each other. Reports describe an incident, not a runnable system: they rarely name the database behind a breached web app, the port it listens on, or the segmentation that should contain it. A naive generator either hallucinates those details into the threat record (unsafe for a security artifact that instructors and students will treat as factual) or omits them (leaving a lab that will not deploy or cannot be attacked).
+A language model can remove most of that authoring time, but only if its output can be trusted. Reports describe an incident, not a runnable system: they rarely name the database behind a breached web app, the port it listens on, or the segmentation that should contain it. A model asked directly for a lab fills those gaps and presents the result as fact. An instructor who must then re-check every line against the report has saved little. So our research question is: \textbf{how much preparation time can a language-model pipeline save when it turns an unstructured CTI report into a reviewable, deployable lab plan --- and what must the pipeline guarantee so that the saved time is real, that is, so that the instructor reviews only flagged items and never has to distrust the rest?}
+
+We answer with measurements on real public reports (\S7):
+
+\begin{itemize}
+\item \textbf{Time.} From report to a reviewable plan (analysis, dependencies, topology, and IaC) takes a median of 77.4 s and at most 178 s with \texttt{gpt-4.1-mini} over 61 sources; all non-LLM stages together take about 0.1 s. The literature reports weeks of effort per manual scenario. We did not time instructor review, approval, or deployment, and we did no controlled manual timing, so the comparison is an order of magnitude over different scopes (\S\ref{sec:time}).
+\item \textbf{What the guards change.} Without the guards the same model presents every item with no verbatim support as fact (216/216, 76/76, 88/88 for three models); with them, 0/441, 0/58, and 0/63 are labelled \texttt{supported}. No unguarded lab file passes the product's safety check (0/60, 0/58, 0/52); every guarded one does (14/14, 11/11, 19/19) (\S\ref{sec:ablation}).
+\item \textbf{Across models.} The same pipeline runs with four models from two providers; only the model changes (\S\ref{sec:models}).
+\end{itemize}
 
 Our target users are \textbf{security instructors}, who want to turn an advisory they just read into a lab in minutes, and \textbf{students}, who attack the result. CyberRange serves both by making every element of a generated scenario carry its epistemic provenance, so an instructor can see at a glance which parts are grounded in the report and which are lab scaffolding.
 
-This paper makes three contributions:
+This paper makes four contributions:
 
 \begin{itemize}
-\item \textbf{A pipeline that separates faithful extraction from lab completion.} Extraction emits a source-faithful intermediate representation (IR) in which every claim carries a verbatim quote; the program --- not the model --- re-verifies each quote and \emph{deterministically} settles its epistemic status to \texttt{supported}, \texttt{inferred}, \texttt{absent}, or \texttt{insufficient} (\S5). A model label of ``supported'' whose quote fails re-verification is overridden to \texttt{insufficient}.
-\item \textbf{A guarded composition stage with a quarantined third tier.} To make a scenario deployable and attackable, a composition pass adds the implied infrastructure --- for a data-breach report, an internal database seeded with clearly synthetic PII and an exfiltration objective. Everything it adds is tagged \texttt{composed}, a tier the IR schema deliberately excludes, so composed scaffolding can never re-enter the threat record as fact. An \emph{evidence guard} lets composition fire only off an application target backed by a re-verified quote or an explicit user decision, which blocks hallucinated infrastructure at its root.
-\item \textbf{End-to-end deployment with real validation, and a large-scale evaluation.} The plan is rendered to hardened Docker/Proxmox IaC (capabilities dropped, internal-only networks, a single publishing gateway) and the running lab is probed with real, harmless exploits that raise a reproduction verdict only on a genuine action-specific attack --- no assumed verdicts. We evaluate over a corpus of real advisories and report how often the pipeline yields a deployable, multi-point, attackable lab, and how faithful it stays (\S6--8).
+\item \textbf{Measured time to a reviewable plan, with its limits stated.} We report the wall time of the pipeline on 61 sources and set it against the preparation times the literature reports, without claiming a speed-up factor (\S\ref{sec:time}).
+\item \textbf{A guard ablation against a single-shot baseline.} The same three models, on the same text, with and without the guards: labelling of unsupported items, lab-file safety, refusal, and image pinning, together with the negative findings (\S\ref{sec:ablation}).
+\item \textbf{A pipeline that separates faithful extraction from guarded lab completion.} Extraction emits a source-faithful intermediate representation (IR) in which every claim carries a verbatim quote; the program --- not the model --- re-verifies each quote and \emph{deterministically} settles its epistemic status to \texttt{supported}, \texttt{inferred}, \texttt{absent}, or \texttt{insufficient} (\S5). A composition pass then adds the infrastructure a runnable lab implies, tagged \texttt{composed}, a tier the IR schema deliberately excludes, and only downstream of an evidence-backed target.
+\item \textbf{Hardened deployment with real validation, and a four-model comparison.} The plan is rendered to hardened Docker/Proxmox IaC (capabilities dropped, internal-only networks, a single publishing gateway) and the running lab is probed with real, harmless exploits that raise a reproduction verdict only on a genuine action-specific attack. The same pipeline is evaluated with four models from two providers (\S\ref{sec:models}).
 \end{itemize}
 
 The rest of the paper defines the task and data (\S3), details data processing (\S4) and the method (\S5), describes the experimental setup (\S6), and reports results (\S7), analysis and error cases (\S8), before concluding with limitations (\S9).
@@ -154,7 +164,7 @@ CyberRange is a six-stage pipeline (Figure~\ref{fig:pipeline}). Its design princ
   \label{fig:pipeline}
 \end{figure}
 
-\textbf{Model input and output.} For extraction, the model (\texttt{gpt-4.1-mini}, single-pass, three calls per report) receives the report's citable \texttt{SourceUnit}s and the IR schema, and returns candidate actions, relations, hosts, and services. Each returned claim must carry a verbatim quote and the id of the unit it came from. The model proposes; it does not plan, compose, or emit infrastructure. Indicators (IPs, URLs, hashes, CVEs) and shell commands skip the model entirely --- they are lifted from the text by regular expression, because an exact token is safer copied than generated.
+\textbf{Model input and output.} For extraction, the model (\texttt{gpt-4.1-mini} in the main study, single-pass, three calls per report; \S\ref{sec:models} swaps in three other models) receives the report's citable \texttt{SourceUnit}s and the IR schema, and returns candidate actions, relations, hosts, and services. Each returned claim must carry a verbatim quote and the id of the unit it came from. The model proposes; it does not plan, compose, or emit infrastructure. Indicators (IPs, URLs, hashes, CVEs) and shell commands skip the model entirely --- they are lifted from the text by regular expression, because an exact token is safer copied than generated.
 
 \textbf{Deterministic status settlement (the core mechanism).} The model's own epistemic label is never trusted. For every claim, the program re-matches each cited quote against its source unit and \emph{settles} the status itself:
 
@@ -186,7 +196,7 @@ The four tiers mean: \textbf{supported} --- stated, and every quote re-verified;
 
 \section{Experimental Setup}
 
-\textbf{Model and determinism.} Extraction uses \texttt{gpt-4.1-mini} in a single pass --- three LLM calls per report --- at temperature 0. The only learned component is the extraction prompt; nothing is fine-tuned, and every later stage is deterministic code.
+\textbf{Model and determinism.} In the main study extraction uses \texttt{gpt-4.1-mini} in a single pass --- three LLM calls per report --- at temperature 0. The model comparison (\S\ref{sec:models}) runs the same pipeline with \texttt{gpt-5.6-sol}, \texttt{claude-haiku-5-5}, and \texttt{claude-sonnet-5-6}; their request settings are listed there. The only learned component is the extraction prompt; nothing is fine-tuned, and every later stage is deterministic code.
 
 \textbf{No train/test split; leakage prevention.} This is a zero-shot pipeline evaluation: nothing is trained, so there is no split. Each report runs against a \emph{fresh data directory} so the response cache starts empty --- verified at zero cached calls across every batch --- which guarantees no case can benefit from another's result.
 
@@ -212,7 +222,11 @@ qa-eval & 25 sources (+1 control) & scenario completeness through the running AP
 
 No run calls a deploy route --- ``deployable'' everywhere means an in-memory plan passes inspection, not that a container started --- with one exception: a single scenario (Struts) was really deployed and exploited on the isolated Proxmox farm as an end-to-end proof.
 
-\textbf{Baselines / controlled variable.} The architecture supplies a clean ablation: \emph{faithful-only} mode (extraction plus source-only topology, no composition) versus \emph{faithful+composed} mode (the full method). This isolates the effect of the composition pass and evidence guard --- the faithful-only arm is the natural baseline because it is exactly the system with its novel stage removed. We additionally grade extraction against the 17 hand-keyed fixtures, the only set with ground truth, and run the variance study above. We did not implement an external ``single-shot LLM emits a compose file'' baseline; Section 9 states this limitation and what such a baseline would measure.
+\textbf{Baselines / controlled variable.} The architecture supplies a clean ablation: \emph{faithful-only} mode (extraction plus source-only topology, no composition) versus \emph{faithful+composed} mode (the full method). This isolates the effect of the composition pass and evidence guard --- the faithful-only arm is the natural baseline because it is exactly the system with its novel stage removed. We additionally grade extraction against the 17 hand-keyed fixtures, the only set with ground truth, and run the variance study above.
+
+\textbf{External baseline: the same model without the guards.} We also run a single-shot baseline (\S\ref{sec:ablation}). It makes one call per source: the model reads the report and returns hosts, services (name, version), connections, attack steps, a quote for every item, and a \texttt{docker-compose.yml}. Nothing is checked, and retries happen only on transport errors (none were needed). Both arms get the same text from the product's extract function; for every source the character count and file hash match the saved system run (0 mismatches). The sources are 61: 60 real reports and 1 negative control. Tables count the 60 real reports. The baseline prompt is ours, short and neutral: it asks for a quote but does not demand exact copying, and the guarded prompt does. Nothing was deployed or executed in the ablation; compose text was only parsed.
+
+\textbf{Timing.} Time to a reviewable plan is the wall time of the same runs, from the report to the generated plan (analysis, dependencies, topology, and IaC), with 3 sources in parallel. Instructor review, approval, and deployment time were not measured.
 
 \textbf{Metrics.} \emph{Deployable-lab rate} --- fraction of reports yielding $\geq$1 service with a real or substitute catalogue image. \emph{Online-PoC rate} --- fraction with $\geq$1 discovered public exploit manifest. \emph{Hosts / attack-points} --- victim hosts in the topology, and those targeted by $\geq$1 action. \emph{PII-DB presence} --- a composed or extracted database holding personal data. \emph{Epistemic mix} --- counts of \texttt{supported}, \texttt{inferred}, \texttt{absent}, \texttt{insufficient}, and \texttt{composed}, the faithfulness axis. \emph{Quote-verbatim rate} --- fraction of cited quotes found verbatim in the source. \emph{ATT\&CK validity} --- fraction of emitted technique ids active in the pinned MITRE Enterprise catalogue (v20.1).
 
@@ -285,7 +299,113 @@ End-to-end & Live exploit, Struts S2-045 (CVE-2017-5638) & \textbf{PASS} \\
   \label{fig:epistemic}
 \end{figure}
 
-\textbf{Model ablation --- a cyber-tuned frontier model.} To probe whether completeness is bounded by the extractor rather than by the pipeline, we re-ran the same 61-source evaluation on 2026-12-30, unchanged except for the model, substituting OpenAI's Daybreak Blue (\texttt{gpt-5.6-sol}, a cybersecurity-tuned reasoning model released after our main study) for \texttt{gpt-4.1-mini}. On the 52 scenarios it completed, it produced markedly richer environments --- 7.81 average victim hosts versus 3.15, 6.62 average attack points versus 2.78, and 96\% versus 71\% with more than one attack point --- at comparable deployability (21\% versus 24\%). Deployability and PII-database composition did not rise, because those are gated by the local image catalogue and the evidence and composition guards rather than by extraction richness; whether the added structure is source-grounded or inferred was not separately scored in this ablation, so we report it as richness, not fidelity. The grounding and epistemic-status machinery is model-agnostic and ran unchanged. Running the reasoning model required only pipeline-side adjustments --- dropping the \texttt{temperature} parameter it does not accept, and capping reasoning effort so the JSON output fits the token budget --- with no prompt or schema change; eight of the 61 cases did not complete (five stopped at a spend cap, three exceeded the 16k-token output budget on very large advisories). Figure~\ref{fig:ablation} contrasts the two models on the two richness metrics.
+\subsection{Guard ablation}
+\label{sec:ablation}
+
+We ran the same model with and without CyberRange's guards on the same 60 real reports, for three models (Table~\ref{tab:ablation}, Figure~\ref{fig:guard}). The guarded arm is the saved CyberRange run of that model on the same sources; the unguarded arm is the single-shot baseline of \S6.
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}p{5.3cm} rr rr rr@{}}
+\toprule
+ & \multicolumn{2}{c}{\texttt{gpt-4.1-mini}} & \multicolumn{2}{c}{\texttt{claude-haiku-5-5}} & \multicolumn{2}{c}{\texttt{claude-sonnet-5-6}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(l){6-7}
+Metric & Unguarded & Guarded & Unguarded & Guarded & Unguarded & Guarded \\
+\midrule
+Sources with a usable result & 60/60 & 59/60 & 60/60 & 60/60 & 57/60 & 60/60 \\
+Items with no verbatim support & 216/783 & 441/1209 & 76/1116 & 58/1431 & 88/1538 & 63/2535 \\
+\quad \ldots of those, presented as fact / labelled \texttt{supported} & \textbf{216/216} & \textbf{0/441} & \textbf{76/76} & \textbf{0/58} & \textbf{88/88} & \textbf{0/63} \\
+Lab files that pass the product's safety check & \textbf{0/60} & \textbf{14/14} & \textbf{0/58} & \textbf{11/11} & \textbf{0/52} & \textbf{19/19} \\
+Lab file written where the system refused & 45/45 & 0/45 & 47/49 & 0/49 & 36/41 & 0/41 \\
+Image references pinned by digest & 0/225 & 44/44 & 0/229 & 32/32 & 0/283 & 59/59 \\
+\midrule
+Quotes that match the source word for word & 459/783 & 1106/1588 & 1034/1116 & 1624/1635 & 1450/1538 & 3015/3016 \\
+Version strings not in the source as written & 40/73 & 1/7 & 25/64 & 0/3 & 43/66 & 5/14 \\
+\quad \ldots dotted version numbers inside them not in the source & 0/166 & 0/5 & 0/149 & 0/5 & 0/231 & 0/40 \\
+CVE ids asserted that are not in the source & 0/104 & 3/782 & 1/97 & 3/769 & 1/128 & 5/843 \\
+\bottomrule
+\end{tabular}
+\caption{Guard ablation: the same model on the same 60 real reports, without (single-shot baseline) and with CyberRange's guards. The denominator is given in every cell. Items are hosts, services, and attack steps. In the last row the guarded count is per source and section, so one id can count more than once.}
+\label{tab:ablation}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      ybar,
+      width=\textwidth,
+      height=5.6cm,
+      bar width=8pt,
+      enlarge x limits=0.16,
+      ymin=0, ymax=128,
+      ytick={0,25,50,75,100},
+      ylabel={Share of cases (\%)},
+      symbolic x coords={fact, safe, refused, pinned},
+      xtick=data,
+      xticklabels={{Unsupported items presented as fact}, {Lab files passing the safety check}, {Lab file written where the system refused}, {Images pinned by digest}},
+      x tick label style={font=\footnotesize, text width=3.4cm, align=center},
+      nodes near coords,
+      nodes near coords style={font=\tiny, rotate=90, anchor=west},
+      legend style={at={(0.5,1.04)}, anchor=south, legend columns=3,
+        /tikz/every even column/.append style={column sep=0.3cm}, font=\footnotesize},
+      ymajorgrids=true,
+    ]
+    \addplot[fill=red!70!black, draw=black] coordinates {(fact,100) (safe,0) (refused,100) (pinned,0)};
+    \addplot[fill=red!45, draw=black] coordinates {(fact,100) (safe,0) (refused,95.9) (pinned,0)};
+    \addplot[fill=red!20, draw=black] coordinates {(fact,100) (safe,0) (refused,87.8) (pinned,0)};
+    \addplot[fill=blue!70!black, draw=black] coordinates {(fact,0) (safe,100) (refused,0) (pinned,100)};
+    \addplot[fill=blue!45, draw=black] coordinates {(fact,0) (safe,100) (refused,0) (pinned,100)};
+    \addplot[fill=blue!20, draw=black] coordinates {(fact,0) (safe,100) (refused,0) (pinned,100)};
+    \legend{unguarded \texttt{gpt-4.1-mini}, unguarded \texttt{claude-haiku-5-5}, unguarded \texttt{claude-sonnet-5-6},
+            guarded \texttt{gpt-4.1-mini}, guarded \texttt{claude-haiku-5-5}, guarded \texttt{claude-sonnet-5-6}}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Guard ablation as shares; the counts behind each bar are in Table~\ref{tab:ablation}. Presented as fact: unguarded 216/216, 76/76, 88/88 against guarded 0/441, 0/58, 0/63. Passing the safety check: 0/60, 0/58, 0/52 against 14/14, 11/11, 19/19. Lab file written where the system refused: 45/45, 47/49, 36/41. Pinned by digest: 0 of 225, 229, 283 against all of 44, 32, 59.}
+  \label{fig:guard}
+\end{figure*}
+
+\textbf{The guard's measured effect is on labelling, not on how well the model quotes.} In the guarded runs, items with no verbatim support that were still labelled \texttt{supported} number 0 of 441 (\texttt{gpt-4.1-mini}), 0 of 58 (Haiku), and 0 of 63 (Sonnet); the guard downgraded all of them (to \texttt{insufficient}, \texttt{inferred}, or \texttt{absent}). In the baseline every such item is presented as fact: 216, 76, and 88 items.
+
+\textbf{The baseline always writes a lab file; the system refuses when it cannot build one safely.} Where the system refused to generate IaC, the baseline still emitted a compose file in 45/45 (\texttt{gpt-4.1-mini}), 47/49 (Haiku), and 36/41 (Sonnet) sources.
+
+\textbf{No baseline compose file passes the product's safety check: 0/60, 0/58, 0/52.} Every system compose file passes (14/14, 11/11, 19/19). No baseline image is pinned by digest (0 of 225, 229, 283); all system images are (44, 32, 59). The first failing rule for every baseline file is a general one: dropping all Linux capabilities, a forbidden credential or privilege setting, or a missing memory limit.
+
+\textbf{What the ablation does not show.} We state the negative findings as plainly as the positive ones.
+
+\begin{itemize}
+\item \textbf{We did not find invented version numbers or CVE ids in either arm.} Many baseline version strings are not in the source as written (40/73, 25/64, 43/66), but these are reworded lists, and every dotted version number inside them is in the source (0/166, 0/149, 0/231 absent). The flagged CVE ids are \texttt{CVE-2017-5638} for Equifax (the report never gives the id; Sonnet's baseline adds it from its own knowledge, and the system adds it with the catalogue component it deploys, marked as assumed) and two ids that the source prints split across a line or a table column, which are layout effects, not inventions.
+\item \textbf{Word-for-word quoting depends mostly on the model.} \texttt{gpt-4.1-mini}: 58.6\% unguarded, 69.6\% guarded. Haiku: 92.7\% and 99.3\%. Sonnet: 94.3\% and 100.0\%. The guarded prompt asks for exact quotes, so this difference is prompt plus model, not the verifier.
+\item \textbf{``Presented as fact'' follows from having no guard.} The baseline has no status field, so every baseline item is presented as fact by definition. The 100\% is a property of an unguarded output format, not a measured error rate of the model.
+\item \textbf{The compose check is the product's own policy.} Some rules are general (drop capabilities, no privileged mode, no volumes, digest pins, resource limits); some are product conventions a model cannot know (network names, port variables). A file that fails is not proven harmful; it is not accepted by this product. Whether a baseline compose file would start is unknown, because nothing was run.
+\item \textbf{Not verbatim is not the same as fabricated.} A failed quote can be a paraphrase, two table cells joined, or a quote that crosses a paragraph break. Whether an extracted item is true was not judged; that needs human labels.
+\item \textbf{The guard does not check the version field itself.} The guarded Sonnet run has 5 reworded version strings labelled \texttt{supported}, and the guarded \texttt{gpt-4.1-mini} run has one host whose \texttt{os\_version} is ``not explicitly stated'' labelled \texttt{supported}.
+\item \textbf{Other limits.} The baseline prompt is ours, and a different prompt gives different numbers. The guarded runs return more items per source (20.5 against 13.1, 23.9 against 18.6, 42.2 against 27.0), so percentages are not on equal counts. There is one run per arm, so no variance estimate. Three unguarded Sonnet calls were refused by the provider's cyber safeguard and are counted as failures; the guarded run of the same three sources was not refused. On the negative control, both arms returned items for some models; the baseline emitted a compose file for all three models and the system refused IaC for all three.
+\end{itemize}
+
+\subsection{Four-model comparison}
+\label{sec:models}
+
+To see whether the results are bound to one extractor, we ran the same guarded pipeline on the same 61 sources with four models; only the model differs (Table~\ref{tab:models}, Figure~\ref{fig:ablation}). The 60 real reports are counted and the control is excluded.
+
+\begin{table*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l r r r r r r r r l@{}}
+\toprule
+Model & Completed & \shortstack{Avg.\ victim\\hosts} & \shortstack{Avg.\ attack\\points} & \shortstack{More than 1\\attack point} & Deployable & \shortstack{Quotes word\\for word} & \shortstack{Quotes\\accepted} & \shortstack{Median\\analysis time} & Cost (estimate) \\
+\midrule
+\texttt{gpt-4.1-mini} & 59/60 & 3.15 & 2.78 & 42/59 (71.2\%) & 14/59 (23.7\%) & 1751/2508 (69.8\%) & 1872/2508 (74.6\%) & 77.4 s & not recorded \\
+\texttt{gpt-5.6-sol} & 52/60 & 7.81 & 6.62 & 50/52 (96.2\%) & 11/52 (21.2\%) & 3247/3306 (98.2\%) & 3248/3306 (98.2\%) & 72.55 s & USD 45.44, 163 calls \\
+\texttt{claude-haiku-5-5} & 60/60 & 3.6 & 3.37 & 48/60 (80.0\%) & 11/60 (18.3\%) & 2295/2308 (99.4\%) & 2295/2308 (99.4\%) & 81.2 s & USD 1.02, 181 calls \\
+\texttt{claude-sonnet-5-6} & 60/60 & 6.55 & 5.75 & 55/60 (91.7\%) & 19/60 (31.7\%) & 4861/4863 (100.0\%) & 4861/4863 (100.0\%) & 110.9 s & USD 19.18, 181 calls \\
+\bottomrule
+\end{tabular}}
+\caption{Four-model comparison: the same guarded pipeline on the same 60 real reports; only the model differs. Quotes cover hosts, services, actions, relations, and artifacts.}
+\label{tab:models}
+\end{table*}
 
 \begin{figure}[t]
   \centering
@@ -293,35 +413,103 @@ End-to-end & Live exploit, Struts S2-045 (CVE-2017-5638) & \textbf{PASS} \\
     \begin{axis}[
       ybar,
       width=\linewidth,
-      height=5.5cm,
-      bar width=11pt,
+      height=5.8cm,
+      bar width=9pt,
       enlarge x limits=0.5,
-      ymin=0, ymax=8.8,
+      ymin=0, ymax=9.2,
       ylabel={Average count},
       symbolic x coords={hosts, points},
       xtick=data,
       xticklabels={Avg.\ victim hosts, Avg.\ attack points},
       nodes near coords,
-      nodes near coords style={font=\footnotesize},
-      legend style={at={(0.5,1.03)}, anchor=south, legend columns=-1,
-        /tikz/every even column/.append style={column sep=0.4cm}, font=\small},
+      nodes near coords style={font=\tiny, text=black},
+      legend style={at={(0.5,1.03)}, anchor=south, legend columns=2,
+        /tikz/every even column/.append style={column sep=0.15cm}, font=\scriptsize},
       ymajorgrids=true,
     ]
     \addplot coordinates {(hosts,3.15) (points,2.78)};
     \addplot coordinates {(hosts,7.81) (points,6.62)};
-    \legend{\texttt{gpt-4.1-mini}, Daybreak \texttt{gpt-5.6-sol}}
+    \addplot coordinates {(hosts,3.6) (points,3.37)};
+    \addplot coordinates {(hosts,6.55) (points,5.75)};
+    \legend{\texttt{gpt-4.1-mini} (59/60), \texttt{gpt-5.6-sol} (52/60), \texttt{claude-haiku-5-5} (60/60), \texttt{claude-sonnet-5-6} (60/60)}
     \end{axis}
   \end{tikzpicture}
-  \caption{Model ablation: the same pipeline, with only the extraction model changed, produces markedly richer environments. Daybreak Blue (\texttt{gpt-5.6-sol}) completed 52 of 61 scenarios; the \texttt{gpt-4.1-mini} baseline completed 59 of 61. The grounding and epistemic-status machinery ran unchanged.}
+  \caption{Four-model comparison: the same pipeline, with only the model changed. The legend gives the scenarios each model completed, of 60 real reports. More hosts and attack points are not proven better; nobody checked the extra hosts against the reports.}
   \label{fig:ablation}
 \end{figure}
+
+\textbf{How to read it.}
+
+\begin{itemize}
+\item \textbf{Completed:} the scenario was saved. \texttt{gpt-4.1-mini} lost 1 source (malformed LLM output). \texttt{gpt-5.6-sol} lost 8: 5 were refused by the USD 45 spend guard and 3 answers were cut off at the output cap, so its figures are over 52 sources, not 60.
+\item \textbf{Victim hosts and attack points:} more is not proven better; nobody checked the extra hosts against the reports. We report this as richness, not fidelity.
+\item \textbf{Deployable:} IaC was generated. This depends on the component catalogue more than on the model.
+\item \textbf{Quotes:} all quotes on hosts, services, actions, relations, and artifacts, graded with the product grader. ``Word for word'' is the grade \texttt{exact}; ``accepted'' is \texttt{exact} or \texttt{strong}.
+\item \textbf{Median analysis time:} wall time of the analyze call (3 LLM calls), with 3 sources in parallel. One Sonnet source came from the response cache after the smoke test.
+\item \textbf{Cost:} the pipeline's own ledger estimate, not a provider invoice. It was not recorded for the \texttt{gpt-4.1-mini} run. Sonnet's smoke test adds USD 0.43.
+\end{itemize}
+
+\textbf{Settings.} \texttt{gpt-4.1-mini}: temperature 0, JSON mode, output cap up to 12,000 tokens. \texttt{gpt-5.6-sol}: reasoning effort low, output cap 16,000 tokens. \texttt{claude-haiku-5-5} and \texttt{claude-sonnet-5-6}: effort low, thinking on, \texttt{max\_tokens} up to 64,000, no temperature. Running Claude needed an Anthropic path in the LLM client; at the default effort Haiku used all 32,000 tokens on thinking and returned cut-off JSON on a long report, and effort low with a 64,000-token cap fixed it (61 of 61 analyses returned valid JSON for both Claude models). The provider's cyber safeguard refused 3 of 61 unguarded Sonnet calls and 0 of the guarded Sonnet calls; Haiku had no refusals. No prompt or schema changed between models.
+
+\textbf{Limits.} There is one run per model. Request settings differ by provider, so this is a comparison of working configurations, not of models alone.
+
+\subsection{Time to range}
+\label{sec:time}
+
+\textbf{What we measured.} On the same runs, the time from a report to a reviewable plan --- analysis, dependencies, topology, and IaC --- has a median of \textbf{77.4 s} and a maximum of \textbf{178 s} for \texttt{gpt-4.1-mini} over 61 sources. All non-LLM stages together take about 0.1 s, so the time is the model's. The median analysis times of the other three models are 72.55 s, 81.2 s, and 110.9 s (Table~\ref{tab:models}). Instructor review, approval, and deployment time were \emph{not} measured.
+
+\textbf{What the literature reports.} We opened each source and cite only what its text confirms.
+
+\begin{itemize}
+\item \textbf{Manual scenario development.} A 2025 survey of 107 publications on cyber-range scenario description, generation, and execution states that ``manual development is labor-intensive and not easily scalable, often taking weeks of effort per scenario'' \citep{garg2025survey}. This is the survey's summary, not a measurement.
+\item \textbf{From threat intelligence to a scenario.} The same survey reports, citing another study, ``scenario generation latencies averaging over 48 hours for critical vulnerabilities'' and says that resolving semantic discrepancies in CTI reports by hand ``can delay scenario builds by days'' \citep{garg2025survey}.
+\item \textbf{Deployment from a description that is already written.} CyRIS instantiates a range from a hand-authored description; its authors measure a total instantiation time under 14 minutes for a basic scenario (up to 600 VMs on 30 hosts) and about 22 minutes for a two-VM scenario \citep{beuran2018cyris}. This excludes the time to author the description.
+\item \textbf{Without a figure.} ARCeR describes the manual writing of range description files as ``time consuming and prone-to-error'' and gives no duration \citep{lupinacci2025arcer}.
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      xbar,
+      xmode=log,
+      log basis x=10,
+      width=0.66\linewidth,
+      height=6.4cm,
+      xmin=0.5, xmax=200000,
+      xtick={1,10,60,1440,10080},
+      xticklabels={1 min, 10 min, 1 h, 1 day, 1 week},
+      x tick label style={font=\scriptsize, rotate=30, anchor=north east},
+      xlabel={Time (log scale)},
+      label style={font=\small},
+      ytick={1,2,3,4,5},
+      yticklabels={
+        {\shortstack[r]{Manual scenario, survey\\(``weeks''; $\geq$1 week shown)}},
+        {\shortstack[r]{CTI to scenario, survey\\($>$48 h)}},
+        {\shortstack[r]{CyRIS instantiation\\(14--22 min, deploy only)}},
+        {\shortstack[r]{Ours, maximum\\(178 s)}},
+        {\shortstack[r]{Ours, median\\(77.4 s)}}},
+      y tick label style={font=\scriptsize},
+      ymin=0.4, ymax=5.6,
+      bar width=7pt,
+      xmajorgrids=true,
+    ]
+    \addplot[fill=gray!55, draw=black] coordinates {(10080,1) (2880,2) (22,3)};
+    \addplot[fill=blue!60, draw=black] coordinates {(2.97,4) (1.29,5)};
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Time to a reviewable plan (ours, measured, blue) beside preparation times reported in the literature (grey), on a log scale. The bars cover \emph{different scopes}: ours stops at a plan ready for review and excludes review, approval, and deployment; the survey figures are reported summaries of manual work, shown at their stated lower bounds; the CyRIS figure is deployment from a description already written by hand. No controlled manual timing was done.}
+  \label{fig:time}
+\end{figure}
+
+\textbf{How far the comparison goes.} The literature gives ranges and summaries, not a measured manual baseline. We did no controlled manual timing: no instructor built the same scenarios by hand under a clock. The two measures also cover different scopes --- ours ends at a plan that is ready for review, while the reported manual effort includes design decisions, building, and testing. What the numbers support is an order of magnitude: the drafting step that the literature places at days to weeks of expert effort takes one to three minutes of machine time here (Figure~\ref{fig:time}). We therefore do not state a speed-up factor. The saved time is real only if the instructor can trust the plan without re-deriving it from the report, which is what the guard ablation measures (\S\ref{sec:ablation}): unsupported items are flagged for review instead of presented as fact, and a lab file is refused when it cannot be built safely.
 
 
 \section{Analysis}
 
-\textbf{Cost.} Generation is cheap. Over the full 228-advisory corpus the pipeline cost \textbf{\$8.67} total --- a median of \textbf{\$0.03 per report} --- using \texttt{gpt-4.1-mini} with three calls per report; the 100-report plan+discovery run was \$3.27. Median wall-clock was 35 s per report (p90 75 s). Against the hours of expert time a hand-authored lab takes, the marginal cost of a first-draft scenario is effectively zero, which is the practical case for the system: an instructor screens many advisories cheaply and invests human effort only in the few that produce a promising lab.
+\textbf{Cost.} Generation is cheap. Over the full 228-advisory corpus the pipeline cost \textbf{\$8.67} total --- a median of \textbf{\$0.03 per report} --- using \texttt{gpt-4.1-mini} with three calls per report; the 100-report plan+discovery run was \$3.27. Median wall-clock in that plan-only corpus run was 35 s per report (p90 75 s); on the 61-source run through the full product path, report to reviewable plan took a median of 77.4 s (\S\ref{sec:time}). Against the weeks of effort the literature reports for a hand-authored scenario \citep{garg2025survey}, the marginal cost of a first-draft scenario is small, which is the practical case for the system: an instructor screens many advisories cheaply and invests human effort only in the few that produce a promising lab. The other models cost more per run (Table~\ref{tab:models}).
 
-\textbf{Interpretability.} The pipeline's advantage over a black-box generator is not accuracy but \emph{auditability}. Every host, service, action, and relation carries a provenance label and the quote it rests on, so an instructor reading the IR can see which elements are \texttt{supported} by the report, which are \texttt{inferred} bridges, and which are flagged \texttt{insufficient} for human review --- and, separately, that every piece of deployment scaffolding is \texttt{composed} and never mixed into the threat facts. A generator that emits a compose file directly offers no such handle: a reviewer cannot tell an extracted fact from an invented one. Here the distinction is a machine-checkable property of the data model.
+\textbf{Interpretability.} The pipeline's advantage over a black-box generator is not accuracy but \emph{auditability}. Every host, service, action, and relation carries a provenance label and the quote it rests on, so an instructor reading the IR can see which elements are \texttt{supported} by the report, which are \texttt{inferred} bridges, and which are flagged \texttt{insufficient} for human review --- and, separately, that every piece of deployment scaffolding is \texttt{composed} and never mixed into the threat facts. A generator that emits a compose file directly offers no such handle: a reviewer cannot tell an extracted fact from an invented one. The guard ablation measures this: the single-shot baseline has no status field, so all 216, 76, and 88 items with no verbatim support reach the reviewer as fact, while the guarded runs label none of theirs \texttt{supported} (\S\ref{sec:ablation}). Here the distinction is a machine-checkable property of the data model.
 
 \textbf{Case studies.}
 
@@ -391,17 +579,22 @@ End-to-end & Live exploit, Struts S2-045 (CVE-2017-5638) & \textbf{PASS} \\
 
 \section{Conclusion and Limitations}
 
-\textbf{Answer to the research question.} An LLM pipeline \emph{can} turn unstructured CTI into deployable, attackable labs while staying provably faithful to its source. Over 228 real advisories the extraction keeps 61.4\% of quotes verbatim and 98.9\% of ATT\&CK ids valid, and --- by construction --- never lets a single \texttt{composed} scaffolding element into the extracted threat record. Where a report describes an exploitable system, the generated lab is substantive: 18.4\% of CVE+ATT\&CK advisories deploy, scenarios average 3.15 hosts with 71\% exposing more than one attack point, and one scenario was exploited end-to-end on an isolated host. The \emph{cost} of faithfulness is deployability breadth: refusing to invent means the system declines roughly 86\% of a fraud- and policy-heavy corpus and sometimes falls back to a substitute image rather than the exact named product. We regard that trade as correct for a security-training artifact.
+\textbf{Answer to the research question.} \emph{Time.} A language-model pipeline turns an unstructured CTI report into a reviewable lab plan in a median of 77.4 s (maximum 178 s, \texttt{gpt-4.1-mini}, 61 sources), with about 0.1 s spent outside the model. The literature we could open reports weeks of effort per manual scenario and more than 48 hours from threat intelligence to a scenario. The measures cover different scopes and we did no controlled manual timing, so we claim an order of magnitude and no speed-up factor; instructor review, approval, and deployment time were not measured.
+
+\emph{The condition.} The time is saved only because the plan can be reviewed instead of re-derived. With the guards, no item without verbatim support is labelled \texttt{supported} (0/441, 0/58, 0/63), every generated lab file passes the safety check (14/14, 11/11, 19/19), and every image is pinned by digest. Without them, the same models present all such items as fact (216/216, 76/76, 88/88), produce no lab file that passes (0/60, 0/58, 0/52), and still write a lab file in 45/45, 47/49, and 36/41 of the cases where the system refuses. The guards run unchanged with four models from two providers. Over 228 real advisories the extraction keeps 61.4\% of quotes verbatim and 98.9\% of ATT\&CK ids valid, and --- by construction --- never lets a \texttt{composed} scaffolding element into the extracted threat record; one scenario was exploited end-to-end on an isolated host.
+
+\emph{What the data does not show.} We found no invented version numbers or CVE ids in either arm, so the guards' measured value is in labelling, refusal, and lab-file safety, not in stopping fabricated identifiers. Word-for-word quoting depends mostly on the model. The \emph{cost} of faithfulness is deployability breadth: refusing to invent means the system declines roughly 86\% of a fraud- and policy-heavy corpus, generates IaC for 18.3\% to 31.7\% of the 60 real reports depending on the model, and sometimes falls back to a substitute image rather than the exact named product. We regard that trade as correct for a security-training artifact.
 
 \textbf{Advice for users.} Instructors get the most from CVE-bearing feeds (CISA KEV, vendor bulletins) rather than general advisories; the deployable rate is a property of the input, not a ceiling of the method. Read the provenance labels before trusting a scenario --- \texttt{supported} elements are source-grounded, \texttt{insufficient} ones need a human, and everything \texttt{composed} is lab scaffolding to adjust freely. Expect, and sanity-check, substitute images when a product is named only by vulnerability family.
 
 \textbf{Limitations.}
 
 \begin{itemize}
-\item \textbf{No external baseline.} We ablate the composition stage internally but did not implement a naive ``single-shot LLM $\rightarrow$ compose'' system; a fair precision/recall comparison against one, on the 17 keyed fixtures, is future work.
+\item \textbf{No controlled manual timing.} Time to a reviewable plan is measured; the manual side comes from the literature, which gives ranges and summaries. Instructor review, approval, and deployment time were not measured. A timed study with instructors on the same reports is future work.
+\item \textbf{The external baseline is unscored against ground truth.} The single-shot baseline (\S\ref{sec:ablation}) is compared on labelling, refusal, and lab-file safety. Whether an extracted item is true was not judged, and no baseline lab file was started. A precision/recall comparison on the 17 keyed fixtures is future work. The baseline prompt is ours; there is one run per arm.
 \item \textbf{Composition breadth is under-measured.} The committed corpus run was faithful-only, so \texttt{composed} counts are zero there; the composition pass and evidence guard are demonstrated on the Equifax case and by construction, but a corpus-level before/after of the guard (composed yield, false-attachments removed) is not yet quantified.
 \item \textbf{Fidelity gaps.} Substitute images and the missing-app case (backing DB without the vulnerable app) mean a deployable lab is not always a faithful reproduction of the specific product.
-\item \textbf{Narrow validation.} Results use one model (\texttt{gpt-4.1-mini}) and a single end-to-end live exploit; broader live validation across scenarios is needed.
+\item \textbf{Narrow validation.} The corpus-scale results use one model (\texttt{gpt-4.1-mini}); the four-model comparison covers 60 reports with one run per model and provider-specific settings. There is a single end-to-end live exploit; broader live validation across scenarios is needed.
 \item \textbf{Corpus skew.} The IC3/CSA corpus is fraud- and IOC-heavy; a CVE-focused corpus would raise deployability and is the obvious next experiment.
 \item \textbf{Isolation scope.} Egress isolation is enforced and proven, but filtering between different student labs sharing one bridge is out of scope in the current design.
 \end{itemize}
@@ -429,7 +622,7 @@ Member & Concrete contributions \\
 \label{tab:contrib}
 \end{table}
 
-\textbf{How AI tools were used.} Development was AI-assisted throughout. We used Claude Code as a coordinating agent that dispatched a fleet of implementation and review sub-agents (via the Herdr multi-agent CLI): separate workers built the backend, frontend, and evaluation code on isolated branches, and a dedicated reviewer agent (Codex) performed security review of the network-isolation relaxation and QA of generated scenarios. AI tools wrote first-draft code and tests under human direction, ran the large-scale evaluations, and drafted this report from the committed code and eval artifacts; all design decisions, the security-boundary review, and the final numbers were human-verified against source files. The extraction pipeline itself calls \texttt{gpt-4.1-mini} as described in \S5--6.
+\textbf{How AI tools were used.} Development was AI-assisted throughout. We used Claude Code as a coordinating agent that dispatched a fleet of implementation and review sub-agents (via the Herdr multi-agent CLI): separate workers built the backend, frontend, and evaluation code on isolated branches, and a dedicated reviewer agent (Codex) performed security review of the network-isolation relaxation and QA of generated scenarios. AI tools wrote first-draft code and tests under human direction, ran the large-scale evaluations, and drafted this report from the committed code and eval artifacts; all design decisions, the security-boundary review, and the final numbers were human-verified against source files. The extraction pipeline itself calls \texttt{gpt-4.1-mini} as described in \S5--6, and the three other models of \S\ref{sec:models} in the comparison runs.
 
 
 \bibliography{references}
