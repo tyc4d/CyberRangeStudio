@@ -1,0 +1,34 @@
+{
+ "source": {
+  "id": "csa-2021-211222",
+  "title": "csa-2021-211222",
+  "url": null,
+  "path": "../eval-100/fixtures/cti-corpus/csa-2021-211222/report.md"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "anthropic",
+ "model": "claude-sonnet-5-6",
+ "started_at": "2026-12-29T19:31:52Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 34381,
+  "sha256": "f3fa41660001c0e4fea36b0a876a989706e88b010977c6e154421ceaa9c3ac60",
+  "content_sha256": "f3fa41660001c0e4fea36b0a876a989706e88b010977c6e154421ceaa9c3ac60"
+ },
+ "request": {
+  "max_output_tokens": 64000,
+  "temperature": "not sent (the model rejects it)",
+  "json_mode": false,
+  "thinking": "on (cannot be turned off), output_config.effort=low",
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "```json\n{\n  \"hosts\": [],\n  \"services\": [\n    {\n      \"name\": \"Apache Log4j (Java logging library; the report does not place it on any specific machine)\",\n      \"version\": \"2.0-beta9 to 2.14.1 (range affected by Log4Shell, not an observed installation)\",\n      \"host\": null,\n      \"quote\": \"Log4Shell, disclosed on December 10, 2021, is a remote code execution (RCE) vulnerability affecting Apache’s Log4j library, versions 2.0-beta9 to 2.14.1.\"\n    }\n  ],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Scanning for vulnerable systems\",\n      \"description\": \"General threat activity, not a specific incident: actors scan networks for systems exposed to the Log4j vulnerabilities.\",\n      \"target_host\": null,\n      \"quote\": \"Malicious cyber actors are actively scanning networks to potentially exploit Log4Shell, CVE-2021-45046, and CVE-2021-45105 in vulnerable systems.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Crafted request to a vulnerable system\",\n      \"description\": \"General exploitation method: the adversary submits a specially crafted request that causes the system to execute arbitrary code.\",\n      \"target_host\": null,\n      \"quote\": \"An adversary can exploit Log4Shell by submitting a specially crafted request to a vulnerable system that causes that system to execute arbitrary code.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Abuse of JNDI lookups\",\n      \"description\": \"Underlying mechanism: affected Log4j versions do not protect against adversary-controlled LDAP, DNS and other JNDI endpoints. The report gives no endpoint address or port.\",\n      \"target_host\": null,\n      \"quote\": \"Affected versions of Log4j contain JNDI features—such as message lookup substitution—that do not protect against adversary-controlled Lightweight Directory Access Protocol (LDAP), Domain Name System (DNS), and other JNDI related endpoints.\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"System takeover\",\n      \"description\": \"Potential result of successful exploitation: full control of the system.\",\n      \"target_host\": null,\n      \"quote\": \"The request allows the adversary to take full control over the system.\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Follow-on activity\",\n      \"description\": \"Possible actions after takeover: information theft, ransomware or other malicious activity. These are stated as capabilities, not observed events.\",\n      \"target_host\": null,\n      \"quote\": \"The adversary can then steal information, launch ransomware, or conduct other malicious activity.\"\n    },\n    {\n      \"order\": 6,\n      \"name\": \"Cryptomining and botnet malware objective\",\n      \"description\": \"The FBI observed attempted exploitation and scanning aimed at deploying cryptomining and botnet malware. The report does not confirm a successful deployment on any host.\",\n      \"target_host\": null,\n      \"quote\": \"The FBI has observed attempted exploitation and widespread scanning of the Log4j vulnerability to gain access to networks to deploy cryptomining and botnet malware.\"\n    }\n  ],\n  \"docker_compose\": \"# No lab environment can be reproduced from this report.\\n# AA21-356A is a mitigation advisory, not an incident report. It describes no\\n# specific hosts, applications, network topology, ports or connections.\\n# Services are left empty so that assumed components are not presented as findings.\\n#\\n# To build a training lab, supply an actual incident report, or specify the\\n# design choices yourself (application, Java and Log4j versions, network layout)\\n# and label them as instructor assumptions.\\nservices: {}\\n\"\n}\n```",
+ "usage": {
+  "input_tokens": 11690,
+  "output_tokens": 2499,
+  "stop_reason": "end_turn"
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.04837,
+ "seconds": 15.3
+}

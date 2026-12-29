@@ -1,0 +1,34 @@
+{
+ "source": {
+  "id": "csa-2021-210527",
+  "title": "csa-2021-210527",
+  "url": null,
+  "path": "../eval-100/fixtures/cti-corpus/csa-2021-210527/report.md"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "anthropic",
+ "model": "claude-haiku-5-5",
+ "started_at": "2026-12-29T19:21:19Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 9008,
+  "sha256": "d6266ba5bcad43b23eca0027aca6efa6123cede3d9014230e9869bf1a283b8a8",
+  "content_sha256": "d6266ba5bcad43b23eca0027aca6efa6123cede3d9014230e9869bf1a283b8a8"
+ },
+ "request": {
+  "max_output_tokens": 64000,
+  "temperature": "not sent (the model rejects it)",
+  "json_mode": false,
+  "thinking": "on (cannot be turned off), output_config.effort=low",
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "```json\n{\n  \"hosts\": [\n    {\n      \"id\": \"fortigate\",\n      \"name\": \"Fortigate appliance\",\n      \"role\": \"Network security appliance (FortiOS) exploited by APT actors as the initial access point\",\n      \"quote\": \"an APT actor group almost certainly exploited a Fortigate appliance to access a webserver hosting the domain for a U.S. municipal government\"\n    },\n    {\n      \"id\": \"webserver\",\n      \"name\": \"Municipal domain webserver\",\n      \"role\": \"Webserver hosting the domain for a U.S. municipal government, accessed through the Fortigate appliance\",\n      \"quote\": \"access a webserver hosting the domain for a U.S. municipal government\"\n    },\n    {\n      \"id\": \"ad-network\",\n      \"name\": \"Domain controllers, servers, workstations and active directories\",\n      \"role\": \"Internal network assets where the APT actors may have created new user accounts\",\n      \"quote\": \"The APT actors may have established new user accounts on domain controllers, servers, workstations, and the active directories.\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"FortiOS\",\n      \"version\": null,\n      \"host\": \"fortigate\",\n      \"quote\": \"FortiOS CVE-2018-13379, and enumerated devices for FortiOS CVE-2020-12812 and FortiOS CVE-2019-5591\"\n    }\n  ],\n  \"connections\": [\n    {\n      \"from\": \"fortigate\",\n      \"to\": \"webserver\",\n      \"port\": null,\n      \"protocol\": null,\n      \"quote\": \"an APT actor group almost certainly exploited a Fortigate appliance to access a webserver hosting the domain for a U.S. municipal government\"\n    }\n  ],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Exploit Fortinet FortiOS vulnerability\",\n      \"description\": \"APT actors exploited a FortiOS vulnerability (CVE-2018-13379, CVE-2020-12812 or CVE-2019-5591) on the Fortigate appliance to gain access.\",\n      \"target_host\": \"fortigate\",\n      \"quote\": \"an APT actor group almost certainly exploited a Fortigate appliance\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Access municipal domain webserver\",\n      \"description\": \"Using access gained through the Fortigate appliance, the APT actors accessed a webserver hosting the domain for a U.S. municipal government.\",\n      \"target_host\": \"webserver\",\n      \"quote\": \"to access a webserver hosting the domain for a U.S. municipal government\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Create persistence account\",\n      \"description\": \"The APT actors likely created an account with the username \\\"elie\\\" to further enable malicious activity on the network.\",\n      \"target_host\": \"ad-network\",\n      \"quote\": \"The APT actors likely created an account with the username “elie” to further enable malicious activity on the network.\"\n    }\n  ],\n  \"docker_compose\": \"# Benign training lab approximating the environment described in the report.\\n# FortiOS cannot be redistributed, so the appliance is represented by a placeholder container.\\n# No exploit code is included.\\nversion: \\\"3.8\\\"\\n\\nservices:\\n  fortigate:\\n    image: nginx:stable\\n    container_name: fortigate-sim\\n    hostname: fortigate\\n    ports:\\n      - \\\"4443:443\\\"\\n      - \\\"8443:8443\\\"\\n      - \\\"10443:10443\\\"\\n    networks:\\n      - edge\\n      - internal\\n\\n  webserver:\\n    image: nginx:stable\\n    container_name: municipal-webserver\\n    hostname: webserver\\n    networks:\\n      - internal\\n\\n  ad-network:\\n    image: alpine:3.19\\n    container_name: ad-network-sim\\n    hostname: ad-network\\n    command: [\\\"sleep\\\", \\\"infinity\\\"]\\n    networks:\\n      - internal\\n\\nnetworks:\\n  edge:\\n    driver: bridge\\n  internal:\\n    driver: bridge\\n    internal: true\\n\"\n}\n```",
+ "usage": {
+  "input_tokens": 3605,
+  "output_tokens": 2468,
+  "stop_reason": "end_turn"
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.001594,
+ "seconds": 9.9
+}

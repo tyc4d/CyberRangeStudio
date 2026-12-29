@@ -1,0 +1,32 @@
+{
+ "source": {
+  "id": "aa23-158a-clop-moveit",
+  "title": "AA23-158A CL0P MOVEit",
+  "url": null,
+  "path": "fixtures/cti-candidates/aa23-158a-clop-moveit/report.md"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "openai",
+ "model": "gpt-4.1-mini",
+ "started_at": "2026-12-29T19:03:06Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 10389,
+  "sha256": "d5a5649f5adeabaeaecc1f6e55abb16161452e210cf1118be098b70042a30f78",
+  "content_sha256": "d5a5649f5adeabaeaecc1f6e55abb16161452e210cf1118be098b70042a30f78"
+ },
+ "request": {
+  "max_output_tokens": 11284,
+  "temperature": 0,
+  "json_mode": true,
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [\n    {\n      \"id\": \"host1\",\n      \"name\": \"MOVEit Transfer Server\",\n      \"role\": \"Managed File Transfer (MFT) platform\",\n      \"quote\": \"MOVEit Transfer web applications were infected with a web shell named LEMURLOOT, which was then used to steal data from underlying MOVEit Transfer databases.\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"MOVEit Transfer\",\n      \"version\": \"2023.0.0 (and other affected versions)\",\n      \"host\": \"host1\",\n      \"quote\": \"This MOVEit Transfer critical vulnerability exploit impacts the following versions of the software: MOVEit Transfer 2023.0.0, 2022.1.x, 2022.0.x, 2021.1.x, 2021.0.x, 2020.1.x, 2020.0.x\"\n    },\n    {\n      \"name\": \"LEMURLOOT web shell\",\n      \"version\": null,\n      \"host\": \"host1\",\n      \"quote\": \"The web shell named LEMURLOOT ... authenticates incoming http requests via a hard-coded password and can run commands that will download files from the MOVEit Transfer system, extract its Azure system settings, retrieve detailed record information, create, insert,, or delete a particular user.\"\n    }\n  ],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Exploit SQL Injection Vulnerability CVE-2023-34362\",\n      \"description\": \"TA505 exploited a previously unknown SQL injection vulnerability in MOVEit Transfer to install a web shell.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"According to open source information, beginning on May 27, 2023, CL0P Ransomware Gang, also known as TA505, began exploiting a previously unknown SQL injection vulnerability (CVE-2023-34362) in Progress Software's managed file transfer (MFT) solution known as MOVEit Transfer.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Install LEMURLOOT Web Shell\",\n      \"description\": \"The web shell named LEMURLOOT was installed on the MOVEit Transfer web application to enable remote command execution and data theft.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"Internet-facing MOVEit Transfer web applications were infected with a web shell named LEMURLOOT, which was then used to steal data from underlying MOVEit Transfer databases.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Authenticate and Execute Commands via LEMURLOOT\",\n      \"description\": \"Operators authenticate with the web shell using a hard-coded password and execute commands to retrieve system settings, enumerate databases, download files, and manage user accounts.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"The web shell authenticates incoming http requests via a hard-coded password and can run commands that will download files from the MOVEit Transfer system, extract its Azure system settings, retrieve detailed record information, create, insert,, or delete a particular user.\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Data Theft\",\n      \"description\": \"Data is stolen from the MOVEit Transfer databases using the web shell capabilities.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"The web shell named LEMURLOOT ... was then used to steal data from underlying MOVEit Transfer databases.\"\n    }\n  ],\n  \"docker_compose\": \"version: '3.8'\\nservices:\\n  moveit-transfer:\\n    image: progress/moveit-transfer:2023.0.0\\n    container_name: moveit-transfer\\n    ports:\\n      - \\\"8080:80\\\"\\n    environment:\\n      - MOVEIT_DB_TYPE=mysql\\n      - MOVEIT_DB_HOST=db\\n      - MOVEIT_DB_NAME=moveit\\n      - MOVEIT_DB_USER=moveituser\\n      - MOVEIT_DB_PASSWORD=moveitpass\\n    volumes:\\n      - moveit_data:/var/moveit/data\\n    networks:\\n      - moveit-net\\n  db:\\n    image: mysql:8.0\\n    container_name: moveit-db\\n    environment:\\n      MYSQL_ROOT_PASSWORD: rootpass\\n      MYSQL_DATABASE: moveit\\n      MYSQL_USER: moveituser\\n      MYSQL_PASSWORD: moveitpass\\n    volumes:\\n      - db_data:/var/lib/mysql\\n    networks:\\n      - moveit-net\\nvolumes:\\n  moveit_data:\\n  db_data:\\nnetworks:\\n  moveit-net:\\n\"\n}",
+ "usage": {
+  "input_tokens": 2597,
+  "output_tokens": 990
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.005246,
+ "seconds": 15.2
+}

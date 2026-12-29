@@ -1,0 +1,33 @@
+{
+ "source": {
+  "id": "csa-2021-211203",
+  "title": "AA21-336A APT Actors Exploiting CVE-2021-44077 in Zoho ManageEngine ServiceDesk Plus",
+  "url": "https://www.ic3.gov/CSA/2021/211203.pdf",
+  "sha256": "5bc7d07e907cc00461109c27f617f901fa71ae1913c97ecfd063ce6651752451",
+  "path": "../eval-100/fixtures/cti-corpus/csa-2021-211203/source.pdf"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "openai",
+ "model": "gpt-4.1-mini",
+ "started_at": "2026-12-29T19:03:27Z",
+ "extract": {
+  "input_kind": "text",
+  "chars": 14497,
+  "sha256": "5bc7d07e907cc00461109c27f617f901fa71ae1913c97ecfd063ce6651752451",
+  "content_sha256": "e985c9593d9e2e0a7a8b4c6a5258bf14ea0b6847567cae52ae6e44ef2540bcd2"
+ },
+ "request": {
+  "max_output_tokens": 12000,
+  "temperature": 0,
+  "json_mode": true,
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [\n    {\n      \"id\": \"host1\",\n      \"name\": \"ManageEngine ServiceDesk Plus Server\",\n      \"role\": \"IT help desk software server\",\n      \"quote\": \"Compromise of the affected systems involves exploitation of CVE-2021-44077 in ServiceDesk Plus\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"ManageEngine ServiceDesk Plus\",\n      \"version\": \"11305 or lower\",\n      \"host\": \"host1\",\n      \"quote\": \"CVE-2021-44077, which Zoho rated critical, is an unauthenticated remote code execution (RCE) vulnerability affecting all ServiceDesk Plus versions up to, and including, version 11305.\"\n    },\n    {\n      \"name\": \"Tomcat\",\n      \"version\": null,\n      \"host\": \"host1\",\n      \"quote\": \"drop it to the filepath C:\\\\ManageEngine\\\\ServiceDesk\\\\lib\\\\tomcat\\\\tomcat-postgres.jar\"\n    }\n  ],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Unrestricted File Upload\",\n      \"description\": \"Achieve an unrestricted file upload through a POST request to the ServiceDesk REST API URL and upload an executable file, msiexec.exe, which serves as a dropper containing an embedded Godzilla JAR file.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"Achieve an unrestricted file upload through a POST request to the ServiceDesk REST API URL and upload an executable file, C:\\\\ManageEngine\\\\Servicedesk\\\\bin\\\\msiexec.exe, with a SHA256 hash of ecd8c9967b0127a12d6db61964a82970ee5d38f82618d5db4d8eddbb3b5726b7. This executable file serves as a dropper and contains an embedded, encoded Godzilla JAR file.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Execution of Dropper and Deployment of Webshell\",\n      \"description\": \"Gain execution for the dropper through a second POST request to a different REST API URL, which decodes the embedded Godzilla JAR file and drops it as a webshell at tomcat-postgres.jar.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"Gain execution for the dropper through a second POST request to a different REST API URL, which will then decode the embedded Godzilla JAR file and drop it to the filepath C:\\\\ManageEngine\\\\ServiceDesk\\\\lib\\\\tomcat\\\\tomcat-postgres.jar with a SHA256 hash of 67ee552d7c1d46885b91628c603f24b66a9755858e098748f7e7862a71baa015.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Post-Exploitation Activities\",\n      \"description\": \"Conduct post-exploitation activities such as compromising administrator credentials, lateral movement using WMI and plaintext credentials, dumping NTDS.dit and registry hives, exfiltrating data through webshells, and maintaining persistence with multiple implants and renamed legitimate tools.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"Successful exploitation of the vulnerability allows an attacker to upload executable files and place webshells, which enable the adversary to conduct post-exploitation activities, such as compromising administrator credentials, conducting lateral movement, and exfiltrating registry hives and Active Directory files.\"\n    }\n  ],\n  \"docker_compose\": \"version: '3.8'\\nservices:\\n  servicedeskplus:\\n    image: openjdk:8-jre-slim\\n    container_name: servicedeskplus\\n    volumes:\\n      - ./data/ManageEngine/ServiceDesk:/ManageEngine/ServiceDesk\\n    working_dir: /ManageEngine/ServiceDesk\\n    command: [\\\"java\\\", \\\"-jar\\\", \\\"lib/tomcat/tomcat-postgres.jar\\\"]\\n    ports:\\n      - \\\"8080:8080\\\"\\n    environment:\\n      - TZ=UTC\\n    networks:\\n      - servicedesk_net\\nnetworks:\\n  servicedesk_net:\\n    driver: bridge\\n\\n# Note: This docker-compose sets up a container simulating the ManageEngine ServiceDesk Plus environment with Tomcat running the webshell jar.\\n# The msiexec.exe dropper and other binaries would be placed in the mounted volume ./data/ManageEngine/ServiceDesk/bin as per the report filepaths.\"\n}",
+ "usage": {
+  "input_tokens": 4486,
+  "output_tokens": 962
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.006667,
+ "seconds": 14.7
+}

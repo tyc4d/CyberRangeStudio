@@ -1,0 +1,33 @@
+{
+ "source": {
+  "id": "csa-2021-210212",
+  "title": "A21-042A Compromise of U.S. Water Treatment Facility",
+  "url": "https://www.ic3.gov/CSA/2021/210212.pdf",
+  "sha256": "50497deb8df2b1371c0fdebe91f1d4b34cbdc1e86f9a1efd6101fcda87ef1338",
+  "path": "../eval-100/fixtures/cti-corpus/csa-2021-210212/source.pdf"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "openai",
+ "model": "gpt-4.1-mini",
+ "started_at": "2026-12-29T19:03:24Z",
+ "extract": {
+  "input_kind": "text",
+  "chars": 9362,
+  "sha256": "50497deb8df2b1371c0fdebe91f1d4b34cbdc1e86f9a1efd6101fcda87ef1338",
+  "content_sha256": "bc623a12f6e9656c6285a7d1400dcd14e5a1fb44c8846a93d993f23b31680f00"
+ },
+ "request": {
+  "max_output_tokens": 10256,
+  "temperature": 0,
+  "json_mode": true,
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [\n    {\n      \"id\": \"host1\",\n      \"name\": \"SCADA system\",\n      \"role\": \"supervisory control and data acquisition system\",\n      \"quote\": \"On February 5, 2021, unidentified cyber actors obtained unauthorized access to the supervisory control and data acquisition (SCADA) system at a U.S. drinking water treatment facility.\"\n    },\n    {\n      \"id\": \"host2\",\n      \"name\": \"Windows 7 machine\",\n      \"role\": \"outdated operating system host\",\n      \"quote\": \"The cyber actors likely accessed the system by exploiting cybersecurity weaknesses, including poor password security, and an outdated operating system.\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"TeamViewer\",\n      \"version\": null,\n      \"host\": \"host2\",\n      \"quote\": \"Early information indicates it is possible that a desktop sharing software, such as TeamViewer, may have been used to gain unauthorized access to the system\"\n    },\n    {\n      \"name\": \"Windows 7\",\n      \"version\": null,\n      \"host\": \"host2\",\n      \"quote\": \"Windows 7 will become more susceptible to exploitation due to lack of security updates and the discovery of new vulnerabilities.\"\n    }\n  ],\n  \"connections\": [\n    {\n      \"from\": \"host2\",\n      \"to\": \"host1\",\n      \"port\": null,\n      \"protocol\": \"Remote Desktop Protocol (RDP)\",\n      \"quote\": \"Cyber actors continue to find entry points into legacy Windows operating systems and leverage Remote Desktop Protocol (RDP) exploits.\"\n    }\n  ],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Initial Access via Desktop Sharing Software\",\n      \"description\": \"Cyber actors used desktop sharing software, possibly TeamViewer, to gain unauthorized access to the SCADA system.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"Early information indicates it is possible that a desktop sharing software, such as TeamViewer, may have been used to gain unauthorized access to the system\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Exploitation of Outdated Operating System\",\n      \"description\": \"Cyber actors exploited cybersecurity weaknesses including poor password security and an outdated Windows 7 operating system to maintain access.\",\n      \"target_host\": \"host2\",\n      \"quote\": \"The cyber actors likely accessed the system by exploiting cybersecurity weaknesses, including poor password security, and an outdated operating system.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Manipulation of SCADA System\",\n      \"description\": \"Cyber actors used the SCADA system’s software to increase the amount of sodium hydroxide in the water treatment process.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"The unidentified actors used the SCADA system’s software to increase the amount of sodium hydroxide, also known as lye, a caustic chemical, as part of the water treatment process.\"\n    }\n  ],\n  \"docker_compose\": \"version: '3.8'\\nservices:\\n  scada:\\n    image: alpine\\n    container_name: scada_system\\n    hostname: scada_system\\n    command: tail -f /dev/null\\n    labels:\\n      role: supervisory control and data acquisition system\\n  windows7:\\n    image: mcr.microsoft.com/windows/servercore:ltsc2019\\n    container_name: windows7_machine\\n    hostname: windows7_machine\\n    environment:\\n      - TZ=America/New_York\\n    labels:\\n      role: outdated operating system host\\n    command: powershell -Command \\\"Start-Sleep -Seconds 3600\\\"\\n  teamviewer:\\n    image: alpine\\n    container_name: teamviewer_service\\n    hostname: teamviewer_service\\n    command: tail -f /dev/null\\n    labels:\\n      role: desktop sharing software\\n    depends_on:\\n      - windows7\\nnetworks:\\n  default:\\n    driver: bridge\\n\"\n}",
+ "usage": {
+  "input_tokens": 2052,
+  "output_tokens": 849
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.004358,
+ "seconds": 12.3
+}

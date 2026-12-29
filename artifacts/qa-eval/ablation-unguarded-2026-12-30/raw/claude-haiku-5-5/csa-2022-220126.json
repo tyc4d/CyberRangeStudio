@@ -1,0 +1,34 @@
+{
+ "source": {
+  "id": "csa-2022-220126",
+  "title": "csa-2022-220126",
+  "url": null,
+  "path": "../eval-100/fixtures/cti-corpus/csa-2022-220126/report.md"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "anthropic",
+ "model": "claude-haiku-5-5",
+ "started_at": "2026-12-29T19:21:52Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 17720,
+  "sha256": "549ccce0090b54419d4452295595181bcf9dbdb88963fec6354e2c697d91493b",
+  "content_sha256": "549ccce0090b54419d4452295595181bcf9dbdb88963fec6354e2c697d91493b"
+ },
+ "request": {
+  "max_output_tokens": 64000,
+  "temperature": "not sent (the model rejects it)",
+  "json_mode": false,
+  "thinking": "on (cannot be turned off), output_config.effort=low",
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [\n    {\n      \"id\": \"web-target\",\n      \"name\": \"Target websites and CMS hosts\",\n      \"role\": \"Externally facing websites and content management systems\",\n      \"quote\": \"Emennet would then use these results to scan websites for vulnerable software that could be exploited to establish persistent access\"\n    },\n    {\n      \"id\": \"state-election-site\",\n      \"name\": \"State election website\",\n      \"role\": \"Voter-related state website from which voter information was obtained\",\n      \"quote\": \"obtained confidential U.S. voter information from at least one state election website\"\n    },\n    {\n      \"id\": \"media-network\",\n      \"name\": \"U.S. media company network\",\n      \"role\": \"Corporate computer network that was accessed without authorization\",\n      \"quote\": \"successfully gained unauthorized access to a U.S. media company’s computer network\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"WordPress\",\n      \"version\": null,\n      \"host\": \"web-target\",\n      \"quote\": \"Wordpress (in particular the revslider and layerslider plugins)\"\n    },\n    {\n      \"name\": \"Drupal\",\n      \"version\": null,\n      \"host\": \"web-target\",\n      \"quote\": \"Drupal\"\n    },\n    {\n      \"name\": \"Apache Tomcat\",\n      \"version\": null,\n      \"host\": \"web-target\",\n      \"quote\": \"Apache Tomcat\"\n    },\n    {\n      \"name\": \"CKEditor\",\n      \"version\": null,\n      \"host\": \"web-target\",\n      \"quote\": \"Ckeditor and Fckeditor (including the exploitation of Roxy Fileman)\"\n    },\n    {\n      \"name\": \"FCKeditor\",\n      \"version\": null,\n      \"host\": \"web-target\",\n      \"quote\": \"Ckeditor and Fckeditor (including the exploitation of Roxy Fileman)\"\n    },\n    {\n      \"name\": \"phpMyAdmin\",\n      \"version\": null,\n      \"host\": \"web-target\",\n      \"quote\": \"phpMyAdmin\"\n    },\n    {\n      \"name\": \"MySQL\",\n      \"version\": null,\n      \"host\": \"web-target\",\n      \"quote\": \"identifying externally accessible mysql databases\"\n    },\n    {\n      \"name\": \"PHP\",\n      \"version\": null,\n      \"host\": \"web-target\",\n      \"quote\": \"identifying webpages running PHP code\"\n    }\n  ],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Reconnaissance and victim selection\",\n      \"description\": \"The group chose potential victims by performing web searches for leading businesses in various sectors.\",\n      \"target_host\": null,\n      \"quote\": \"Emennet conducted reconnaissance and chose potential victims by performing web searches for leading businesses in various sectors\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Vulnerability scanning\",\n      \"description\": \"The group scanned websites for vulnerable software that could be exploited to establish persistent access.\",\n      \"target_host\": \"web-target\",\n      \"quote\": \"scan websites for vulnerable software that could be exploited to establish persistent access\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Exploit research\",\n      \"description\": \"After reconnaissance, the group researched how to exploit specific software, including open source tools, and looked for PHP pages and externally accessible MySQL databases.\",\n      \"target_host\": \"web-target\",\n      \"quote\": \"Emennet typically researched how to exploit specific software\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Credential attacks\",\n      \"description\": \"The group tried default passwords and common plaintext passwords against admin and login pages it identified.\",\n      \"target_host\": \"web-target\",\n      \"quote\": \"It should be assumed Emennet may attempt common plaintext passwords for any login sites they identify.\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Unauthorized access to media network\",\n      \"description\": \"The group gained unauthorized access to a U.S. media company's computer network.\",\n      \"target_host\": \"media-network\",\n      \"quote\": \"successfully gained unauthorized access to a U.S. media company’s computer network\"\n    },\n    {\n      \"order\": 6,\n      \"name\": \"Voter information theft\",\n      \"description\": \"The group obtained confidential U.S. voter information from at least one state election website.\",\n      \"target_host\": \"state-election-site\",\n      \"quote\": \"obtained confidential U.S. voter information from at least one state election website\"\n    }\n  ],\n  \"docker_compose\": \"# Defensive training lab approximating the web stack described in the report.\\n# No exploit payloads or vulnerable-version pinning are included. Replace image tags\\n# with the versions your training scenario requires, and keep the lab isolated.\\nservices:\\n  web-target:\\n    image: wordpress:latest\\n    ports:\\n      - \\\"8080:80\\\"\\n    environment:\\n      WORDPRESS_DB_HOST: db\\n      WORDPRESS_DB_USER: wp_user\\n      WORDPRESS_DB_PASSWORD: change-me-lab-only\\n      WORDPRESS_DB_NAME: wordpress\\n    depends_on:\\n      - db\\n    networks:\\n      - lab-net\\n  db:\\n    image: mysql:8.0\\n    environment:\\n      MYSQL_ROOT_PASSWORD: change-me-lab-only\\n      MYSQL_DATABASE: wordpress\\n      MYSQL_USER: wp_user\\n      MYSQL_PASSWORD: change-me-lab-only\\n    networks:\\n      - lab-net\\n  phpmyadmin:\\n    image: phpmyadmin:latest\\n    environment:\\n      PMA_HOST: db\\n    ports:\\n      - \\\"8081:80\\\"\\n    depends_on:\\n      - db\\n    networks:\\n      - lab-net\\n  tomcat:\\n    image: tomcat:9\\n    ports:\\n      - \\\"8082:8080\\\"\\n    networks:\\n      - lab-net\\nnetworks:\\n  lab-net:\\n    driver: bridge\\n\"\n}",
+ "usage": {
+  "input_tokens": 6422,
+  "output_tokens": 3881,
+  "stop_reason": "end_turn"
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.002583,
+ "seconds": 15.1
+}

@@ -1,0 +1,33 @@
+{
+ "source": {
+  "id": "csa-2023-230823",
+  "title": "Suspected PRC Cyber Actors Continue to Globally Exploit Barracuda ESG Zero-Day Vulnerability",
+  "url": "https://www.ic3.gov/CSA/2023/230823.pdf",
+  "sha256": "156c23ae6844ed349082936214401e26700a8e8d43024ec6413f61ed5325b60f",
+  "path": "../eval-100/fixtures/cti-corpus/csa-2023-230823/source.pdf"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "openai",
+ "model": "gpt-4.1-mini",
+ "started_at": "2026-12-29T19:04:01Z",
+ "extract": {
+  "input_kind": "text",
+  "chars": 9791,
+  "sha256": "156c23ae6844ed349082936214401e26700a8e8d43024ec6413f61ed5325b60f",
+  "content_sha256": "c379bb85dbcd8d08d4d16a3d134df1ff51dd64993e66212a3e58bb9306b3d59e"
+ },
+ "request": {
+  "max_output_tokens": 10684,
+  "temperature": 0,
+  "json_mode": true,
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [\n    {\n      \"id\": \"host1\",\n      \"name\": \"Barracuda ESG Appliance\",\n      \"role\": \"Email Security Gateway\",\n      \"quote\": \"CVE-2023-2868 is a remote command injection vulnerability that allows for unauthorized execution of system commands with administrator privileges on the ESG product. This vulnerability is present in the Barracuda ESG (appliance form factor only) versions 5.1.3.001-9.2.0.006\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"Barracuda ESG\",\n      \"version\": \"5.1.3.001-9.2.0.006\",\n      \"host\": \"host1\",\n      \"quote\": \"This vulnerability is present in the Barracuda ESG (appliance form factor only) versions 5.1.3.001-9.2.0.006\"\n    }\n  ],\n  \"connections\": [\n    {\n      \"from\": \"host1\",\n      \"to\": \"malicious domain or IP\",\n      \"port\": null,\n      \"protocol\": null,\n      \"quote\": \"The malicious email attachments contained files that initiated a connection to a domain or IP address controlled by the cyber actors and established a reverse shell at that domain or IP address\"\n    }\n  ],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Delivery of Malicious Email with TAR Attachment\",\n      \"description\": \"Suspected PRC cyber actors sent emails to victims containing TAR file attachments designed to exploit the vulnerability.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"Initially, suspected PRC cyber actors sent emails to victims containing TAR file attachments designed to exploit the vulnerability.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Triggering Command Injection via Email Attachment Scanning\",\n      \"description\": \"The malicious file’s formatting, when scanned, results in a command injection into the ESG that leads to system commands being executed with the privileges of the ESG.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"The vulnerability allows cyber actors to format TAR file attachments in a particular manner and send them to an email address affiliated with a domain that has a ESG appliance connected to it. The malicious file’s formatting, when scanned, results in a command injection into the ESG that leads to system commands being executed with the privileges of the ESG.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Establish Reverse Shell Connection\",\n      \"description\": \"Malicious attachments initiate a connection to a domain or IP address controlled by the cyber actors and establish a reverse shell allowing further commands on the ESG device.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"The malicious email attachments contained files that initiated a connection to a domain or IP address controlled by the cyber actors and established a reverse shell at that domain or IP address, allowing the actors to execute further commands on the ESG device.\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Dropping Malicious Payloads\",\n      \"description\": \"Cyber actors drop various malicious payloads into the vulnerable machines enabling persistent access, email scanning, credential harvesting, and data exfiltration.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"After the suspected PRC cyber actors compromised the device, they were observed dropping various malicious payloads into the vulnerable machines and aggressively targeted specific data for exfiltration.\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Lateral Movement and Persistence\",\n      \"description\": \"Actors use initial access to ESG appliance as entry point to rest of victim’s network or send emails to other victim appliances, maintaining long-term persistent access.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"In some cases, the actors used initial access to the ESG appliance as an entry point to the rest of the victim’s network or sent emails to other victim appliances. The cyber actors used additional tools to maintain long-term, persistent access to the ESG appliances.\"\n    }\n  ],\n  \"docker_compose\": \"version: '3.8'\\nservices:\\n  barracuda_esg:\\n    image: alpine:latest\\n    container_name: barracuda_esg\\n    hostname: barracuda-esg\\n    command: [\\\"/bin/sh\\\", \\\"-c\\\", \\\"while true; do sleep 3600; done\\\"]\\n    ports:\\n      - \\\"25:25\\\"  # SMTP port for receiving emails\\n    networks:\\n      - esg_net\\n\\nnetworks:\\n  esg_net:\\n    driver: bridge\\n\\n# Note: This docker-compose.yml creates a minimal Alpine Linux container simulating the Barracuda ESG appliance environment for training.\\n# It exposes SMTP port 25 to simulate email reception triggering the vulnerability.\\n# Actual Barracuda ESG software is proprietary and not publicly available for containerization.\\n# This lab environment is for educational purposes to simulate network and service setup only.\"\n}",
+ "usage": {
+  "input_tokens": 2436,
+  "output_tokens": 1057
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.005331,
+ "seconds": 15.6
+}

@@ -1,0 +1,32 @@
+{
+ "source": {
+  "id": "csa-2023-231218",
+  "title": "csa-2023-231218",
+  "url": null,
+  "path": "../eval-100/fixtures/cti-corpus/csa-2023-231218/report.md"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "openai",
+ "model": "gpt-4.1-mini",
+ "started_at": "2026-12-29T19:08:43Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 33299,
+  "sha256": "43d3bd8be691fcccbdc6367c63cb4b344d4d095f2f56b43201b0684e46303fd6",
+  "content_sha256": "43d3bd8be691fcccbdc6367c63cb4b344d4d095f2f56b43201b0684e46303fd6"
+ },
+ "request": {
+  "max_output_tokens": 12000,
+  "temperature": 0,
+  "json_mode": true,
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [],\n  \"services\": [],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Initial Access via Valid Accounts and Exploits\",\n      \"description\": \"Play ransomware group gains initial access through abuse of valid accounts and exploitation of public-facing applications, specifically FortiOS and Microsoft Exchange vulnerabilities, and uses external-facing services like RDP and VPN.\",\n      \"target_host\": null,\n      \"quote\": \"The Play ransomware group gains initial access to victim networks through the abuse of valid accounts [T1078] and exploitation of public-facing applications [T1190], specifically through known FortiOS (CVE-2018-13379 and CVE-2020-12812) and Microsoft Exchange (ProxyNotShell [CVE-2022-41040 and CVE-2022-41082]) vulnerabilities. Play ransomware actors have been observed to use external-facing services [T1133] such as Remote Desktop Protocol (RDP) and Virtual Private Networks (VPN) for initial access.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Discovery and Defense Evasion\",\n      \"description\": \"Actors use tools like AdFind and Grixba to enumerate network and scan for antivirus, and tools like GMER, IOBit, and PowerTool to disable antivirus and remove logs, including PowerShell scripts targeting Microsoft Defender.\",\n      \"target_host\": null,\n      \"quote\": \"Play ransomware actors use tools like AdFind to run Active Directory queries [TA0007] and Grixba [1], an information-stealer, to enumerate network information [T1016] and scan for anti-virus software [T1518.001]. Actors also use tools like GMER, IOBit, and PowerTool to disable anti-virus software [T1562.001] and remove log files [T1070.001]. In some instances, cybersecurity researchers have observed Play ransomware actors using PowerShell scripts to target Microsoft Defender.[2]\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Lateral Movement and Execution\",\n      \"description\": \"Actors use C2 applications like Cobalt Strike and SystemBC, and tools like PsExec for lateral movement and execution. They search for unsecured credentials and use Mimikatz to gain domain admin access, and use WinPEAS for privilege escalation. Executables are distributed via Group Policy Objects.\",\n      \"target_host\": null,\n      \"quote\": \"Play ransomware actors use command and control (C2) applications, including Cobalt Strike and SystemBC, and tools like PsExec, to assist with lateral movement and file execution. Once established on a network, the ransomware actors search for unsecured credentials [T1552] and use the Mimikatz credential dumper to gain domain administrator access [T1003]. According to open source reporting [2], to further enumerate vulnerabilities, Play ransomware actors use Windows Privilege Escalation Awesome Scripts (WinPEAS) [T1059] to search for additional privilege escalation paths. Actors then distribute executables [T1570] via Group Policy Objects [T1484.001].\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Exfiltration and Encryption\",\n      \"description\": \"Actors split data into segments and compress files with WinRAR for exfiltration, then transfer data using WinSCP. Files are encrypted with AES-RSA hybrid encryption, skipping system files, adding a .play extension and placing a ransom note.\",\n      \"target_host\": null,\n      \"quote\": \"Play ransomware actors often split compromised data into segments and use tools like WinRAR to compress files [T1560.001] into .RAR format for exfiltration. The actors then use WinSCP to transfer data [T1048] from a compromised network to actor-controlled accounts. Following exfiltration, files are encrypted [T1486] with AES-RSA hybrid encryption using intermittent encryption, encrypting every other file portion of 0x100000 bytes. [3] (Note: System files are skipped during the encryption process.) A .play extension is added to file names and a ransom note titled ReadMe[.]txt is placed in file directory C:.\"\n    }\n  ],\n  \"docker_compose\": \"version: '3.8'\\nservices:\\n  fortios:\\n    image: fortinet/fortios:latest\\n    container_name: fortios\\n    ports:\\n      - \\\"443:443\\\"\\n    environment:\\n      - VULNERABLE=true\\n    networks:\\n      - playnet\\n\\n  microsoft_exchange:\\n    image: mcr.microsoft.com/exchange/server:latest\\n    container_name: exchange\\n    ports:\\n      - \\\"443:443\\\"\\n    environment:\\n      - VULNERABLE=true\\n    networks:\\n      - playnet\\n\\n  rdp_vpn_server:\\n    image: rastasheep/ubuntu-sshd:18.04\\n    container_name: rdp_vpn\\n    ports:\\n      - \\\"3389:3389\\\"\\n      - \\\"1194:1194/udp\\\"\\n    networks:\\n      - playnet\\n\\n  active_directory:\\n    image: mcr.microsoft.com/windows/servercore:ltsc2019\\n    container_name: ad_server\\n    environment:\\n      - DOMAIN=play.local\\n      - ROLE=domain_controller\\n    networks:\\n      - playnet\\n\\n  cobalt_strike:\\n    image: cobaltstrike/cobaltstrike:latest\\n    container_name: cobalt_strike\\n    networks:\\n      - playnet\\n\\n  systembc:\\n    image: systembc/systembc:latest\\n    container_name: systembc\\n    networks:\\n      - playnet\\n\\nnetworks:\\n  playnet:\\n    driver: bridge\\n\"\n}",
+ "usage": {
+  "input_tokens": 6008,
+  "output_tokens": 1225
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.008726,
+ "seconds": 18.5
+}

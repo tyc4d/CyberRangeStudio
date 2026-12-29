@@ -1,0 +1,34 @@
+{
+ "source": {
+  "id": "csa-2022-220224",
+  "title": "csa-2022-220224",
+  "url": null,
+  "path": "../eval-100/fixtures/cti-corpus/csa-2022-220224/report.md"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "anthropic",
+ "model": "claude-haiku-5-5",
+ "started_at": "2026-12-29T19:21:57Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 47259,
+  "sha256": "7e0467d2a727f094e6f3cd702c66452625ce3b0e611dae83a1bfbe865e0f967f",
+  "content_sha256": "7e0467d2a727f094e6f3cd702c66452625ce3b0e611dae83a1bfbe865e0f967f"
+ },
+ "request": {
+  "max_output_tokens": 64000,
+  "temperature": "not sent (the model rejects it)",
+  "json_mode": false,
+  "thinking": "on (cannot be turned off), output_config.effort=low",
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [\n    {\n      \"id\": \"h1\",\n      \"name\": \"adversary exfiltration endpoint 88.119.170.124\",\n      \"role\": \"adversary-controlled C2 / exfiltration server\",\n      \"quote\": \"sent to an adversary-controlled IP address, http[:]88.119.170[.]124,\"\n    },\n    {\n      \"id\": \"h2\",\n      \"name\": \"adversary backdoor C2 server 95.181.161.49\",\n      \"role\": \"adversary-controlled C2 server\",\n      \"quote\": \"http[:]//95.181.161[.]49:80/index.php?id=<vi\"\n    },\n    {\n      \"id\": \"h3\",\n      \"name\": \"WINDOMAIN1\",\n      \"role\": \"victim host (example from Small Sieve beacon)\",\n      \"quote\": \"admin/WINDOMAIN1 | 10.17.32.18\"\n    },\n    {\n      \"id\": \"h4\",\n      \"name\": \"Telegram Bot API\",\n      \"role\": \"external messaging API used as C2 channel\",\n      \"quote\": \"Specifically, Small Sieve’s beacons and taskings are performed using Telegram API over Hypertext Transfer Protocol Secure\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"Windows Management Instrumentation (WMI)\",\n      \"version\": null,\n      \"host\": \"h3\",\n      \"quote\": \"It queries the Windows Management Instrumentation (WMI) service to obtain\"\n    },\n    {\n      \"name\": \"Small Sieve Python backdoor (index.exe)\",\n      \"version\": \"3.9\",\n      \"host\": \"h3\",\n      \"quote\": \"The final PyInstaller-bundled Python 3.9 backdoor\"\n    },\n    {\n      \"name\": \"Telegram Bot API\",\n      \"version\": null,\n      \"host\": \"h4\",\n      \"quote\": \"Specifically, Small Sieve’s beacons and taskings are performed using Telegram API over Hypertext Transfer Protocol Secure\"\n    }\n  ],\n  \"connections\": [\n    {\n      \"from\": \"h3\",\n      \"to\": \"h1\",\n      \"port\": null,\n      \"protocol\": \"HTTP\",\n      \"quote\": \"sent to an adversary-controlled IP address, http[:]88.119.170[.]124,\"\n    },\n    {\n      \"from\": \"h3\",\n      \"to\": \"h2\",\n      \"port\": 80,\n      \"protocol\": \"HTTP\",\n      \"quote\": \"http[:]//95.181.161[.]49:80/index.php?id=<vi\"\n    },\n    {\n      \"from\": \"h3\",\n      \"to\": \"h4\",\n      \"port\": null,\n      \"protocol\": \"HTTPS\",\n      \"quote\": \"Specifically, Small Sieve’s beacons and taskings are performed using Telegram API over Hypertext Transfer Protocol Secure\"\n    }\n  ],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Spearphishing with malicious ZIP attachment\",\n      \"description\": \"MuddyWater coaxes the targeted victim into downloading ZIP files containing either an Excel file with a malicious macro or a PDF that drops a malicious file.\",\n      \"target_host\": \"h3\",\n      \"quote\": \"As part of its spearphishing campaign, MuddyWater attempts to coax their targeted victim into\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"User execution of macro-enabled Excel file\",\n      \"description\": \"The victim opens the Excel file and is prompted to enable macros, which then decode and install two embedded Windows Script Files.\",\n      \"target_host\": \"h3\",\n      \"quote\": \"When the victim opens the Excel file, they receive a prompt to enable macros\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Persistence via startup folder\",\n      \"description\": \"The first .wsf file is installed in the current user startup folder for persistence and runs a second .wsf.\",\n      \"target_host\": \"h3\",\n      \"quote\": \"The first .wsf is installed in the current user startup folder\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Host reconnaissance and exfiltration over HTTP POST\",\n      \"description\": \"The second .wsf collects the victim's IP address, computer name and username, hex-encodes them and sends them to an adversary-controlled IP address via HTTP POST.\",\n      \"target_host\": \"h3\",\n      \"quote\": \"sent to an adversary-controlled IP address, http[:]88.119.170[.]124,\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Small Sieve backdoor C2 over Telegram Bot API\",\n      \"description\": \"The Small Sieve backdoor beacons and receives taskings through the Telegram Bot API over HTTPS, with obfuscated traffic.\",\n      \"target_host\": \"h3\",\n      \"quote\": \"Specifically, Small Sieve’s beacons and taskings are performed using Telegram API over Hypertext Transfer Protocol Secure\"\n    },\n    {\n      \"order\": 6,\n      \"name\": \"Credential dumping\",\n      \"description\": \"MuddyWater performs credential dumping using Mimikatz and procdump64.exe.\",\n      \"target_host\": \"h3\",\n      \"quote\": \"with Mimikatz and procdump64.exe.\"\n    },\n    {\n      \"order\": 7,\n      \"name\": \"Exploitation of Netlogon elevation of privilege vulnerability\",\n      \"description\": \"MuddyWater exploits the Microsoft Netlogon elevation of privilege vulnerability CVE-2020-1472.\",\n      \"target_host\": null,\n      \"quote\": \"Microsoft Netlogon elevation of privilege vulnerability (CVE-2020-1472)\"\n    }\n  ],\n  \"docker_compose\": \"version: \\\"3.8\\\"\\n# Benign training lab: mock hosts only, no malware. Addresses are remapped into a private subnet.\\nnetworks:\\n  lab:\\n    ipam:\\n      config:\\n        - subnet: 10.17.32.0/24\\nservices:\\n  victim:\\n    image: ubuntu:22.04\\n    command: sleep infinity\\n    hostname: WINDOMAIN1\\n    networks:\\n      lab:\\n        ipv4_address: 10.17.32.18\\n  c2-mock:\\n    image: nginx:1.25\\n    networks:\\n      lab:\\n        ipv4_address: 10.17.32.49\\n    ports:\\n      - \\\"8080:80\\\"\\n  exfil-mock:\\n    image: nginx:1.25\\n    networks:\\n      lab:\\n        ipv4_address: 10.17.32.124\\n  telegram-mock:\\n    image: nginx:1.25\\n    networks:\\n      lab:\\n        ipv4_address: 10.17.32.50\\n\"\n}",
+ "usage": {
+  "input_tokens": 15189,
+  "output_tokens": 5213,
+  "stop_reason": "end_turn"
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.004125,
+ "seconds": 20.0
+}

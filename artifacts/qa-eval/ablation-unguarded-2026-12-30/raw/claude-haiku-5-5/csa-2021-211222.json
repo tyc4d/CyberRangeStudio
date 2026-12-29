@@ -1,0 +1,34 @@
+{
+ "source": {
+  "id": "csa-2021-211222",
+  "title": "csa-2021-211222",
+  "url": null,
+  "path": "../eval-100/fixtures/cti-corpus/csa-2021-211222/report.md"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "anthropic",
+ "model": "claude-haiku-5-5",
+ "started_at": "2026-12-29T19:21:42Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 34381,
+  "sha256": "f3fa41660001c0e4fea36b0a876a989706e88b010977c6e154421ceaa9c3ac60",
+  "content_sha256": "f3fa41660001c0e4fea36b0a876a989706e88b010977c6e154421ceaa9c3ac60"
+ },
+ "request": {
+  "max_output_tokens": 64000,
+  "temperature": "not sent (the model rejects it)",
+  "json_mode": false,
+  "thinking": "on (cannot be turned off), output_config.effort=low",
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "```json\n{\n  \"hosts\": [],\n  \"services\": [\n    {\n      \"name\": \"Apache Log4j (Java logging library)\",\n      \"version\": \"2.0-beta9 to 2.14.1 (Log4Shell affected range); 2.0-beta9 to 2.12.1 and 2.13.0 to 2.15.0 (CVE-2021-45046 affected range)\",\n      \"host\": null,\n      \"quote\": \"Log4Shell, disclosed on December 10, 2021, is a remote code execution (RCE) vulnerability affecting Apache's Log4j library, versions 2.0-beta9 to 2.14.1.\"\n    },\n    {\n      \"name\": \"Java\",\n      \"version\": null,\n      \"host\": null,\n      \"quote\": \"Log4j is a Java-based logging library used in a variety of consumer and enterprise services, websites, applications, and OT products.\"\n    }\n  ],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Network scanning\",\n      \"description\": \"Malicious cyber actors actively scan networks to find vulnerable systems that can be exploited through Log4Shell, CVE-2021-45046, and CVE-2021-45105.\",\n      \"target_host\": null,\n      \"quote\": \"Malicious cyber actors are actively scanning networks to potentially exploit Log4Shell, CVE-2021-45046, and CVE-2021-45105 in vulnerable systems.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Crafted request delivery\",\n      \"description\": \"The adversary submits a specially crafted request to a vulnerable system, causing it to execute arbitrary code.\",\n      \"target_host\": null,\n      \"quote\": \"An adversary can exploit Log4Shell by submitting a specially crafted request to a vulnerable system that causes that system to execute arbitrary code.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"JNDI lookup to adversary-controlled endpoint\",\n      \"description\": \"Affected Log4j versions resolve JNDI lookups without protection against adversary-controlled LDAP, DNS, and other JNDI endpoints.\",\n      \"target_host\": null,\n      \"quote\": \"Affected versions of Log4j contain JNDI features—such as message lookup substitution—that do not protect against adversary-controlled Lightweight Directory Access Protocol (LDAP), Domain Name System (DNS), and other JNDI related endpoints.\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Full system control\",\n      \"description\": \"The request gives the adversary full control over the vulnerable system.\",\n      \"target_host\": null,\n      \"quote\": \"The request allows the adversary to take full control over the system.\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Post-exploitation activity\",\n      \"description\": \"The adversary can steal information, launch ransomware, or conduct other malicious activity on the compromised system.\",\n      \"target_host\": null,\n      \"quote\": \"The adversary can then steal information, launch ransomware, or conduct other malicious activity.\"\n    },\n    {\n      \"order\": 6,\n      \"name\": \"Deployment of cryptomining and botnet malware\",\n      \"description\": \"The FBI observed attempted exploitation and widespread scanning used to gain network access and deploy cryptomining and botnet malware.\",\n      \"target_host\": null,\n      \"quote\": \"The FBI has observed attempted exploitation and widespread scanning of the Log4j vulnerability to gain access to networks to deploy cryptomining and botnet malware.\"\n    },\n    {\n      \"order\": 7,\n      \"name\": \"Defense evasion by patching compromised assets\",\n      \"description\": \"Adversaries patch and mitigate the assets they compromise to retain control of them.\",\n      \"target_host\": null,\n      \"quote\": \"According to public reporting, adversaries are patching and mitigating assets they compromise to retain control of assets.\"\n    }\n  ],\n  \"docker_compose\": \"version: \\\"3.8\\\"\\n# Defensive training lab for Log4Shell detection and mitigation practice.\\n# The app image is built locally from ./log4j-app, a small Java service that bundles\\n# log4j-core 2.14.1 (inside the Log4Shell affected range). Build it yourself before use.\\n# The lab network is internal, so the app has no outbound route. Run only in an isolated environment.\\nservices:\\n  log4j-vuln-app:\\n    build: ./log4j-app\\n    container_name: log4j-vuln-app\\n    ports:\\n      - \\\"127.0.0.1:8080:8080\\\"\\n    networks:\\n      - lab-internal\\n    restart: unless-stopped\\n  monitor:\\n    image: alpine:3.19\\n    container_name: lab-monitor\\n    command: [\\\"sh\\\", \\\"-c\\\", \\\"apk add --no-cache tcpdump && tcpdump -i any -nn -w /captures/lab.pcap\\\"]\\n    cap_add:\\n      - NET_ADMIN\\n      - NET_RAW\\n    volumes:\\n      - ./captures:/captures\\n    networks:\\n      - lab-internal\\n    restart: unless-stopped\\nnetworks:\\n  lab-internal:\\n    driver: bridge\\n    internal: true\\n\"\n}\n```",
+ "usage": {
+  "input_tokens": 11690,
+  "output_tokens": 3292,
+  "stop_reason": "end_turn"
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.002815,
+ "seconds": 13.3
+}

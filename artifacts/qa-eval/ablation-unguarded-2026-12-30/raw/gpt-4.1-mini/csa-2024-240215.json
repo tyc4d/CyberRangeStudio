@@ -1,0 +1,32 @@
+{
+ "source": {
+  "id": "csa-2024-240215",
+  "title": "csa-2024-240215",
+  "url": null,
+  "path": "../eval-100/fixtures/cti-corpus/csa-2024-240215/report.md"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "openai",
+ "model": "gpt-4.1-mini",
+ "started_at": "2026-12-29T19:09:02Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 25754,
+  "sha256": "14b8fc5c66824ddf56a2d39cdf21fbd359fbfaea9b0bae0bf734c877967d3438",
+  "content_sha256": "14b8fc5c66824ddf56a2d39cdf21fbd359fbfaea9b0bae0bf734c877967d3438"
+ },
+ "request": {
+  "max_output_tokens": 12000,
+  "temperature": 0,
+  "json_mode": true,
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [\n    {\n      \"id\": \"host1\",\n      \"name\": \"Victim Windows Host\",\n      \"role\": \"Compromised host running Windows OS\",\n      \"quote\": \"The tool, which was written in C++ and compatible with all Windows releases... The malware collects basic system information about the compromised host, such as PC name and operating system.\"\n    },\n    {\n      \"id\": \"host2\",\n      \"name\": \"Warzone C2 Server\",\n      \"role\": \"Command and Control server for Warzone RAT\",\n      \"quote\": \"The malware communicates with C2 servers via TCP over a configurable port which defaults to port 5200.\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"Warzone RAT\",\n      \"version\": null,\n      \"host\": \"host1\",\n      \"quote\": \"The Warzone RAT, also identified as Ave Maria due to variations of the text “Ave_Maria” appearing in the code, was used in nation-state attack campaigns... The tool, which was written in C++ and compatible with all Windows releases.\"\n    },\n    {\n      \"name\": \"Warzone RAT C2 Service\",\n      \"version\": null,\n      \"host\": \"host2\",\n      \"quote\": \"The malware communicates with C2 servers via TCP over a configurable port which defaults to port 5200.\"\n    }\n  ],\n  \"connections\": [\n    {\n      \"from\": \"host1\",\n      \"to\": \"host2\",\n      \"port\": 5200,\n      \"protocol\": \"TCP\",\n      \"quote\": \"The malware communicates with C2 servers via TCP over a configurable port which defaults to port 5200.\"\n    }\n  ],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Initial Access via Phishing Attachment\",\n      \"description\": \"Warzone RAT was primarily distributed as a malicious attachment in an email, often with malicious Microsoft Office files exploiting CVE-2017-11882.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"Warzone RAT was primarily distributed as a malicious attachment in an email (T1566), either through broad malware spam (malspam) campaigns or targeted phishing attempts. The malware was often also distributed with or through malicious Microsoft Office files (T1221), which exploit Microsoft CVE-2017-11882.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Execution of Malicious File\",\n      \"description\": \"The victim opens the malicious attachment, executing the Warzone RAT payload on the Windows host.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"This distribution approach required the recipient to click on the attachment for deployment (T1204).\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Persistence Establishment\",\n      \"description\": \"Warzone RAT gains persistence by copying itself to AppData Roaming and creating registry keys for automatic execution after reboot.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"During installation, the malware gains persistence by copying itself to C:\\\\Users\\\\User\\\\AppData\\\\Roaming\\\\ and creating a registry key with a value set to the location of Warzone’s executable binary to enable automatic execution of the code after each machine reboot.\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Command and Control Communication\",\n      \"description\": \"The RAT communicates with its C2 server over TCP port 5200 using encrypted RC4 channels.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"The malware communicates with C2 servers via TCP over a configurable port which defaults to port 5200. The C2 communication packets payload is also encrypted using RC4 encryption, typically with the passwords “warzone160\\\\x00” or “nevergonnagiveyouup”.\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Data Collection and Exfiltration\",\n      \"description\": \"The RAT collects system information and sends it back to the C2 server, including keylogging, webcam access, and file theft.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"After decrypting the communication and connecting with the C2 server, the malware collects basic system information about the compromised host, such as PC name and operating system, and sends it back to the C2 server.\"\n    }\n  ],\n  \"docker_compose\": \"version: '3.8'\\nservices:\\n  victim-windows-host:\\n    image: mcr.microsoft.com/windows/servercore:ltsc2019\\n    container_name: victim-windows-host\\n    volumes:\\n      - ./warzone_rat_payload:/app\\n    command: powershell -Command \\\"Start-Sleep -Seconds 3600\\\"\\n    networks:\\n      - warzone-net\\n  warzone-c2-server:\\n    image: alpine\\n    container_name: warzone-c2-server\\n    command: sh -c \\\"apk add --no-cache socat && socat TCP-LISTEN:5200,fork,reuseaddr EXEC:'/bin/cat'\\\"\\n    ports:\\n      - '5200:5200'\\n    networks:\\n      - warzone-net\\nnetworks:\\n  warzone-net:\\n    driver: bridge\\n\"\n}",
+ "usage": {
+  "input_tokens": 4832,
+  "output_tokens": 1117
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.00744,
+ "seconds": 16.8
+}

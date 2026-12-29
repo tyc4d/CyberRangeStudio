@@ -1,0 +1,33 @@
+{
+ "source": {
+  "id": "csa-2021-210917",
+  "title": "AA21-259A APT Actors Exploiting Newly Identified Vulnerability in ManageEngine ADSelfService Plus",
+  "url": "https://www.ic3.gov/CSA/2021/210917.pdf",
+  "sha256": "498ff84064a5a93a882f8c738c73eb7b55d66fb0ced64b86e83418286e79b16e",
+  "path": "../eval-100/fixtures/cti-corpus/csa-2021-210917/source.pdf"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "openai",
+ "model": "gpt-4.1-mini",
+ "started_at": "2026-12-29T19:03:25Z",
+ "extract": {
+  "input_kind": "text",
+  "chars": 9820,
+  "sha256": "498ff84064a5a93a882f8c738c73eb7b55d66fb0ced64b86e83418286e79b16e",
+  "content_sha256": "81fb4c338814177a5edc59424b2cfa97c07bd5c959cef8c86faa534c0206e756"
+ },
+ "request": {
+  "max_output_tokens": 10712,
+  "temperature": 0,
+  "json_mode": true,
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [\n    {\n      \"id\": \"host1\",\n      \"name\": \"ManageEngine ADSelfService Plus Server\",\n      \"role\": \"Password management and single sign-on solution server\",\n      \"quote\": \"Successful compromise of ManageEngine ADSelfService Plus, via exploitation of CVE-2021-40539, allows the attacker to upload a .zip file containing a JavaServer Pages (JSP) webshell masquerading as an x509 certificate: service.cer.\"\n    },\n    {\n      \"id\": \"host2\",\n      \"name\": \"Domain Controller\",\n      \"role\": \"Active Directory domain controller\",\n      \"quote\": \"The attacker then attempts to move laterally using Windows Management Instrumentation (WMI), gain access to a domain controller, dump NTDS.dit and SECURITY/SYSTEM registry hives, and then, from there, continues the compromised access.\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"ManageEngine ADSelfService Plus\",\n      \"version\": \"build 6114\",\n      \"host\": \"host1\",\n      \"quote\": \"Zoho ManageEngine ADSelfService Plus build 6114, which Zoho released on September 6, 2021, fixes CVE-2021-40539.\"\n    },\n    {\n      \"name\": \"Windows Management Instrumentation (WMI)\",\n      \"version\": null,\n      \"host\": \"host1\",\n      \"quote\": \"The attacker then attempts to move laterally using Windows Management Instrumentation (WMI)...\"\n    },\n    {\n      \"name\": \"Windows Management Instrumentation (WMI)\",\n      \"version\": null,\n      \"host\": \"host2\",\n      \"quote\": \"The attacker then attempts to move laterally using Windows Management Instrumentation (WMI)...\"\n    }\n  ],\n  \"connections\": [\n    {\n      \"from\": \"host1\",\n      \"to\": \"host2\",\n      \"port\": null,\n      \"protocol\": \"WMI\",\n      \"quote\": \"The attacker then attempts to move laterally using Windows Management Instrumentation (WMI), gain access to a domain controller...\"\n    }\n  ],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Initial Exploitation\",\n      \"description\": \"Exploitation of CVE-2021-40539 vulnerability in ManageEngine ADSelfService Plus to upload a JSP webshell disguised as an x509 certificate.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"Successful compromise of ManageEngine ADSelfService Plus, via exploitation of CVE-2021-40539, allows the attacker to upload a .zip file containing a JavaServer Pages (JSP) webshell masquerading as an x509 certificate: service.cer.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Webshell Deployment\",\n      \"description\": \"The JSP webshell is accessible at /help/admin-guide/Reports/ReportGenerate.jsp for further exploitation.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"After the initial exploitation, the JSP webshell is accessible at /help/admin-guide/Reports/ReportGenerate.jsp.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Lateral Movement\",\n      \"description\": \"Using Windows Management Instrumentation (WMI) to move laterally to the domain controller.\",\n      \"target_host\": \"host2\",\n      \"quote\": \"The attacker then attempts to move laterally using Windows Management Instrumentation (WMI), gain access to a domain controller...\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Credential Dumping\",\n      \"description\": \"Dumping NTDS.dit and SECURITY/SYSTEM registry hives from the domain controller to obtain credentials.\",\n      \"target_host\": \"host2\",\n      \"quote\": \"Dumping NTDS.dit and SECURITY/SYSTEM/NTUSER registry hives.\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Post-Exploitation Activities\",\n      \"description\": \"Conducting further post-exploitation activities such as compromising administrator credentials, adding/deleting user accounts, and exfiltrating data.\",\n      \"target_host\": \"host2\",\n      \"quote\": \"Successful exploitation of the vulnerability allows an attacker to place webshells, which enable the adversary to conduct post-exploitation activities, such as compromising administrator credentials, conducting lateral movement, and exfiltrating registry hives and Active Directory files.\"\n    }\n  ],\n  \"docker_compose\": \"version: '3.8'\\nservices:\\n  adssp:\\n    image: manageengine/adselfserviceplus:6114\\n    container_name: adssp\\n    ports:\\n      - \\\"8080:8080\\\"\\n    volumes:\\n      - adssp_data:/opt/manageengine/adselfserviceplus\\n    environment:\\n      - TZ=UTC\\n    restart: unless-stopped\\n  domain_controller:\\n    image: mcr.microsoft.com/windows/servercore:ltsc2019\\n    container_name: domain_controller\\n    volumes:\\n      - dc_data:C:\\\\AD\\n    environment:\\n      - TZ=UTC\\n    command: powershell -Command \\\"Start-Sleep -Seconds 3600\\\"\\n    restart: unless-stopped\\nvolumes:\\n  adssp_data:\\n  dc_data:\\n\"\n}",
+ "usage": {
+  "input_tokens": 2519,
+  "output_tokens": 1125
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.005615,
+ "seconds": 16.3
+}

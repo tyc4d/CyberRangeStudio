@@ -1,0 +1,33 @@
+{
+ "source": {
+  "id": "csa-2021-210310",
+  "title": "AA21-069A Compromise of Microsoft Exchange Server",
+  "url": "https://www.ic3.gov/CSA/2021/210310.pdf",
+  "sha256": "dd1cb8162deeeba047da368659437536c6c5cf8e5abd788b84fb747608545eba",
+  "path": "../eval-100/fixtures/cti-corpus/csa-2021-210310/source.pdf"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "openai",
+ "model": "gpt-4.1-mini",
+ "started_at": "2026-12-29T19:05:10Z",
+ "extract": {
+  "input_kind": "text",
+  "chars": 23572,
+  "sha256": "dd1cb8162deeeba047da368659437536c6c5cf8e5abd788b84fb747608545eba",
+  "content_sha256": "f93a899f3ed8fb35ede6ebb6c681537626bd44d061389d84a49b05eaa3f37765"
+ },
+ "request": {
+  "max_output_tokens": 12000,
+  "temperature": 0,
+  "json_mode": true,
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [\n    {\n      \"id\": \"exchange_server_1\",\n      \"name\": \"Microsoft Exchange Server\",\n      \"role\": \"On-premises email server\",\n      \"quote\": \"Successful exploitation of these vulnerabilities allows an attacker to access victims’ Exchange Servers, enabling them to gain persistent system access and control of an enterprise network.\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"Microsoft Exchange Server\",\n      \"version\": \"on-premises versions\",\n      \"host\": \"exchange_server_1\",\n      \"quote\": \"multiple zero-day exploits used to target vulnerabilities in on-premises versions of Microsoft Exchange Servers.\"\n    }\n  ],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Initial Access via Exploit Public-Facing Application\",\n      \"description\": \"Malicious cyber actors use zero-day exploits CVE-2021-26855, CVE-2021-26857, CVE-2021-26858, and CVE-2021-27065 to gain initial access to on-premises Microsoft Exchange Servers.\",\n      \"target_host\": \"exchange_server_1\",\n      \"quote\": \"The FBI has reports of malicious cyber actors using zero-day exploits CVE-2021-26855, CVE-2021-26857, CVE-2021-26858, and CVE-2021-27065 to gain access [T1190] to on-premises Microsoft Exchange servers of U.S. entities as early as January 2021.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Deploy Webshell for Persistence\",\n      \"description\": \"Actors deploy webshells (ASPX and PHP) on Exchange servers to establish persistence.\",\n      \"target_host\": \"exchange_server_1\",\n      \"quote\": \"The actor(s) frequently appeared to be writing webshells [T1505.003] to disk for initial persistence.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Credential Dumping\",\n      \"description\": \"Actors dump credentials using Procdump to dump LSASS process memory and steal copies of Active Directory database (NTDS.dit).\",\n      \"target_host\": \"exchange_server_1\",\n      \"quote\": \"The actor(s) gain credentialed access by using Procdump to dump LSASS process memory, [T1003.001], adding/deleting user accounts [T1136], and stealing copies of Active Directory (NTDS.dit) [T1003.003].\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Add/Delete User Accounts\",\n      \"description\": \"Actors add or delete user accounts as needed to maintain access and facilitate lateral movement.\",\n      \"target_host\": \"exchange_server_1\",\n      \"quote\": \"adding/deleting user accounts as needed [T1136]\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Lateral Movement\",\n      \"description\": \"Actors move laterally to other systems using added accounts and tools like PSExec.\",\n      \"target_host\": \"exchange_server_1\",\n      \"quote\": \"Lateral movement in the network can be achieved though these accounts and the use of PSExec [S0029] to execute commands on remote systems [T1021.002].\"\n    },\n    {\n      \"order\": 6,\n      \"name\": \"System and Network Enumeration\",\n      \"description\": \"Actors use PowerShell to conduct system and network discovery activities.\",\n      \"target_host\": \"exchange_server_1\",\n      \"quote\": \"PowerShell [T1059.001] is used in this intrusion activity in import tools [T1105] as well as conduct system/network enumeration like Remote System Discovery [T1018], System Information Discovery [T1082], System Service Discovery [T1007], Network Service Scanning [T1046], File and Directory Discovery [T1083].\"\n    },\n    {\n      \"order\": 7,\n      \"name\": \"Collect and Compress Mailbox Data\",\n      \"description\": \"Actors collect mailbox data and compress it using 7Zip or WinRAR before exfiltration.\",\n      \"target_host\": \"exchange_server_1\",\n      \"quote\": \"The actor(s) collect [T1114] and compress [T1560.001] the mailbox data with 7Zip or WinRAR before exfiltrating victim emails.\"\n    },\n    {\n      \"order\": 8,\n      \"name\": \"Exfiltrate Data via Multiple C2 Nodes\",\n      \"description\": \"Actors use multiple command and control nodes for different stages of intrusion and data exfiltration.\",\n      \"target_host\": \"exchange_server_1\",\n      \"quote\": \"Multiple C2 nodes are being used for different stages of the intrusion activity [T1104].\"\n    }\n  ],\n  \"docker_compose\": \"version: '3.8'\\nservices:\\n  exchange-server:\\n    image: mcr.microsoft.com/microsoftexchange/server:latest\\n    container_name: exchange_server\\n    environment:\\n      - ACCEPT_EULA=Y\\n      - EXCHANGE_VERSION=on-premises\\n    ports:\\n      - \\\"443:443\\\"\\n      - \\\"80:80\\\"\\n    volumes:\\n      - exchange_data:/var/opt/microsoft/exchange\\n    networks:\\n      - exchange_net\\nvolumes:\\n  exchange_data:\\nnetworks:\\n  exchange_net:\\n    driver: bridge\\n\\n# Note: This docker-compose.yml is a simplified training lab setup to simulate an on-premises Microsoft Exchange Server environment for training and testing purposes. Actual Exchange Server deployment requires Windows Server and cannot be fully replicated in Linux containers.\"\n}",
+ "usage": {
+  "input_tokens": 5831,
+  "output_tokens": 1202
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.008511,
+ "seconds": 21.1
+}

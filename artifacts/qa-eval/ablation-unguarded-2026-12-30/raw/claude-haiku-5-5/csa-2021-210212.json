@@ -1,0 +1,35 @@
+{
+ "source": {
+  "id": "csa-2021-210212",
+  "title": "A21-042A Compromise of U.S. Water Treatment Facility",
+  "url": "https://www.ic3.gov/CSA/2021/210212.pdf",
+  "sha256": "50497deb8df2b1371c0fdebe91f1d4b34cbdc1e86f9a1efd6101fcda87ef1338",
+  "path": "../eval-100/fixtures/cti-corpus/csa-2021-210212/source.pdf"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "anthropic",
+ "model": "claude-haiku-5-5",
+ "started_at": "2026-12-29T19:18:49Z",
+ "extract": {
+  "input_kind": "text",
+  "chars": 9362,
+  "sha256": "50497deb8df2b1371c0fdebe91f1d4b34cbdc1e86f9a1efd6101fcda87ef1338",
+  "content_sha256": "bc623a12f6e9656c6285a7d1400dcd14e5a1fb44c8846a93d993f23b31680f00"
+ },
+ "request": {
+  "max_output_tokens": 64000,
+  "temperature": "not sent (the model rejects it)",
+  "json_mode": false,
+  "thinking": "on (cannot be turned off), output_config.effort=low",
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "```json\n{\n  \"hosts\": [\n    {\n      \"id\": \"scada-system\",\n      \"name\": \"SCADA system\",\n      \"role\": \"Supervisory control and data acquisition system controlling chemical dosing at a U.S. drinking water treatment facility\",\n      \"quote\": \"obtained unauthorized access to the supervisory control and data acquisition (SCADA) system at a U.S. drinking water treatment facility\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"SCADA software\",\n      \"version\": null,\n      \"host\": \"scada-system\",\n      \"quote\": \"The unidentified actors used the SCADA system’s software to increase the amount of sodium hydroxide, also known as lye\"\n    },\n    {\n      \"name\": \"TeamViewer\",\n      \"version\": null,\n      \"host\": \"scada-system\",\n      \"quote\": \"Early information indicates it is possible that a desktop sharing software, such as TeamViewer, may have been used to gain unauthorized access to the system\"\n    },\n    {\n      \"name\": \"Windows 7\",\n      \"version\": \"7\",\n      \"host\": null,\n      \"quote\": \"On January 14, 2020, Microsoft ended support for the Windows 7 operating system\"\n    },\n    {\n      \"name\": \"Remote Desktop Protocol (RDP)\",\n      \"version\": null,\n      \"host\": null,\n      \"quote\": \"Cyber actors often use misconfigured or improperly secured RDP access controls to conduct cyberattacks.\"\n    }\n  ],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Initial access via weaknesses\",\n      \"description\": \"The cyber actors likely accessed the system by exploiting cybersecurity weaknesses, including poor password security and an outdated operating system.\",\n      \"target_host\": \"scada-system\",\n      \"quote\": \"The cyber actors likely accessed the system by exploiting cybersecurity weaknesses, including poor password security, and an outdated operating system.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Possible use of desktop sharing software\",\n      \"description\": \"Desktop sharing software such as TeamViewer may have been used to gain unauthorized access. This could not be confirmed at the time of reporting.\",\n      \"target_host\": \"scada-system\",\n      \"quote\": \"Early information indicates it is possible that a desktop sharing software, such as TeamViewer, may have been used to gain unauthorized access to the system, although this cannot be confirmed at present date.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Manipulation of chemical dosing\",\n      \"description\": \"The actors used the SCADA software to increase the amount of sodium hydroxide in the water treatment process.\",\n      \"target_host\": \"scada-system\",\n      \"quote\": \"The unidentified actors used the SCADA system’s software to increase the amount of sodium hydroxide, also known as lye, a caustic chemical, as part of the water treatment process.\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Detection and correction by operators\",\n      \"description\": \"Plant personnel noticed the change in dosing amounts and corrected it before the SCADA software detected the manipulation and alarmed.\",\n      \"target_host\": \"scada-system\",\n      \"quote\": \"Water treatment plant personnel immediately noticed the change in dosing amounts and corrected the issue before the SCADA system’s software detected the manipulation and alarmed due to the unauthorized change.\"\n    }\n  ],\n  \"docker_compose\": \"# Benign training lab: simulates the reported environment with stub services only.\\n# It contains no real SCADA software, no TeamViewer, no Windows 7, and no exploit code.\\nversion: \\\"3.8\\\"\\nservices:\\n  scada-sim:\\n    image: python:3.11-alpine\\n    container_name: scada-sim\\n    command: [\\\"python\\\", \\\"-m\\\", \\\"http.server\\\", \\\"8080\\\"]\\n    networks:\\n      - plant-net\\n  hmi-workstation:\\n    image: alpine:3.19\\n    container_name: hmi-workstation\\n    command: [\\\"sh\\\", \\\"-c\\\", \\\"sleep infinity\\\"]\\n    networks:\\n      - plant-net\\nnetworks:\\n  plant-net:\\n    driver: bridge\\n\"\n}\n```",
+ "usage": {
+  "input_tokens": 3403,
+  "output_tokens": 3288,
+  "stop_reason": "end_turn"
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.001984,
+ "seconds": 13.4
+}

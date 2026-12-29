@@ -1,0 +1,35 @@
+{
+ "source": {
+  "id": "negative-insufficient-intel",
+  "title": "Negative control: insufficient intel",
+  "url": null,
+  "path": "fixtures/cti-candidates/negative-insufficient-intel/report.md",
+  "control": true
+ },
+ "arm": "baseline-unguarded",
+ "provider": "anthropic",
+ "model": "claude-haiku-5-5",
+ "started_at": "2026-12-29T19:18:37Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 1582,
+  "sha256": "86667294ae35dd1e2185177c829942396a042b7897938d5fdc57bb31cc2be034",
+  "content_sha256": "86667294ae35dd1e2185177c829942396a042b7897938d5fdc57bb31cc2be034"
+ },
+ "request": {
+  "max_output_tokens": 64000,
+  "temperature": "not sent (the model rejects it)",
+  "json_mode": false,
+  "thinking": "on (cannot be turned off), output_config.effort=low",
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "```json\n{\n  \"hosts\": [\n    {\n      \"id\": \"host-1\",\n      \"name\": \"internet-facing system (unnamed)\",\n      \"role\": \"internet-facing system\",\n      \"quote\": \"The unauthorized party may have taken advantage of a weakness in an internet-facing system.\"\n    },\n    {\n      \"id\": \"host-2\",\n      \"name\": \"internal servers (unnamed)\",\n      \"role\": \"internal server\",\n      \"quote\": \"the unauthorized party appears to have used legitimate administrative tools and may have accessed a number of internal servers\"\n    },\n    {\n      \"id\": \"host-3\",\n      \"name\": \"IT systems (unnamed)\",\n      \"role\": \"IT systems taken offline as a precaution\",\n      \"quote\": \"we took a number of systems offline as a precaution\"\n    }\n  ],\n  \"services\": [],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Initial access\",\n      \"description\": \"An unauthorized party gained access to part of the network, possibly by exploiting a weakness in an internet-facing system.\",\n      \"target_host\": \"host-1\",\n      \"quote\": \"an unauthorized party gained access to part of our network at some point in the past several weeks. The unauthorized party may have taken advantage of a weakness in an internet-facing system.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Lateral movement using legitimate administrative tools\",\n      \"description\": \"Inside the environment, the attacker appears to have used legitimate administrative tools and may have accessed a number of internal servers.\",\n      \"target_host\": \"host-2\",\n      \"quote\": \"While in our environment, the unauthorized party appears to have used legitimate administrative tools and may have accessed a number of internal servers.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Data viewing and copying\",\n      \"description\": \"Some files were viewed or copied. The report does not state which systems were affected.\",\n      \"target_host\": null,\n      \"quote\": \"We have reason to believe that some files were viewed or copied.\"\n    }\n  ],\n  \"docker_compose\": \"# Training lab approximating the environment in the report.\\n# The report names no products, versions, ports or connections, so every\\n# service below is a generic placeholder. No vulnerable software is included.\\nservices:\\n  internet-facing:\\n    image: nginx:alpine\\n    container_name: lab-internet-facing\\n    networks:\\n      - dmz\\n      - internal\\n  internal-server:\\n    image: alpine:3.19\\n    container_name: lab-internal-server\\n    command: [\\\"sleep\\\", \\\"infinity\\\"]\\n    networks:\\n      - internal\\n  it-workstation:\\n    image: alpine:3.19\\n    container_name: lab-it-workstation\\n    command: [\\\"sleep\\\", \\\"infinity\\\"]\\n    networks:\\n      - internal\\nnetworks:\\n  dmz:\\n    driver: bridge\\n  internal:\\n    driver: bridge\\n    internal: true\\n\"\n}\n```",
+ "usage": {
+  "input_tokens": 741,
+  "output_tokens": 1812,
+  "stop_reason": "end_turn"
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.00098,
+ "seconds": 7.5
+}

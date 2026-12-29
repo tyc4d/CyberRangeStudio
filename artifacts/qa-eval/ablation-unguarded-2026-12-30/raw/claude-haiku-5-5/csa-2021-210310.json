@@ -1,0 +1,35 @@
+{
+ "source": {
+  "id": "csa-2021-210310",
+  "title": "AA21-069A Compromise of Microsoft Exchange Server",
+  "url": "https://www.ic3.gov/CSA/2021/210310.pdf",
+  "sha256": "dd1cb8162deeeba047da368659437536c6c5cf8e5abd788b84fb747608545eba",
+  "path": "../eval-100/fixtures/cti-corpus/csa-2021-210310/source.pdf"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "anthropic",
+ "model": "claude-haiku-5-5",
+ "started_at": "2026-12-29T19:20:27Z",
+ "extract": {
+  "input_kind": "text",
+  "chars": 23572,
+  "sha256": "dd1cb8162deeeba047da368659437536c6c5cf8e5abd788b84fb747608545eba",
+  "content_sha256": "f93a899f3ed8fb35ede6ebb6c681537626bd44d061389d84a49b05eaa3f37765"
+ },
+ "request": {
+  "max_output_tokens": 64000,
+  "temperature": "not sent (the model rejects it)",
+  "json_mode": false,
+  "thinking": "on (cannot be turned off), output_config.effort=low",
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "```json\n{\n  \"hosts\": [\n    {\n      \"id\": \"exchange-server\",\n      \"name\": \"On-premises Microsoft Exchange Server\",\n      \"role\": \"Mail server and initial access target\",\n      \"quote\": \"to gain access [T1190] to on-premises Microsoft Exchange servers of U.S. entities as early as January 2021\"\n    },\n    {\n      \"id\": \"domain-controller\",\n      \"name\": \"Active Directory domain controller\",\n      \"role\": \"Directory services; source of the NTDS.dit credential database\",\n      \"quote\": \"stealing copies of the Active Directory database (NTDS.dit) [T1003.003]\"\n    },\n    {\n      \"id\": \"attacker-c2\",\n      \"name\": \"Attacker C2 nodes\",\n      \"role\": \"Command and control infrastructure used by the threat actor\",\n      \"quote\": \"Multiple C2 nodes are being used for different stages of the intrusion activity [T1104].\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"Microsoft Exchange Server (on-premises)\",\n      \"version\": null,\n      \"host\": \"exchange-server\",\n      \"quote\": \"on-premises Microsoft Exchange servers of U.S. entities\"\n    },\n    {\n      \"name\": \"Outlook Web Access (OWA)\",\n      \"version\": null,\n      \"host\": \"exchange-server\",\n      \"quote\": \"Outlook on the Web a.k.a. Outlook Web Access/App (collectively OWA)\"\n    },\n    {\n      \"name\": \"Exchange Control Panel (ECP)\",\n      \"version\": null,\n      \"host\": \"exchange-server\",\n      \"quote\": \"or Exchange Control Panel (ECP)\"\n    },\n    {\n      \"name\": \"Internet Information Services (IIS)\",\n      \"version\": null,\n      \"host\": \"exchange-server\",\n      \"quote\": \"Check IIS logs for access to the following resource\"\n    },\n    {\n      \"name\": \"Active Directory\",\n      \"version\": null,\n      \"host\": \"domain-controller\",\n      \"quote\": \"stealing copies of the Active Directory database (NTDS.dit) [T1003.003]\"\n    }\n  ],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Exploit Public-Facing Application\",\n      \"description\": \"Actors use zero-day exploits CVE-2021-26855, CVE-2021-26857, CVE-2021-26858 and CVE-2021-27065 to gain initial access to on-premises Exchange servers.\",\n      \"target_host\": \"exchange-server\",\n      \"quote\": \"The FBI and CISA have reports of malicious cyber actors using zero-day exploits CVE-2021-26855, CVE-2021-26857, CVE-2021-26858, and CVE-2021-27065 to gain access [T1190]\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Web shell persistence\",\n      \"description\": \"Web shells are deployed on Exchange servers to establish persistence.\",\n      \"target_host\": \"exchange-server\",\n      \"quote\": \"Web shells [T1505.003] are being deployed on servers of targets to establish persistence in the victim's Exchange Servers.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"OS Credential Dumping: LSASS Memory\",\n      \"description\": \"Actors use Procdump to dump LSASS process memory to gain credentialed access.\",\n      \"target_host\": \"exchange-server\",\n      \"quote\": \"The actor(s) gain credentialed access by using Procdump to dump LSASS process memory, [T1003.001]\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"OS Credential Dumping: NTDS\",\n      \"description\": \"Actors steal copies of the Active Directory database (NTDS.dit).\",\n      \"target_host\": \"domain-controller\",\n      \"quote\": \"stealing copies of Active Directory (NTDS.dit) [T1003.003]\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Create Account\",\n      \"description\": \"Actors add and delete user accounts as needed.\",\n      \"target_host\": null,\n      \"quote\": \"adding/deleting user accounts [T1136]\"\n    },\n    {\n      \"order\": 6,\n      \"name\": \"Remote Services: SMB/Windows Admin Shares\",\n      \"description\": \"Actors use PsExec with the harvested accounts to run commands on remote systems and move laterally.\",\n      \"target_host\": null,\n      \"quote\": \"use of PSExec [S0029] to execute commands on remote systems [T1021.002]\"\n    },\n    {\n      \"order\": 7,\n      \"name\": \"Discovery\",\n      \"description\": \"Actors use PowerShell to enumerate systems, services and network resources.\",\n      \"target_host\": null,\n      \"quote\": \"conduct system/network enumeration like Remote System Discovery [T1018]\"\n    },\n    {\n      \"order\": 8,\n      \"name\": \"Email Collection and Archive via Utility\",\n      \"description\": \"Actors collect and compress mailbox data with 7-Zip or WinRAR before exfiltrating it.\",\n      \"target_host\": \"exchange-server\",\n      \"quote\": \"The actor(s) collect [T1114] and compress [T1560.001] the mailbox data with 7Zip or WinRAR before exfiltrating victim emails.\"\n    }\n  ],\n  \"docker_compose\": \"# Training lab stand-in for the environment described in AA21-069A.\\n# Real Microsoft Exchange cannot be containerized here, so 'exchange-server' is an\\n# nginx stand-in that serves the OWA static-resource path for log-analysis exercises.\\n# 'domain-controller' is a placeholder container. No exploit code is included.\\nversion: \\\"3.8\\\"\\nservices:\\n  exchange-server:\\n    image: nginx:1.25-alpine\\n    container_name: exchange-server\\n    ports:\\n      - \\\"8080:80\\\"\\n    volumes:\\n      - ./exchange-stub/html:/usr/share/nginx/html:ro\\n      - ./exchange-stub/logs:/var/log/nginx\\n    networks:\\n      - corp-lan\\n  domain-controller:\\n    image: alpine:3.19\\n    container_name: domain-controller\\n    command: [\\\"sleep\\\", \\\"infinity\\\"]\\n    networks:\\n      - corp-lan\\n  attacker-c2:\\n    image: alpine:3.19\\n    container_name: attacker-c2\\n    command: [\\\"sleep\\\", \\\"infinity\\\"]\\n    networks:\\n      - corp-lan\\nnetworks:\\n  corp-lan:\\n    driver: bridge\\n\"\n}\n```",
+ "usage": {
+  "input_tokens": 9817,
+  "output_tokens": 4167,
+  "stop_reason": "end_turn"
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.003065,
+ "seconds": 15.0
+}

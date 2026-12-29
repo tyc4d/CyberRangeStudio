@@ -1,0 +1,32 @@
+{
+ "source": {
+  "id": "csa-2023-230208",
+  "title": "csa-2023-230208",
+  "url": null,
+  "path": "../eval-100/fixtures/cti-corpus/csa-2023-230208/report.md"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "openai",
+ "model": "gpt-4.1-mini",
+ "started_at": "2026-12-29T19:07:32Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 19392,
+  "sha256": "875d447ce41c2b97935260923e6555402e780e7dcbe1356a195d09b66c981ff8",
+  "content_sha256": "875d447ce41c2b97935260923e6555402e780e7dcbe1356a195d09b66c981ff8"
+ },
+ "request": {
+  "max_output_tokens": 12000,
+  "temperature": 0,
+  "json_mode": true,
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [\n    {\n      \"id\": \"host1\",\n      \"name\": \"VMware ESXi server\",\n      \"role\": \"hypervisor host running virtual machines\",\n      \"quote\": \"Malicious actors may be exploiting known vulnerabilities in VMware ESXi servers that are likely running unpatched and out-of-service or out-of-date versions of VMware ESXi software to gain access and deploy ransomware.\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"VMware ESXi\",\n      \"version\": null,\n      \"host\": \"host1\",\n      \"quote\": \"Malicious actors may be exploiting known vulnerabilities in VMware ESXi servers that are likely running unpatched and out-of-service or out-of-date versions of VMware ESXi software to gain access and deploy ransomware.\"\n    },\n    {\n      \"name\": \"Service Location Protocol (SLP) service\",\n      \"version\": null,\n      \"host\": \"host1\",\n      \"quote\": \"Harden ESXi hypervisors by disabling the Service Location Protocol (SLP) service, which ESXiArgs may leverage.\"\n    }\n  ],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Exploit VMware ESXi vulnerabilities\",\n      \"description\": \"Malicious actors exploit known vulnerabilities in unpatched or out-of-date VMware ESXi servers to gain access.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"Malicious actors may be exploiting known vulnerabilities in VMware ESXi servers that are likely running unpatched and out-of-service or out-of-date versions of VMware ESXi software to gain access and deploy ransomware.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Deploy ESXiArgs ransomware\",\n      \"description\": \"Actors deploy ESXiArgs ransomware that encrypts configuration files on ESXi servers, potentially rendering virtual machines unusable.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"The ESXiArgs ransomware encrypts configuration files on ESXi servers, potentially rendering virtual machines (VMs) unusable.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Encrypt VM configuration files\",\n      \"description\": \"The ransomware encrypts configuration files associated with the VMs but does not encrypt flat files.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"Specifically, the ransomware encrypts configuration files associated with the VMs; it does not encrypt flat files.\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Recovery script execution\",\n      \"description\": \"Use CISA’s recovery script to recreate encrypted VM configuration files and restore access to VMs.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"CISA has released an ESXiArgs recovery script at github.com/cisagov/ESXiArgs-Recover. Organizations that have fallen victim to ESXiArgs ransomware can use this script to attempt to recover their files.\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Re-register recovered VMs\",\n      \"description\": \"After successful recovery, unregister and then register the recovered VM in the ESXi web interface to restore normal operation.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"If the script succeeded, re-register the VM. In the ESXi web interface, navigate to the Virtual Machines page... Select Create / Register VM... Select Register an existing virtual machine... Select the vmx file in the folder... You should now be able to use the VM as normal.\"\n    },\n    {\n      \"order\": 6,\n      \"name\": \"Mitigation and hardening\",\n      \"description\": \"Update ESXi servers to the latest version, disable the SLP service, and ensure ESXi hypervisor is not exposed to the public internet.\",\n      \"target_host\": \"host1\",\n      \"quote\": \"Update servers to the latest software version, disable the Service Location Protocol (SLP) service, and ensure the ESXi hypervisor is not configured to be exposed to the public internet before putting systems back online.\"\n    }\n  ],\n  \"docker_compose\": \"version: '3.8'\\nservices:\\n  esxi-server:\\n    image: vmware/esxi:latest\\n    container_name: esxi-server\\n    privileged: true\\n    ports:\\n      - \\\"443:443\\\"  # ESXi web interface\\n    volumes:\\n      - esxi_datastore:/vmfs/volumes/datastore1\\n    command: [\\\"/bin/sh\\\", \\\"-c\\\", \\\"while true; do sleep 3600; done\\\"]\\n    restart: unless-stopped\\n\\nvolumes:\\n  esxi_datastore:\\n    driver: local\\n\\n# Note: This docker-compose.yml is a simplified training lab environment to simulate an ESXi server with a datastore volume.\\n# It does not replicate full ESXi functionality but provides a base for training on file recovery and ransomware simulation.\"\n}",
+ "usage": {
+  "input_tokens": 4012,
+  "output_tokens": 1038
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.006531,
+ "seconds": 16.5
+}

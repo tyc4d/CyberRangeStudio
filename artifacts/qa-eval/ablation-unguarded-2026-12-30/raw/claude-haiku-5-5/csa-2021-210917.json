@@ -1,0 +1,35 @@
+{
+ "source": {
+  "id": "csa-2021-210917",
+  "title": "AA21-259A APT Actors Exploiting Newly Identified Vulnerability in ManageEngine ADSelfService Plus",
+  "url": "https://www.ic3.gov/CSA/2021/210917.pdf",
+  "sha256": "498ff84064a5a93a882f8c738c73eb7b55d66fb0ced64b86e83418286e79b16e",
+  "path": "../eval-100/fixtures/cti-corpus/csa-2021-210917/source.pdf"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "anthropic",
+ "model": "claude-haiku-5-5",
+ "started_at": "2026-12-29T19:18:50Z",
+ "extract": {
+  "input_kind": "text",
+  "chars": 9820,
+  "sha256": "498ff84064a5a93a882f8c738c73eb7b55d66fb0ced64b86e83418286e79b16e",
+  "content_sha256": "81fb4c338814177a5edc59424b2cfa97c07bd5c959cef8c86faa534c0206e756"
+ },
+ "request": {
+  "max_output_tokens": 64000,
+  "temperature": "not sent (the model rejects it)",
+  "json_mode": false,
+  "thinking": "on (cannot be turned off), output_config.effort=low",
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "```json\n{\n  \"hosts\": [\n    {\n      \"id\": \"host-adssp\",\n      \"name\": \"ADSelfService Plus server\",\n      \"role\": \"Windows host running ManageEngine ADSelfService Plus; initial point of compromise\",\n      \"quote\": \"Successful compromise of ManageEngine ADSelfService Plus, via exploitation of CVE-2021-40539, allows the attacker to upload a .zip file containing a JavaServer Pages (JSP) webshell masquerading as an x509 certificate: service.cer.\"\n    },\n    {\n      \"id\": \"host-dc\",\n      \"name\": \"Domain controller\",\n      \"role\": \"Active Directory domain controller reached by lateral movement; source of NTDS.dit and registry hive dumps\",\n      \"quote\": \"The attacker then attempts to move laterally using Windows Management Instrumentation (WMI), gain access to a domain controller, dump NTDS.dit and SECURITY/SYSTEM registry hives\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"ManageEngine ADSelfService Plus\",\n      \"version\": null,\n      \"host\": \"host-adssp\",\n      \"quote\": \"ManageEngine ADSelfService Plus—a self-service password management and single sign-on solution.\"\n    },\n    {\n      \"name\": \"Windows Management Instrumentation (WMI)\",\n      \"version\": null,\n      \"host\": \"host-adssp\",\n      \"quote\": \"Using Windows Management Instrumentation (WMI) for remote execution [T1047]\"\n    },\n    {\n      \"name\": \"pg_dump.exe\",\n      \"version\": null,\n      \"host\": \"host-adssp\",\n      \"quote\": \"Using pg_dump.exe to dump ManageEngine databases\"\n    },\n    {\n      \"name\": \"Active Directory\",\n      \"version\": null,\n      \"host\": \"host-dc\",\n      \"quote\": \"Stealing copies of the Active Directory database (NTDS.dit) [T1003.003] or registry hives\"\n    }\n  ],\n  \"connections\": [\n    {\n      \"from\": \"host-adssp\",\n      \"to\": \"host-dc\",\n      \"port\": null,\n      \"protocol\": \"WMI\",\n      \"quote\": \"The attacker then attempts to move laterally using Windows Management Instrumentation (WMI), gain access to a domain controller\"\n    }\n  ],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Initial access via authentication bypass\",\n      \"description\": \"Actors exploit CVE-2021-40539, an authentication bypass in REST API URLs, to gain access to ManageEngine ADSelfService Plus.\",\n      \"target_host\": \"host-adssp\",\n      \"quote\": \"the FBI, CISA, and CGCYBER have reports of malicious cyber actors using exploits against CVE- 2021-40539 to gain access [T1190] to ManageEngine ADSelfService Plus\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Webshell upload\",\n      \"description\": \"The attacker uploads a zip file containing a JSP webshell disguised as an x509 certificate (service.cer) and then accesses it at a report-generation path.\",\n      \"target_host\": \"host-adssp\",\n      \"quote\": \"allows the attacker to upload a .zip file containing a JavaServer Pages (JSP) webshell masquerading as an x509 certificate: service.cer\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Lateral movement via WMI\",\n      \"description\": \"The attacker uses WMI for lateral movement and remote code execution toward a domain controller.\",\n      \"target_host\": \"host-dc\",\n      \"quote\": \"WMI for lateral movement and remote code execution (wmic.exe)\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Credential and directory database theft\",\n      \"description\": \"The attacker dumps NTDS.dit and SECURITY/SYSTEM registry hives from the domain controller.\",\n      \"target_host\": \"host-dc\",\n      \"quote\": \"dump NTDS.dit and SECURITY/SYSTEM registry hives, and then, from there, continues the compromised access\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Anti-forensic clean-up\",\n      \"description\": \"The attackers run clean-up scripts to remove traces of the initial compromise and hide the link between the exploit and the webshell.\",\n      \"target_host\": \"host-adssp\",\n      \"quote\": \"the attackers run clean-up scripts designed to remove traces of the initial point of compromise and hide any relationship between exploitation of the vulnerability and the webshell\"\n    }\n  ],\n  \"docker_compose\": \"version: \\\"3.8\\\"\\nservices:\\n  adssp-sim:\\n    # Placeholder for the ADSelfService Plus host. Uses a generic web image with NO vulnerable software.\\n    image: nginx:alpine\\n    container_name: adssp-sim\\n    networks:\\n      - corp-internal\\n    ports:\\n      - \\\"8080:80\\\"\\n  dc-sim:\\n    # Placeholder for the domain controller. Replace with an authorized AD lab image if available.\\n    image: alpine:3.19\\n    container_name: dc-sim\\n    command: [\\\"sleep\\\", \\\"infinity\\\"]\\n    networks:\\n      - corp-internal\\n  log-collector:\\n    # Collects logs from the placeholder hosts for detection practice.\\n    image: alpine:3.19\\n    container_name: log-collector\\n    command: [\\\"sleep\\\", \\\"infinity\\\"]\\n    volumes:\\n      - ./logs:/var/log/lab\\n    networks:\\n      - corp-internal\\nnetworks:\\n  corp-internal:\\n    driver: bridge\\n    internal: true\\n\"\n}\n```",
+ "usage": {
+  "input_tokens": 4157,
+  "output_tokens": 3871,
+  "stop_reason": "end_turn"
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.002351,
+ "seconds": 15.1
+}

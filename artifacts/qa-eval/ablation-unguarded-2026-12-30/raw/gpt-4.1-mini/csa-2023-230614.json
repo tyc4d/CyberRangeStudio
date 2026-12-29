@@ -1,0 +1,32 @@
+{
+ "source": {
+  "id": "csa-2023-230614",
+  "title": "csa-2023-230614",
+  "url": null,
+  "path": "../eval-100/fixtures/cti-corpus/csa-2023-230614/report.md"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "openai",
+ "model": "gpt-4.1-mini",
+ "started_at": "2026-12-29T19:08:14Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 92673,
+  "sha256": "bd55795b4def4f70cfecb046f5e3b99e2d1f7f8a7e113ccad477f53f2ed6956a",
+  "content_sha256": "bd55795b4def4f70cfecb046f5e3b99e2d1f7f8a7e113ccad477f53f2ed6956a"
+ },
+ "request": {
+  "max_output_tokens": 12000,
+  "temperature": 0,
+  "json_mode": true,
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [],\n  \"services\": [],\n  \"connections\": [],\n  \"attack_steps\": [],\n  \"docker_compose\": \"version: '3.8'\\nservices:\\n  victim:\\n    image: mcr.microsoft.com/windows/servercore:ltsc2019\\n    container_name: victim\\n    hostname: victim-host\\n    networks:\\n      - labnet\\n    ports:\\n      - \\\"3389:3389\\\" # RDP\\n    volumes:\\n      - victim_data:C:\\\\data\\n    command: powershell -NoLogo -NoProfile -Command Start-Sleep -Seconds 3600\\n\\n  attacker:\\n    image: mcr.microsoft.com/windows/servercore:ltsc2019\\n    container_name: attacker\\n    hostname: attacker-host\\n    networks:\\n      - labnet\\n    depends_on:\\n      - victim\\n    command: powershell -NoLogo -NoProfile -Command Start-Sleep -Seconds 3600\\n\\nnetworks:\\n  labnet:\\n    driver: nat\\n\\nvolumes:\\n  victim_data:\\n\"\n}",
+ "usage": {
+  "input_tokens": 13478,
+  "output_tokens": 233
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.011528,
+ "seconds": 8.4
+}

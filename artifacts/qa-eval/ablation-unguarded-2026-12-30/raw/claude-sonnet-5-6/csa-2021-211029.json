@@ -1,0 +1,34 @@
+{
+ "source": {
+  "id": "csa-2021-211029",
+  "title": "csa-2021-211029",
+  "url": null,
+  "path": "../eval-100/fixtures/cti-corpus/csa-2021-211029/report.md"
+ },
+ "arm": "baseline-unguarded",
+ "provider": "anthropic",
+ "model": "claude-sonnet-5-6",
+ "started_at": "2026-12-29T19:31:35Z",
+ "extract": {
+  "input_kind": "markdown",
+  "chars": 14232,
+  "sha256": "b8e3721cf099ad6e304153e56438600a3dfe7677e20412ea89d3bda9d25771a6",
+  "content_sha256": "b8e3721cf099ad6e304153e56438600a3dfe7677e20412ea89d3bda9d25771a6"
+ },
+ "request": {
+  "max_output_tokens": 64000,
+  "temperature": "not sent (the model rejects it)",
+  "json_mode": false,
+  "thinking": "on (cannot be turned off), output_config.effort=low",
+  "prompt_sha256": "1cb10079c988cb6cab482230b54088f9a1a14e19222954b1a18b9e10e21ab6af"
+ },
+ "response_text": "{\n  \"hosts\": [\n    {\n      \"id\": \"sonicwall\",\n      \"name\": \"SonicWall product (model not specified)\",\n      \"role\": \"Victim-side product exploited, or accessed with compromised credentials. The report does not say whether it is an appliance or software, or give its hostname or address.\",\n      \"quote\": \"Hello Kitty/FiveHands ransomware uses compromised credentials or known vulnerabilities in SonicWall products\"\n    },\n    {\n      \"id\": \"public-web\",\n      \"name\": \"Victim public-facing website (host not named)\",\n      \"role\": \"Target of a possible DDoS attack if the victim does not respond quickly or does not pay\",\n      \"quote\": \"the threat actors will launch a Distributed Denial of Service (DDoS) attack on the victim company’s public facing website.\"\n    }\n  ],\n  \"services\": [\n    {\n      \"name\": \"SonicWall products (specific product not specified)\",\n      \"version\": null,\n      \"host\": \"sonicwall\",\n      \"quote\": \"known vulnerabilities in SonicWall products (CVE-2021-20016, CVE-2021-20021\"\n    },\n    {\n      \"name\": \"Public-facing website (web server software not specified)\",\n      \"version\": null,\n      \"host\": \"public-web\",\n      \"quote\": \"the victim company’s public facing website\"\n    }\n  ],\n  \"connections\": [],\n  \"attack_steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Initial access\",\n      \"description\": \"Actors use compromised credentials or known SonicWall vulnerabilities (CVE-2021-20016, CVE-2021-20021, CVE-2021-20022, CVE-2021-20023). The third identifier is printed without its second hyphen in the report text.\",\n      \"target_host\": \"sonicwall\",\n      \"quote\": \"Hello Kitty/FiveHands ransomware uses compromised credentials or known vulnerabilities in SonicWall products\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Use of penetration tool suites\",\n      \"description\": \"Once inside, the actor uses Cobalt Strike, Mandiant's Commando, or PowerShell Empire, preloaded with tools such as Bloodhound and Mimikatz.\",\n      \"target_host\": null,\n      \"quote\": \"Once inside the network, the threat actor will use publicly available penetration tool suites such as Cobalt Strike, Mandiant’s Commando, or PowerShell Empire\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Network mapping\",\n      \"description\": \"The actor maps the victim network.\",\n      \"target_host\": null,\n      \"quote\": \"to map the network\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Privilege escalation\",\n      \"description\": \"The actor escalates privileges.\",\n      \"target_host\": null,\n      \"quote\": \"escalate privileges before exfiltration and encryption.\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Exfiltration\",\n      \"description\": \"Data is exfiltrated. The report does not give the destination or protocol used.\",\n      \"target_host\": null,\n      \"quote\": \"before exfiltration and encryption.\"\n    },\n    {\n      \"order\": 6,\n      \"name\": \"Encryption\",\n      \"description\": \"Victim data is encrypted with Hello Kitty/FiveHands ransomware.\",\n      \"target_host\": null,\n      \"quote\": \"before exfiltration and encryption.\"\n    },\n    {\n      \"order\": 7,\n      \"name\": \"Extortion\",\n      \"description\": \"Actors apply pressure, typically by double extortion, and demand a Bitcoin ransom tailored to the victim.\",\n      \"target_host\": null,\n      \"quote\": \"Hello Kitty/FiveHands actors demand varying ransom payments in Bitcoin (BTC) that appear tailored to each victim\"\n    },\n    {\n      \"order\": 8,\n      \"name\": \"DDoS (conditional)\",\n      \"description\": \"In some cases, if the victim does not respond quickly or does not pay, actors launch a DDoS attack on the public website.\",\n      \"target_host\": \"public-web\",\n      \"quote\": \"In some cases, if the victim does not respond quickly or does not pay the ransom, the threat actors will launch a Distributed Denial of Service (DDoS) attack\"\n    },\n    {\n      \"order\": 9,\n      \"name\": \"Data leak or sale (conditional)\",\n      \"description\": \"If no ransom is paid, actors post victim data to the Babuk site (payload.bin) or sell it to a third-party data broker.\",\n      \"target_host\": null,\n      \"quote\": \"If no ransom is paid, the threat actors will post victim data to the Babuk site (payload.bin) or sell it to a third-party data broker.\"\n    }\n  ],\n  \"docker_compose\": \"# PARTIAL TRAINING SKELETON, not a faithful reproduction.\\n# The report is an indicator advisory: it gives no topology, IP addresses, ports,\\n# protocols, operating systems or product versions.\\n# Lab assumptions (NOT from the report): the container images, the shared network,\\n# and the use of nginx for the website.\\n# The SonicWall service is an inert placeholder. It does not emulate SonicWall\\n# or any of the listed CVEs.\\n# No malware or attack tools are included. The network has no external access.\\nservices:\\n  sonicwall:\\n    image: alpine:3.20\\n    hostname: sonicwall\\n    command: [\\\"sleep\\\", \\\"infinity\\\"]\\n    networks:\\n      - lab\\n\\n  public-web:\\n    image: nginx:alpine\\n    hostname: public-web\\n    networks:\\n      - lab\\n\\nnetworks:\\n  lab:\\n    driver: bridge\\n    internal: true\\n\"\n}",
+ "usage": {
+  "input_tokens": 5741,
+  "output_tokens": 2853,
+  "stop_reason": "end_turn"
+ },
+ "transport_retries": [],
+ "est_cost_usd": 0.040012,
+ "seconds": 17.0
+}
