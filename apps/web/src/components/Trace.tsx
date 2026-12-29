@@ -1,37 +1,57 @@
-// Traceability: one dialog that answers "what was really tested, on what, from which source sentence, and what
-// happened". It renders what the backend recorded and decides nothing: no verdict, no target and no quote is
-// inferred here. A result on a substitute always carries the substitute mark.
+// Traceability: one dialog that answers "what was this aimed at, from which source sentence, and what happened".
+// It renders what the backend recorded and decides nothing: no verdict, no target and no quote is inferred here.
+// A plan, an ownership check and a delivered test are three different facts and are never worded as one.
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
-import type { ScenarioIR, TraceQuote, TraceTarget } from "@contracts";
+import type { TraceQuote, TraceTarget } from "@contracts";
 import { t, type MsgKey } from "../i18n";
 import { locatorText, QUOTE_LEVEL, quoteLevel } from "./ui";
 
 const TARGET: Record<TraceTarget["kind"], { label: MsgKey; cls: string }> = {
   original: { label: "tr.target.original", cls: "orig" },
   substitute: { label: "tr.target.substitute", cls: "sub" },
+  helper: { label: "tr.target.helper", cls: "" },
   not_deployed: { label: "tr.target.not_deployed", cls: "" },
   unknown: { label: "tr.target.unknown", cls: "" },
 };
 
-/** Original product or substitute target. The two never share a look. */
+/** Who picked a substitute. The one-click fill is not a person's choice. */
+const CHOSEN_BY: Record<string, MsgKey> = { user_chosen: "tr.chosen.user", machine: "tr.chosen.machine", catalogue_substitute: "tr.chosen.catalogue" };
+
+/** Original product, substitute, not deployed, or not recorded. The four never share a look. */
 export function TargetTag({ target }: { target?: TraceTarget | null }) {
   const kind = target?.kind && target.kind in TARGET ? target.kind : "unknown";
   return <span className={`tag ${TARGET[kind].cls}`} data-testid={`trace-target-${kind}`}>{t(TARGET[kind].label)}</span>;
 }
 
-/** One sentence that says what the target is, in the words of the plan. */
+/** The product behind the tag, in a few words. The tag already says which kind it is. */
 export function targetText(target?: TraceTarget | null): string {
-  const d = target?.deployed;
+  const d = [target?.deployed, target?.version].filter(Boolean).join(" ");
   switch (target?.kind) {
-    case "original": return d ? t("tr.target.original.text", { deployed: d }) : t("tr.target.original.bare");
-    case "substitute":
-      return target.original && d ? t("tr.target.substitute.text", { deployed: d, original: target.original })
-        : t("tr.target.substitute.bare", { deployed: d ?? "—" });
-    case "not_deployed": return target.reason ? t("tr.target.not_deployed.text", { reason: target.reason }) : t("tr.target.not_deployed.bare");
-    default: return t("tr.target.unknown.text");
+    case "original": case "helper": return d;
+    case "substitute": return target.original ? t("tr.target.replaces", { deployed: d || "—", original: target.original }) : d;
+    case "not_deployed": return target.reason ?? "";
+    default: return "";
   }
 }
+/** The tag and the product, kept together so the tag is never read alone. */
+export function TargetLine({ target }: { target?: TraceTarget | null }) {
+  const text = targetText(target);
+  return <><TargetTag target={target} />{text ? <> <span>{text}</span></> : null}</>;
+}
+/** Said once per dialog: a result on a substitute is not a result on the software it replaces. */
+export function SubstituteLimit({ target }: { target?: TraceTarget | null }) {
+  if (target?.kind !== "substitute") return null;
+  const chosen = target.chosen_by ? CHOSEN_BY[target.chosen_by] : undefined;
+  return (
+    <div className="muted" style={{ fontSize: 14 }}>
+      {target.original ? t("tr.target.limit", { original: target.original }) : t("tr.target.limit.bare")}
+      {chosen ? ` ${t(chosen)}` : ""}
+    </div>
+  );
+}
+export const sameTarget = (a?: TraceTarget | null, b?: TraceTarget | null) =>
+  !!a && !!b && a.kind === b.kind && a.deployed === b.deployed && a.original === b.original && a.version === b.version;
 
 /** The button that opens the trace. One click from any row. */
 export function TraceButton({ name, onClick }: { name: string; onClick: () => void }) {
@@ -46,10 +66,7 @@ export function TraceDialog({ title, status, onClose, children }: { title: React
     <dialog ref={ref} className="trace-dialog" aria-labelledby={id} data-testid="trace-dialog" onClose={onClose}
       onClick={(e) => { if (e.target === ref.current) ref.current?.close(); }}>
       <header>
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div className="muted" style={{ fontSize: 13 }}>{t("tr.title")}</div>
-          <h2 id={id}>{title}</h2>
-        </div>
+        <h2 id={id} style={{ flex: 1, minWidth: 0 }}>{title}</h2>
         {status}
         <button className="quiet icon" aria-label={t("tr.close")} onClick={() => ref.current?.close()}><X size={16} /></button>
       </header>
@@ -58,23 +75,17 @@ export function TraceDialog({ title, status, onClose, children }: { title: React
   );
 }
 
-export function TraceSection({ title, children }: { title: string; children: ReactNode }) {
-  return <section><h3>{title}</h3>{children}</section>;
+export function TraceSection({ title, note, children }: { title: string; note?: ReactNode; children: ReactNode }) {
+  return <section><h3>{title}</h3>{note && <div className="muted" style={{ fontSize: 13, marginBottom: 6 }}>{note}</div>}{children}</section>;
 }
 
-/** A target line: the tag and the sentence, kept together so the tag is never read alone. */
-export function TargetLine({ target }: { target?: TraceTarget | null }) {
-  return <><TargetTag target={target} /> <span>{targetText(target)}</span></>;
-}
-
-/** The source sentences behind a step, as written. `step` false: the row is not tied to an attack step. */
-export function TraceQuotes({ quotes, step = true }: { quotes: TraceQuote[]; step?: boolean }) {
-  if (!step) return <div className="muted">{t("tr.quote.noStep")}</div>;
+/** Source sentences as written. A cited quote with no record is named, so the reader knows which one is missing. */
+export function TraceQuotes({ quotes }: { quotes: TraceQuote[] }) {
   if (!quotes.length) return <div className="muted">{t("tr.quote.none")}</div>;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       {quotes.map((q) => {
-        if (!q.found) return <div key={q.id} className="status-FAIL">✗ {t("quote.notFound")}</div>;
+        if (!q.found) return <div key={q.id} className="status-FAIL">✗ {t("tr.quote.missing", { id: q.id })}</div>;
         const level = quoteLevel(q as Parameters<typeof quoteLevel>[0]);
         const m = level ? QUOTE_LEVEL[level] : undefined;
         const where = locatorText(q.locator);
@@ -90,15 +101,4 @@ export function TraceQuotes({ quotes, step = true }: { quotes: TraceQuote[]; ste
       })}
     </div>
   );
-}
-
-/** The quotes an action cites, read from the scenario. Same shape as the backend trace gives. */
-export function quotesOf(ir: ScenarioIR, actionId?: string): TraceQuote[] {
-  const action = actionId ? ir.actions.find((a) => a.id === actionId) : undefined;
-  const byId = new Map((ir.evidence ?? []).map((e) => [e.id, e]));
-  return (action?.evidence_refs ?? []).map((id) => {
-    const e = byId.get(id);
-    if (!e) return { id, found: false };
-    return { id, found: true, quote: e.quote, locator: e.locator as TraceQuote["locator"], quote_match: (e as TraceQuote).quote_match, quote_verified: e.quote_verified };
-  });
 }

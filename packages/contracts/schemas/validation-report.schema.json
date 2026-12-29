@@ -36,7 +36,7 @@
         "properties": {
           "id": { "type": "string" },
           "name": { "type": "string" },
-          "category": { "type": "string", "enum": ["service_up", "connectivity", "dependency_present", "behavior", "chain", "segmentation", "version"] },
+          "category": { "type": "string", "enum": ["service_up", "connectivity", "dependency_present", "behavior", "chain", "segmentation", "version", "os_identity"] },
           "status": { "$ref": "#/definitions/status" },
           "expected": { "type": "string" },
           "observed": { "type": "string" },
@@ -45,9 +45,19 @@
           "host_ref": { "type": "string", "description": "environment-plan host this check ran against (the target)" },
           "source_host_ref": { "type": "string", "description": "environment-plan host the probe ran from, if any" },
           "port": { "type": "integer", "description": "target port, if the check used one" },
-          "target": { "$ref": "#/definitions/target", "description": "what host_ref deployed when the check ran" }
+          "target": { "$ref": "#/definitions/target", "description": "what host_ref deployed when the check ran" },
+          "kind": { "type": "string", "description": "what the check is, so a reader can name it from host_ref, source_host_ref and port: service_up, os_identity, isolation_gate, dependency, version, connectivity, liveness, attack, path, segmentation, action" },
+          "action_refs": { "type": "array", "items": { "type": "string" }, "description": "every Scenario IR action that shares this check; present only when more than one. Then action_ref is absent." },
+          "service": { "type": "object", "description": "plan service on the port the check used", "properties": { "name": { "type": "string" }, "port": { "type": "integer" }, "protocol": { "type": "string" } } },
+          "supported_by": { "type": "array", "items": { "type": "string" }, "description": "ids of the checks an action roll-up rests on" }
         }
       }
+    },
+    "full_chain_capped": { "type": "boolean", "description": "true: module 8 alone would say PASS, but module 9's chain validation (required predecessors, hand-over, evidence) did not pass, so full_chain is PARTIAL." },
+    "steps": {
+      "type": "array",
+      "description": "Each action as it stood when this run was made: plan host, what it deployed, service, source quotes.",
+      "items": { "type": "object", "required": ["action_id"], "properties": { "action_id": { "type": "string" }, "name": { "type": "string" }, "host_ref": { "type": ["string", "null"] }, "target": { "$ref": "#/definitions/target" }, "service": { "type": ["object", "null"] }, "quotes": { "type": "array" }, "scenario_version": {} } }
     },
     "fidelity": {
       "type": "object",
@@ -79,7 +89,7 @@
       "description": "What a plan host deploys. A result on a substitute is never a result on the original product.",
       "required": ["kind"],
       "properties": {
-        "kind": { "type": "string", "enum": ["original", "substitute", "not_deployed", "unknown"] },
+        "kind": { "type": "string", "enum": ["original", "substitute", "helper", "not_deployed", "unknown"] },
         "deployed": { "type": "string", "description": "component the plan deploys on this host" },
         "original": { "type": "string", "description": "software the source names, when a substitute stands in for it" },
         "chosen_by": { "type": "string", "description": "who picked the substitute: user_chosen, machine or catalogue_substitute" },

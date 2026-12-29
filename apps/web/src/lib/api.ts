@@ -416,9 +416,9 @@ export const api = {
     report: (id: string) => req<any>(`/api/poc/${enc(id)}/report`),
     /** Per step: host, service, original or substitute target, source quotes, the selected run and its evidence list. */
     trace: (id: string) => req<ScenarioTrace>(`/api/poc/${enc(id)}/trace`),
-    /** Content of one evidence file of a step's selected run. The backend checks the file's hash first. */
-    traceEvidence: (id: string, actionId: string, index: number) =>
-      req<TraceEvidenceContent>(`/api/poc/${enc(id)}/trace/evidence?action_id=${enc(actionId)}&index=${index}`),
+    /** Content of one evidence file, for exactly the run and file hash the trace listed. 409 when a newer run replaced it. */
+    traceEvidence: (id: string, actionId: string, index: number, runId: string, sha256: string) =>
+      req<TraceEvidenceContent>(`/api/poc/${enc(id)}/trace/evidence?action_id=${enc(actionId)}&index=${index}&run_id=${enc(runId)}&sha256=${enc(sha256)}`),
     /** `format` is additive (CONTRACT has no field yet; a backend may ignore it). */
     export: (id: string, format?: string) =>
       post<{ bundle_path: string; manifest: ExportManifest }>(`/api/poc/${enc(id)}/export`, format ? { format } : {}),

@@ -158,6 +158,13 @@ def _build_item(action: dict[str, Any], ir: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def build_plan(scenario_id: str, ir: dict[str, Any]) -> dict[str, Any]:
+    """Compute a ValidationPlan from one IR. Pure: reads no store and writes nothing."""
+    actions = [a for a in ir.get("actions", []) or [] if isinstance(a, dict) and a.get("id")]
+    return {"scenario_id": scenario_id, "generated_at": _now(),
+            "items": [_build_item(a, ir) for a in actions]}
+
+
 def plan(scenario_id: str) -> dict[str, Any]:
     """Build and persist a ValidationPlan for a stored scenario. Real logic, no stub.
 
@@ -166,13 +173,7 @@ def plan(scenario_id: str) -> dict[str, Any]:
     ir = store.get(scenario_id)
     if not isinstance(ir, dict):
         raise KeyError(scenario_id)
-    actions = [a for a in ir.get("actions", []) or [] if isinstance(a, dict) and a.get("id")]
-    items = [_build_item(a, ir) for a in actions]
-    plan_obj = {
-        "scenario_id": scenario_id,
-        "generated_at": _now(),
-        "items": items,
-    }
+    plan_obj = build_plan(scenario_id, ir)
     # Persist for the GUI/other stages; import locally to avoid a hard import cycle at module load.
     from app.poc import store as poc_store
 
@@ -294,6 +295,7 @@ def execute(scenario_id: str, action_ids: list[str] | None = None) -> list[dict[
         proof = payloads.KNOWN_POC_PROOFS[proof_id]
         reqs[str(aid)] = ExecutionRequest(
             action_id=str(aid), scenario_id=scenario_id,
+            ir_service_ref=item.get("service_ref"),
             service_ref=_compose_service_ref(ir, item),
             target_host_ref=item.get("target_host_ref"),
             source_url=proof["source_url"], ref={}, sha256=proof["sha256"],
@@ -333,7 +335,7 @@ def chain(scenario_id: str) -> dict[str, Any]:  # m9-chain
 def report(scenario_id: str) -> dict[str, Any]:  # m9-chain
     ir = _load_ir(scenario_id)
     from app.poc import chain as chain_mod
-    plan_obj = plan(scenario_id)
+    plan_obj = build_plan(scenario_id, ir)  # a GET: one IR, nothing stored
     executions = _executions(scenario_id)
     chain_obj = chain_mod.validate_chain(scenario_id, ir, plan_obj, executions)
     validation_report = None

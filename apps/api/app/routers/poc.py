@@ -8,10 +8,11 @@ trace/evidence are additive read-only routes (docs/artex-gap-analysis.md, Round 
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from app.auth import require_user
 from app.iac.generator import PlanError
 from app.poc import service
 from app.poc.export import ExportError
@@ -86,10 +87,14 @@ def poc_report(scenario_id: str):
 
 
 @router.get("/{scenario_id}/trace")
-def poc_trace(scenario_id: str):
-    """Per action: host, service, original or substitute target, source quotes, run and evidence list."""
+def poc_trace(scenario_id: str, response: Response, _: dict = Depends(require_user("instructor"))):
+    """Per action: planned target, the selected run's own recorded target and quotes, evidence list.
+
+    Instructor only: it carries source quotes and run records. Read-only; never cached.
+    """
     from app.poc import trace
 
+    response.headers["Cache-Control"] = "no-store"
     try:
         return trace.build_trace(scenario_id)
     except KeyError:
@@ -97,16 +102,20 @@ def poc_trace(scenario_id: str):
 
 
 @router.get("/{scenario_id}/trace/evidence")
-def poc_trace_evidence(scenario_id: str, action_id: str, index: int):
-    """Content of one evidence file of the action's selected run (hash-checked; no caller path)."""
+def poc_trace_evidence(scenario_id: str, action_id: str, index: int, run_id: str, sha256: str,
+                       response: Response, _: dict = Depends(require_user("instructor"))):
+    """Content of one evidence file of the run and file hash named (hash-checked; no caller path)."""
     from app.poc import trace
 
+    response.headers["Cache-Control"] = "no-store"
     try:
-        return trace.read_evidence(scenario_id, action_id, index)
+        return trace.read_evidence(scenario_id, action_id, index, run_id, sha256)
     except KeyError:
         raise HTTPException(status_code=404, detail="no such evidence for this scenario")
+    except trace.EvidenceStale as exc:
+        raise HTTPException(status_code=409, detail={"code": "stale", "message": str(exc)})
     except trace.EvidenceUnavailable as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+        raise HTTPException(status_code=409, detail={"code": "unavailable", "message": str(exc)})
 
 
 @router.post("/{scenario_id}/export")

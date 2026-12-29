@@ -2,10 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import type { EnvHost, ScenarioIR, ValidationReport } from "@contracts";
 import { t } from "../i18n";
 
-/* An animated replay of the attack across the planned topology, driven entirely by the
- * validation report: each host takes the state its targeting actions earned (reproduced /
- * partial / failed / not-tested). It reuses the product's status tokens and the navy
- * topology look, so it reads as part of the app rather than a bolt-on. */
+/* A replay of the validation result across the planned topology. Each host takes the state its
+ * targeting actions earned in the report (reproduced / partial / failed / not-tested); a host no
+ * action targets is "not tested". Lines are the plan's declared connections, never a guess from
+ * where a node sits. It plays once: nothing here loops, and nothing here is evidence. The
+ * evidence is in each check's trace. */
 
 type State = "reproduced" | "partial" | "failed" | "not_tested";
 const STATE_VAR: Record<State, string> = {
@@ -25,7 +26,7 @@ function deployed(h: EnvHost): boolean {
 }
 
 function buildModel(ir: ScenarioIR, report: ValidationReport) {
-  const plan = (ir as { environment_plan?: { hosts?: EnvHost[] } }).environment_plan;
+  const plan = (ir as { environment_plan?: { hosts?: EnvHost[]; connections?: { from_host: string; to_host: string }[] } }).environment_plan;
   const hosts = plan?.hosts ?? [];
   if (hosts.length === 0) return null;
   const actions = ir.actions ?? [];
@@ -42,7 +43,7 @@ function buildModel(ir: ScenarioIR, report: ValidationReport) {
     const mine = actions.filter((a) => (a as { target_host_ref?: string }).target_host_ref === hid)
       .map((a) => bucket(a.id)).filter(Boolean) as State[];
     for (const s of RANK) if (mine.includes(s)) return s;
-    return deployed(hosts.find((h) => h.id === hid) as EnvHost) ? "partial" : "not_tested";
+    return "not_tested";
   };
 
   const attackers = hosts.filter(isAttacker);
@@ -63,12 +64,17 @@ function buildModel(ir: ScenarioIR, report: ValidationReport) {
   const nodes = [...place(attackers.length ? attackers : [{ id: "attacker", role: "attacker", networks: [] }], 0, true),
     ...place(targets, 1, false), ...place(dormant, 2, false)];
   const primary = nodes.find((n) => n.col === 1 && n.vuln) ?? nodes.find((n) => n.col === 1)!;
-  const atk = nodes.find((n) => n.attacker)!;
-  const edges = [
-    { from: atk, to: primary, dashed: false },
-    ...nodes.filter((n) => n.col === 2).map((n) => ({ from: primary, to: n, dashed: true })),
-  ];
-  return { nodes, edges, atk, primary, W };
+  // Only connections the plan declares, between hosts that are drawn. Dashed: the far end is not deployed.
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const seen = new Set<string>();
+  const edges = (plan?.connections ?? []).flatMap((c) => {
+    const from = byId.get(c.from_host), to = byId.get(c.to_host);
+    const key = `${c.from_host}>${c.to_host}`;
+    if (!from || !to || seen.has(key)) return [];
+    seen.add(key);
+    return [{ from, to, dashed: to.col === 2 || from.col === 2 }];
+  });
+  return { nodes, edges, primary, W };
 }
 
 const PHASES = ["rp.ar.p.recon", "rp.ar.p.exploit", "rp.ar.p.result", "rp.ar.p.pivot", "rp.ar.p.untested"];
@@ -82,18 +88,16 @@ export function AttackReplay({ ir, report }: { ir: ScenarioIR; report: Validatio
     if (!model) return;
     const prefersReduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     if (prefersReduce) { setPhase(4); return; }
-    const steps = [300, 1300, 600, 1600, 1400, 2200];
+    const steps = [300, 1300, 600, 1600, 1400];
     const timers: number[] = [];
     let acc = 0;
+    // Plays once and stops on the last phase. "Replay" starts it again by hand.
     [0, 1, 2, 3, 4].forEach((p, i) => { acc += steps[i]; timers.push(window.setTimeout(() => setPhase(p), acc)); });
-    acc += steps[5];
-    timers.push(window.setTimeout(() => setRun((r) => r + 1), acc)); // loop
     return () => timers.forEach(clearTimeout);
   }, [model, run]);
 
   if (!model) return null;
   const { nodes, edges, primary, W } = model;
-  const primaryBadge = report.checks?.find((c) => c.category === "behavior" && c.status === "PASS");
 
   return (
     <div className="card ar">
@@ -114,11 +118,9 @@ export function AttackReplay({ ir, report }: { ir: ScenarioIR; report: Validatio
             return <line key={i} className={`ar-edge ${e.dashed ? "dash" : ""} ${active ? "on" : ""}`}
               x1={e.from.x} y1={e.from.y} x2={e.to.x} y2={e.to.y} />;
           })}
-          {/* packets */}
-          {phase >= 1 && phase < 3 && <circle className="ar-packet run" r="6"
-            cx={model.atk.x} cy={model.atk.y} style={{ ["--dx" as string]: `${primary.x - model.atk.x}px`, ["--dy" as string]: `${primary.y - model.atk.y}px` }} />}
-          {phase >= 3 && edges.filter((e) => e.dashed).map((e, i) => (
-            <circle key={i} className="ar-packet idle run" r="5" cx={e.from.x} cy={e.from.y}
+          {/* packets: one pass along each declared connection */}
+          {phase >= 1 && edges.filter((e) => (e.dashed ? phase >= 3 : phase < 3)).map((e, i) => (
+            <circle key={`${phase >= 3}-${i}`} className={`ar-packet run ${e.dashed ? "idle" : ""}`} r={e.dashed ? 5 : 6} cx={e.from.x} cy={e.from.y}
               style={{ ["--dx" as string]: `${e.to.x - e.from.x}px`, ["--dy" as string]: `${e.to.y - e.from.y}px` }} />
           ))}
           {/* nodes */}
@@ -137,13 +139,6 @@ export function AttackReplay({ ir, report }: { ir: ScenarioIR; report: Validatio
               </g>
             );
           })}
-          {/* evidence badge on the primary target */}
-          {phase >= 2 && primaryBadge && (
-            <g className="ar-badge" transform={`translate(${primary.x},${primary.y + 34})`}>
-              <rect x="-96" y="-13" width="192" height="24" rx="12" />
-              <text x="0" y="3" textAnchor="middle">✓ {t("rp.ar.verified")}</text>
-            </g>
-          )}
         </svg>
         <div className="ar-cap"><span className="ar-cap-dot" />{t(PHASES[phase] as Parameters<typeof t>[0])}</div>
       </div>

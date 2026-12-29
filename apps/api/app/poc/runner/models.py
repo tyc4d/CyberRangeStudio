@@ -23,6 +23,8 @@ class ExecutionRequest:
     proof_id: str | None = None
     job_id: str | None = None
     required_predecessors: tuple[str, ...] = ()
+    # Scenario IR service the plan chose for this action (service_ref above is the deployed plan host).
+    ir_service_ref: str | None = None
 
 
 @dataclass(frozen=True)

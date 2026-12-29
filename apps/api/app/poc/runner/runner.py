@@ -22,6 +22,7 @@ from .adapters import get_adapter
 from .guard import TargetBlocked, assert_target_owned
 from .models import AdapterInput, ExecutionRequest
 from .payloads import KNOWN_POC_PROOFS, verifies_effect
+from app.traceability import step_snapshot
 
 _MAX_TIMEOUT = 300
 _SECRET_RE = re.compile(r"(?i)(authorization\s*[:=]\s*|password\s*[:=]\s*|token\s*[:=]\s*)([^\s,;]+)")
@@ -74,6 +75,13 @@ def _run_context(request: ExecutionRequest, run_id: str,
         context["job_id"] = request.job_id
     if isinstance(ir, dict):
         context["scenario_sha256"] = scenario_digest(ir)
+        try:
+            # What this attempt is aimed at, taken from the same IR that is hashed above. It is
+            # written into the hashed log so a later plan edit cannot relabel this run.
+            context["snapshot"] = step_snapshot(ir, request.scenario_id, request.action_id,
+                                                request.service_ref, request.ir_service_ref)
+        except Exception:
+            pass
     deployment_id = (ownership or {}).get("deployment_record_id")
     if type(deployment_id) is int and deployment_id > 0:
         context["deployment_record_id"] = deployment_id
@@ -82,9 +90,13 @@ def _run_context(request: ExecutionRequest, run_id: str,
 
 def _record_result(request: ExecutionRequest, result: ExecutionResult, context: dict[str, Any],
                    ownership: dict[str, Any] | None, output: str,
-                   cleanup_note: str | None = None) -> ExecutionResult:
+                   cleanup_note: str | None = None, blocked_by: str | None = None,
+                   unmet: list[str] | None = None) -> ExecutionResult:
     """Hash the completed attempt and bind its effects before adding the log's own hash."""
+    context = dict(context)
+    snapshot = context.pop("snapshot", None)
     log = {"action_id": result.action_id, "status": result.status,
+           "snapshot": snapshot, "blocked_by": blocked_by, "unmet_predecessors": unmet,
            "started_at": result.started_at, "ended_at": result.ended_at,
            "payload_sha256": result.payload_sha256, "proof_id": request.proof_id,
            "context": context, "ownership": ownership,
@@ -303,7 +315,8 @@ class SandboxRunner:
             output = "BLOCKED: ownership/isolation not verified; payload was not executed."
             result = ExecutionResult(request.action_id, poc, "BLOCKED", stages, logs_path, confidence,
                                      False, payload_hash, started, _now(), failure_reason=reason)
-            return _record_result(request, result, _run_context(request, run_id, None), None, output)
+            return _record_result(request, result, _run_context(request, run_id, None), None, output,
+                                  blocked_by="ownership")
 
         context = _run_context(request, run_id, ownership)
         stages.started = True
@@ -409,7 +422,8 @@ def _blocked_predecessor_result(request: ExecutionRequest, unmet: list[str]) -> 
         failure_reason=reason,
     )
     return _record_result(request, result, _run_context(request, run_id, None), None,
-                          "BLOCKED: required predecessors were not verified in this execution job.")
+                          "BLOCKED: required predecessors were not verified in this execution job.",
+                          blocked_by="predecessor", unmet=list(unmet))
 
 
 def run_job(scenario_id: str, requests: list[ExecutionRequest], timeout_s: float | None = None) -> list[dict[str, Any]]:

@@ -1,14 +1,25 @@
-"""Traceability joins only; synthetic artifacts, no payload, network or deployment is exercised."""
+"""Traceability joins and access; synthetic artifacts only. No payload, network or deployment is exercised."""
 from __future__ import annotations
 
+import copy
+import json
 import unittest
 from unittest.mock import patch
 
-from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
-from app.poc import trace
+from app import store_auth
+from app.poc import service, trace
+from app.poc import store as poc_store
+from app.poc.chain.evidence import execution_log
 from app.poc.chain.test_chain import ArtifactFixture
-from app.traceability import target_descriptor, targets_by_host
+from app.poc.runner import runner as poc_runner
+from app.poc.runner.models import ExecutionRequest
+from app.traceability import (
+    plan_host_id, plan_targets, resolve_service, step_snapshot, target_descriptor, targets_by_host,
+)
+
+JOB_A, JOB_B = "a" * 32, "b" * 32
 
 
 class TargetDescriptorTests(unittest.TestCase):
@@ -36,35 +47,73 @@ class TargetDescriptorTests(unittest.TestCase):
         self.assertEqual((targets["db"]["kind"], targets["db"]["version"]), ("original", "16"))
         self.assertEqual(targets["dc"], {"kind": "not_deployed", "reason": "no image"})
         self.assertEqual(targets["odd"], {"kind": "unknown"})
+        # The attacker client is a lab tool: not a substitute for anything, and not "not recorded".
+        helper = {"host_id": "atk", "component": "demo-client", "component_mode": "substitute",
+                  "substitute": False, "deployable": True}
+        self.assertEqual(target_descriptor(helper)["kind"], "helper")
         self.assertEqual(target_descriptor(None), {"kind": "unknown"})
 
+    def test_a_vm_guest_the_report_cannot_deploy_is_not_called_the_original_product(self):
+        plan = {"hosts": [{"id": "guest", "role": "server", "runtime": "vm", "networks": ["int"],
+                           "substitute_for": "QA"}],
+                "networks": [{"id": "int", "internal": True}]}
+        self.assertEqual(plan_targets({"environment_plan": plan}, "qa")["guest"], {"kind": "unknown"})
 
-class TraceTests(ArtifactFixture):
+    def test_host_and_service_are_resolved_only_when_unique(self):
+        ir = {"hosts": [{"id": "Web-01"}],
+              "services": [{"id": "svc-web", "name": "nginx", "host_ref": "Web-01"},
+                           {"id": "svc-off", "name": "disabled", "host_ref": "Web-01", "cve": ["QA"],
+                            "lab_enabled": False}],
+              "environment_plan": {"hosts": [{"id": "web_01"}, {"id": "db"}]}}
+        # The planner folds "Web-01" to "web_01"; the trace follows the same folding.
+        self.assertEqual(plan_host_id(ir, "Web-01"), "web_01")
+        self.assertIsNone(plan_host_id(ir, "mail"))
+        # A service the lab does not run is never offered, even when it carries the CVE.
+        self.assertEqual(resolve_service(ir, {"target_host_ref": "Web-01"})["id"], "svc-web")
+        self.assertEqual(resolve_service(ir, {"target_host_ref": "Web-01"}, "svc-off")["id"], "svc-web")
+        # No host: no service and no target, never the first one in the list.
+        self.assertIsNone(resolve_service(ir, {}))
+        snapshot = step_snapshot({**ir, "actions": [{"id": "a1"}]}, "qa", "a1")
+        self.assertEqual((snapshot["host_ref"], snapshot["target"], snapshot["service"]),
+                         (None, {"kind": "unknown"}, None))
+        # Two fitting services and no plan choice: none is picked.
+        ir["services"].append({"id": "svc-2", "name": "other", "host_ref": "Web-01"})
+        self.assertIsNone(resolve_service(ir, {"target_host_ref": "Web-01"}))
+
+
+def _plan(web: dict) -> dict:
+    return {"hosts": [{"id": "web", "role": "web", "networks": ["internal"],
+                       "services": [{"name": "http", "port": 8080, "protocol": "tcp"}], **web},
+                      {"id": "db", "role": "database", "image_hint": "oss-postgres", "component_mode": "real",
+                       "services": [{"name": "postgres", "port": 5432, "protocol": "tcp"}],
+                       "networks": ["internal"]}],
+            "networks": [{"id": "internal", "internal": True}]}
+
+
+ORIGINAL = {"image_hint": "oss-nginx", "component_mode": "real",
+            "services": [{"name": "http", "port": 80, "protocol": "tcp"}]}
+SUBSTITUTE = {"image_hint": "demo-api", "component_mode": "substitute", "substitute_for": "Apache Struts",
+              "substitute_basis": "user_chosen"}
+
+
+class TraceFixture(ArtifactFixture):
     def setUp(self):
         super().setUp()
         self.ir.update({
+            "ir_version": 3,
             "actions": [
                 {"id": "a1", "name": "Exploit the web application", "attack_technique": "T1190",
                  "target_host_ref": "web", "evidence_refs": ["ev1", "gone"]},
                 {"id": "a2", "name": "Read the database", "target_host_ref": "db"},
             ],
-            "evidence": [{"id": "ev1", "quote": "The actor exploited the web application.",
-                          "locator": {"kind": "paragraph", "ref": "3"}, "quote_match": "exact"}],
+            "evidence": [{"id": "ev1", "quote": "QA-A", "locator": {"kind": "paragraph", "ref": "3"},
+                          "quote_match": "exact"}],
             "hosts": [{"id": "web", "role": "web server"}, {"id": "db", "role": "database"}],
             "services": [{"id": "svc-web", "host_ref": "web", "name": "Apache Struts", "version": "2.3.31",
                           "cve": ["CVE-2017-5638"]}],
-            "environment_plan": {
-                "hosts": [
-                    {"id": "web", "role": "web", "image_hint": "demo-api", "component_mode": "substitute",
-                     "substitute_for": "Apache Struts", "substitute_basis": "user_chosen",
-                     "services": [{"name": "http", "port": 8080, "protocol": "tcp"}], "networks": ["internal"]},
-                    {"id": "db", "role": "database", "image_hint": "oss-postgres", "component_mode": "real",
-                     "services": [{"name": "postgres", "port": 5432, "protocol": "tcp"}],
-                     "networks": ["internal"]},
-                ],
-                "networks": [{"id": "internal", "internal": True}],
-            },
+            "environment_plan": _plan(SUBSTITUTE),
         })
+        self.irs = {"s1": self.ir}
         self.plan = {"scenario_id": "s1", "generated_at": "2026-11-16T00:00:00Z", "items": [
             {"action_id": "a1", "strategy": "poc_exec", "poc_required": True, "required_predecessors": [],
              "preconditions": [], "expected_evidence": "echoed marker", "target_host_ref": "web",
@@ -72,128 +121,302 @@ class TraceTests(ArtifactFixture):
             {"action_id": "a2", "strategy": "poc_exec", "poc_required": True, "required_predecessors": ["a1"],
              "preconditions": [], "expected_evidence": "row read", "target_host_ref": "db"},
         ]}
-        self.runs: list[dict] = []
-        self.report = None
+        self.rows: dict[str, list[dict]] = {"s1": []}
         for target, options in (
-            ("app.poc.service.plan", {"side_effect": lambda sid: self.plan}),
-            ("app.poc.store.get_runs", {"side_effect": lambda sid: self.runs}),
-            ("app.validator.runner.get_latest_report", {"side_effect": lambda sid: self.report}),
+            ("app.store.get", {"side_effect": lambda sid: self.irs.get(sid)}),
+            ("app.poc.service.build_plan", {"side_effect": lambda sid, ir: {**self.plan, "scenario_id": sid}}),
+            ("app.poc.store.get_runs", {"side_effect": lambda sid: self.rows.get(sid, [])}),
+            ("app.store_auth._DB", {"new": self.root / "auth.db"}),
         ):
             mock = patch(target, **options)
             mock.start()
             self.addCleanup(mock.stop)
 
+    def job(self, job_id=JOB_A):
+        poc_store.create_job(job_id, "s1", "execute")
+        return job_id
+
+    def run_in(self, job_id, action_id="a1", status="PASS", snapshot=True, **kw):
+        """A sealed synthetic run. Its log carries the target snapshot the real runner writes."""
+        run = self.run_result(action_id, status, job=job_id, **kw)
+        if snapshot:
+            self.logs[id(run)]["snapshot"] = step_snapshot(self.ir, "s1", action_id, "web", "svc-web")
+            self.seal(run)
+        self.rows["s1"].append(run)
+        return run
+
     def step(self, action_id="a1"):
         return next(s for s in trace.build_trace("s1")["steps"] if s["action_id"] == action_id)
 
-    def test_step_is_joined_to_host_service_quote_and_target(self):
+    def read(self, poc, index=0, action_id="a1", scenario="s1"):
+        return trace.read_evidence(scenario, action_id, index, poc["run_id"], poc["evidence"][index]["sha256"])
+
+
+class TraceTests(TraceFixture):
+    def test_planned_target_is_the_plan_and_a_step_with_no_run_claims_no_test(self):
         step = self.step()
         self.assertEqual(step["host"], {"id": "web", "role": "web server"})
-        self.assertEqual(step["service"], {"id": "svc-web", "name": "Apache Struts", "version": "2.3.31",
-                                           "cve": ["CVE-2017-5638"]})
-        self.assertEqual((step["target"]["kind"], step["target"]["original"], step["target"]["deployed"]),
-                         ("substitute", "Apache Struts", "demo-api"))
-        self.assertEqual(step["quotes"][0]["quote"], "The actor exploited the web application.")
-        self.assertEqual(step["quotes"][0]["locator"], {"kind": "paragraph", "ref": "3"})
-        # A cited quote that has no record is reported as missing, not dropped.
-        self.assertEqual(step["quotes"][1], {"id": "gone", "found": False})
-        self.assertEqual(self.step("a2")["target"]["kind"], "original")
-
-    def test_a_step_with_no_run_claims_no_test(self):
-        step = self.step()
+        planned = step["planned"]
+        self.assertEqual((planned["host_ref"], planned["target"]["kind"], planned["target"]["original"]),
+                         ("web", "substitute", "Apache Struts"))
+        self.assertEqual(planned["service"], {"id": "svc-web", "name": "Apache Struts", "version": "2.3.31",
+                                              "cve": ["CVE-2017-5638"]})
+        self.assertEqual(planned["quotes"][0]["quote"], "QA-A")
+        self.assertEqual(planned["quotes"][1], {"id": "gone", "found": False})
+        self.assertEqual(self.step("a2")["planned"]["target"]["kind"], "original")
         self.assertIsNone(step["poc"])
         with self.assertRaises(KeyError):
-            trace.read_evidence("s1", "a1", 0)
+            trace.read_evidence("s1", "a1", 0, "0" * 32, "0" * 64)
 
-    def test_run_shows_the_verified_status_the_real_target_and_readable_evidence(self):
-        self.runs = [self.run_result("a1")]
+    def test_run_shows_its_own_record_and_only_verified_evidence_is_marked(self):
+        self.run_in(self.job())
         poc = self.step()["poc"]
-        self.assertEqual((poc["status"], poc["reported_status"], poc["tested"]), ("PASS", "PASS", True))
-        self.assertTrue(poc["log_verified"] and poc["ownership_verified"])
-        # The run's target comes from its hashed log, and keeps the substitute mark.
-        self.assertEqual(poc["ran_against"]["host_ref"], "web")
-        self.assertEqual(poc["ran_against"]["target"]["kind"], "substitute")
+        self.assertEqual((poc["state"], poc["status"], poc["reported_status"], poc["tested"], poc["ownership"]),
+                         ("run", "PASS", "PASS", True, "verified"))
+        self.assertEqual((poc["job_id"], poc["scenario_changed"]), (JOB_A, False))
+        self.assertEqual((poc["recorded"]["host_ref"], poc["recorded"]["target"]["kind"]), ("web", "substitute"))
         effect, log = poc["evidence"]
-        self.assertEqual((effect["kind"], effect["readable"], effect["proves_effect"]),
-                         ("exploit_effect", True, True))
-        self.assertEqual((log["kind"], log["readable"], log["proves_effect"]), ("log", True, False))
-        shown = trace.read_evidence("s1", "a1", effect["index"])
-        self.assertEqual(shown["text"], self.proof["expected_marker"])
-        self.assertFalse(shown["truncated"])
-        # The log entry shows the target's output, not the runner's internal record.
-        self.assertEqual(trace.read_evidence("s1", "a1", log["index"])["text"], self.proof["expected_marker"])
-        self.assertNotIn("path", effect)
+        self.assertEqual((effect["kind"], effect["readable"], effect["verified"]), ("exploit_effect", True, "effect"))
+        self.assertEqual((log["kind"], log["readable"], log["verified"]), ("log", True, None))
+        shown = self.read(poc, 0)
+        self.assertEqual((shown["text"], shown["content"], shown["run_id"], shown["job_id"]),
+                         (self.proof["expected_marker"], "file", poc["run_id"], JOB_A))
+        # The log entry is an excerpt (the target's output); the hash is the whole file's.
+        excerpt = self.read(poc, 1)
+        self.assertEqual((excerpt["content"], excerpt["text"]), ("output_excerpt", self.proof["expected_marker"]))
+        self.assertNotIn("path", json.dumps(poc))
+
+    def test_old_run_keeps_its_own_target_and_quotes_when_the_plan_changes(self):
+        """Review 02: editing the plan must not relabel a run that was made before the edit."""
+        self.ir["environment_plan"] = _plan(ORIGINAL)
+        self.run_in(self.job())
+        before = self.step()
+        self.assertEqual(before["poc"]["recorded"]["target"]["kind"], "original")
+        self.assertEqual(before["poc"]["status"], "PASS")
+        # The scenario is edited after the run: a substitute now, and another quote.
+        self.ir["environment_plan"] = _plan(SUBSTITUTE)
+        self.ir["evidence"][0]["quote"] = "QA-B"
+        after = self.step()
+        self.assertTrue(after["poc"]["scenario_changed"])
+        self.assertNotEqual(after["poc"]["status"], "PASS")
+        # The run still says what it was aimed at then; today's plan is shown apart, as the plan.
+        self.assertEqual(after["poc"]["recorded"]["target"]["kind"], "original")
+        self.assertEqual(after["poc"]["recorded"]["quotes"][0]["quote"], "QA-A")
+        self.assertEqual(after["planned"]["target"]["kind"], "substitute")
+        self.assertEqual(after["planned"]["quotes"][0]["quote"], "QA-B")
+
+    def test_run_without_a_snapshot_is_not_filled_in_from_the_plan(self):
+        self.run_in(self.job(), snapshot=False)
+        self.assertIsNone(self.step()["poc"]["recorded"])
+
+    def test_evidence_of_another_run_is_refused(self):
+        """Review 03: the dialog holds batch A; batch B must not be served under A's label."""
+        self.run_in(self.job(JOB_A))
+        seen = self.step()["poc"]
+        self.assertEqual(self.read(seen)["run_id"], seen["run_id"])
+        # A second batch replaces the selected run. Same URL shape, different run.
+        self.run_in(self.job(JOB_B))
+        with self.assertRaises(trace.EvidenceStale):
+            self.read(seen)
+        now = self.step()["poc"]
+        self.assertEqual((now["job_id"], self.read(now)["run_id"]), (JOB_B, now["run_id"]))
+        self.assertNotEqual(now["run_id"], seen["run_id"])
+        with self.assertRaises(trace.EvidenceStale):
+            trace.read_evidence("s1", "a1", 0, now["run_id"], "f" * 64)
+
+    def test_a_row_of_another_scenario_is_never_used(self):
+        """Review 04a: a misplaced row cannot be read through a scenario that has no run."""
+        run = self.run_in(self.job())
+        seen = self.step()["poc"]
+        self.irs["s2"] = {"id": "s2", "actions": [{"id": "a1", "name": "other"}], "relations": []}
+        self.rows["s2"] = [run]
+        other = trace.build_trace("s2")["steps"][0]["poc"]
+        self.assertEqual(other["state"], "unverifiable")
+        with self.assertRaises(KeyError):
+            self.read(seen, scenario="s2")
+
+    def test_an_extra_log_file_is_not_this_runs_evidence(self):
+        """Review 04b."""
+        old = self.run_in(self.job(JOB_A))
+        run = self.run_in(self.job(JOB_B))
+        run["evidence"].append(old["evidence"][1])
+        poc = self.step()["poc"]
+        self.assertEqual([e["readable"] for e in poc["evidence"]], [True, True, False])
+        with self.assertRaises(trace.EvidenceUnavailable):
+            self.read(poc, 2)
+
+    def test_redaction_must_hold_in_the_result_and_in_the_sealed_log(self):
+        """Review 04c."""
+        run = self.run_in(self.job())
+        run["evidence"][0]["redacted"] = False
+        self.seal(run)                         # sealed as NOT redacted
+        run["evidence"][0]["redacted"] = True  # the result row alone is flipped afterwards
+        poc = self.step()["poc"]
+        self.assertFalse(poc["evidence"][0]["readable"])
+        with self.assertRaises(trace.EvidenceUnavailable):
+            self.read(poc, 0)
+
+    def test_a_changed_file_is_unverifiable_not_untested(self):
+        """Review 04d: with a stored job, a tampered run must not read as 'no run'."""
+        run = self.run_in(self.job())
+        (self.root / run["evidence"][0]["path"]).write_bytes(b"changed after the run")
+        poc = self.step()["poc"]
+        self.assertEqual((poc["state"], poc["status"]), ("unverifiable", "NOT_TESTED"))
+        self.assertNotIn("evidence", poc)
+        with self.assertRaises(KeyError):
+            trace.read_evidence("s1", "a1", 0, "0" * 32, run["evidence"][0]["sha256"])
+        # An unreadable row of an older job is history, once a newer job has its own verified row.
+        self.run_in(self.job(JOB_B), start=30)
+        self.assertEqual(self.step()["poc"]["state"], "run")
+
+    def test_a_readable_file_is_not_proof(self):
+        """Review 05: a valid hash on a file without the marker verifies nothing."""
+        run = self.run_in(self.job())
+        directory = (self.root / run["logs_path"]).parent.relative_to(self.root)
+        run["evidence"][0] = self.artifact(directory, "effect.txt", b"QA-B")
+        self.seal(run)
+        poc = self.step()["poc"]
+        self.assertNotEqual(poc["status"], "PASS")
+        self.assertEqual((poc["evidence"][0]["readable"], poc["evidence"][0]["verified"]), (True, None))
+
+    def test_ownership_checked_is_not_delivered(self):
+        """Review 06: a blocked run with a verified owner did not test anything."""
+        run = self.run_in(self.job(), status="BLOCKED")
+        run["stages"] = dict.fromkeys(run["stages"], False)
+        self.seal(run)
+        poc = self.step()["poc"]
+        self.assertEqual((poc["ownership"], poc["tested"], poc["status"]), ("verified", False, "BLOCKED"))
+
+    def test_unmet_predecessor_is_not_an_ownership_failure(self):
+        """Review 16: the real runner record for a gated step says which gate stopped it."""
+        request = ExecutionRequest(action_id="a2", scenario_id="s1", service_ref="db", source_url="local://qa",
+                                   ref={}, sha256="0" * 64, exec_method="http_seq", payload="x",
+                                   expected_marker="m", job_id=self.job(), required_predecessors=("a1",))
+        result = poc_runner._result_dict(poc_runner._blocked_predecessor_result(request, ["a1"]))
+        log = execution_log(result)
+        self.assertEqual((log["blocked_by"], log["unmet_predecessors"]), ("predecessor", ["a1"]))
+        # The runner wrote the target as it stood in the scenario it hashed.
+        self.assertEqual((log["snapshot"]["host_ref"], log["snapshot"]["target"]["kind"]), ("db", "original"))
+        self.assertNotIn("snapshot", log["context"])
+        self.rows["s1"].append(result)
+        poc = self.step("a2")["poc"]
+        self.assertEqual((poc["ownership"], poc["blocked_by"], poc["unmet_predecessors"], poc["tested"]),
+                         ("not_checked", "predecessor", ["a1"], False))
 
     def test_trace_never_upgrades_a_status(self):
         # a2 passed by itself, but its required predecessor did not run: the chain blocks it.
-        self.runs = [self.run_result("a2")]
+        self.run_in(self.job(), "a2")
         poc = self.step("a2")["poc"]
         self.assertEqual((poc["reported_status"], poc["status"]), ("PASS", "BLOCKED"))
 
-    def test_changed_or_unbound_evidence_is_not_shown(self):
-        run = self.run_result("a1")
-        self.runs = [run]
-        (self.root / run["evidence"][0]["path"]).write_bytes(b"changed after the run")
-        poc = self.step()["poc"]
-        self.assertFalse(poc["log_verified"])
-        self.assertTrue(all(not item["readable"] and not item["proves_effect"] for item in poc["evidence"]))
-        self.assertNotEqual(poc["status"], "PASS")
-        with self.assertRaises(trace.EvidenceUnavailable):
-            trace.read_evidence("s1", "a1", 0)
+    def test_two_attempts_for_one_action_choose_none(self):
+        job = self.job()
+        self.run_in(job)
+        self.run_in(job)
+        self.assertEqual(self.step()["poc"], {"state": "ambiguous", "status": "BLOCKED"})
 
     def test_evidence_is_found_by_position_only(self):
-        self.runs = [self.run_result("a1")]
+        self.run_in(self.job())
+        poc = self.step()["poc"]
         for index in (-1, 2, 99):
             with self.assertRaises(KeyError):
-                trace.read_evidence("s1", "a1", index)
+                trace.read_evidence("s1", "a1", index, poc["run_id"], "0" * 64)
         with self.assertRaises(KeyError):
-            trace.read_evidence("s1", "../../etc/passwd", 0)
+            trace.read_evidence("s1", "../../etc/passwd", 0, poc["run_id"], "0" * 64)
         with self.assertRaises(KeyError):
-            trace.read_evidence("unknown", "a1", 0)
+            trace.read_evidence("unknown", "a1", 0, poc["run_id"], "0" * 64)
 
-    def test_unredacted_evidence_is_not_served(self):
-        run = self.run_result("a1")
-        run["evidence"][0]["redacted"] = False
-        self.seal(run)
-        self.runs = [run]
-        self.assertFalse(self.step()["poc"]["evidence"][0]["readable"])
-        with self.assertRaises(trace.EvidenceUnavailable):
-            trace.read_evidence("s1", "a1", 0)
 
-    def test_two_attempts_for_one_action_choose_none(self):
-        self.runs = [self.run_result("a1"), self.run_result("a1")]
-        poc = self.step()["poc"]
-        self.assertEqual((poc["ambiguous"], poc["tested"], poc["status"], poc["evidence"]),
-                         (True, False, "BLOCKED", []))
-        with self.assertRaises(KeyError):
-            trace.read_evidence("s1", "a1", 0)
+class ReadOnlyTests(TraceFixture):
+    def snapshot_db(self):
+        poc_store.init()
+        db = poc_store._conn()
+        try:
+            tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+            return {t: [tuple(r) for r in db.execute(f"SELECT * FROM {t}")] for t in tables}  # noqa: S608
+        finally:
+            db.close()
 
-    def test_module8_checks_follow_their_action(self):
-        self.report = {"run_at": "2026-11-16T00:00:00Z", "checks": [
-            {"id": "action-a1", "name": "x", "category": "chain", "status": "PARTIAL", "action_ref": "a1",
-             "host_ref": "web", "target": {"kind": "substitute"}},
-            {"id": "service-up-db", "name": "y", "category": "service_up", "status": "PASS"}]}
-        built = trace.build_trace("s1")
-        self.assertEqual([c["id"] for c in built["steps"][0]["checks"]], ["action-a1"])
-        self.assertEqual(built["steps"][1]["checks"], [])
-        self.assertEqual(built["validation_run_at"], "2026-11-16T00:00:00Z")
+    def test_get_reads_do_not_write(self):
+        """Review 11: no plan row appears, and no stored row or timestamp changes."""
+        self.run_in(self.job())
+        before = self.snapshot_db()
+        self.assertIsNone(poc_store.get_plan("s1"))
+        with patch("app.validator.runner.get_latest_report", return_value=None):
+            for _ in range(2):
+                poc = self.step()["poc"]
+                self.read(poc)
+                service.report("s1")
+        self.assertIsNone(poc_store.get_plan("s1"))
+        self.assertEqual(self.snapshot_db(), before)
 
-    def test_routes_map_errors(self):
-        from app.routers import poc as router
+    def test_plan_is_computed_from_the_one_ir_it_is_given(self):
+        ir = copy.deepcopy(self.ir)
+        self.addCleanup(patch.stopall)
+        patch.stopall()  # the real build_plan, with a store that must not be read
+        with patch("app.store.get", side_effect=AssertionError("build_plan must not read the store")), \
+                patch("app.poc.store.save_plan", side_effect=AssertionError("build_plan must not save")):
+            built = service.build_plan("s1", ir)
+        self.assertEqual([item["action_id"] for item in built["items"]], ["a1", "a2"])
 
-        with self.assertRaises(HTTPException) as missing:
-            router.poc_trace("unknown")
-        self.assertEqual(missing.exception.status_code, 404)
-        with self.assertRaises(HTTPException) as none:
-            router.poc_trace_evidence("s1", "a1", 0)
-        self.assertEqual(none.exception.status_code, 404)
-        run = self.run_result("a1")
-        self.runs = [run]
-        self.assertEqual(router.poc_trace_evidence("s1", "a1", 0)["kind"], "exploit_effect")
-        (self.root / run["evidence"][0]["path"]).unlink()
-        with self.assertRaises(HTTPException) as changed:
-            router.poc_trace_evidence("s1", "a1", 0)
-        self.assertEqual(changed.exception.status_code, 409)
+
+class AccessTests(TraceFixture):
+    def setUp(self):
+        super().setUp()
+        from app.main import app
+
+        self.client = TestClient(app)
+        store_auth.create_user("teach", "teach-pass", "instructor")
+        self.student_id = store_auth.create_user("alice", "alice-pass", "student")["id"]
+        self.run_in(self.job())
+        self.poc = self.step()["poc"]
+        self.trace_url = "/api/poc/s1/trace"
+        self.evidence_url = (f"/api/poc/s1/trace/evidence?action_id=a1&index=0&run_id={self.poc['run_id']}"
+                             f"&sha256={self.poc['evidence'][0]['sha256']}")
+
+    def login(self, username, password):
+        r = self.client.post("/api/auth/login", json={"username": username, "password": password})
+        self.assertEqual(r.status_code, 200, r.text)
+        return {"Authorization": f"Bearer {r.json()['token']}"}
+
+    def test_anonymous_callers_are_refused(self):
+        """Review 01."""
+        for url in (self.trace_url, self.evidence_url):
+            self.assertEqual(self.client.get(url).status_code, 401, url)
+            self.assertEqual(self.client.get(url, headers={"Authorization": "Bearer nope"}).status_code, 401, url)
+
+    def test_students_are_refused_assigned_or_not(self):
+        headers = self.login("alice", "alice-pass")
+        for url in (self.trace_url, self.evidence_url):
+            self.assertEqual(self.client.get(url, headers=headers).status_code, 403, url)
+        with patch("app.store.get", side_effect=lambda sid: self.irs.get(sid)):
+            store_auth.assign(self.student_id, "s1")
+        for url in (self.trace_url, self.evidence_url):
+            response = self.client.get(url, headers=headers)
+            self.assertEqual(response.status_code, 403, url)
+            self.assertNotIn("QA-A", response.text)
+            self.assertNotIn(self.proof["expected_marker"], response.text)
+
+    def test_instructor_reads_and_the_response_is_not_cached(self):
+        headers = self.login("teach", "teach-pass")
+        traced = self.client.get(self.trace_url, headers=headers)
+        self.assertEqual((traced.status_code, traced.headers["cache-control"]), (200, "no-store"))
+        self.assertEqual(traced.json()["steps"][0]["poc"]["run_id"], self.poc["run_id"])
+        shown = self.client.get(self.evidence_url, headers=headers)
+        self.assertEqual((shown.status_code, shown.headers["cache-control"]), (200, "no-store"))
+        self.assertEqual(shown.json()["text"], self.proof["expected_marker"])
+        self.assertEqual(self.client.get("/api/poc/unknown/trace", headers=headers).status_code, 404)
+
+    def test_stale_and_unavailable_evidence_are_distinct_conflicts(self):
+        headers = self.login("teach", "teach-pass")
+        self.run_in(self.job(JOB_B))
+        stale = self.client.get(self.evidence_url, headers=headers)
+        self.assertEqual((stale.status_code, stale.json()["detail"]["code"]), (409, "stale"))
+        now = self.step()["poc"]
+        (self.root / self.rows["s1"][-1]["evidence"][0]["path"]).unlink()
+        gone = self.client.get(f"/api/poc/s1/trace/evidence?action_id=a1&index=1&run_id={now['run_id']}"
+                               f"&sha256={now['evidence'][1]['sha256']}", headers=headers)
+        self.assertEqual(gone.status_code, 404)  # the run is no longer verifiable, so nothing is selected
 
 
 if __name__ == "__main__":

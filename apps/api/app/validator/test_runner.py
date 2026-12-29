@@ -1,6 +1,7 @@
 """Offline checks for level aggregation, action fidelity, and segmentation evidence."""
 from __future__ import annotations
 
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -118,6 +119,126 @@ class ValidationRunnerTests(unittest.TestCase):
         self.assertEqual(by_id["connectivity-1"]["target"]["kind"], "substitute")
         self.assertEqual(by_id["service-up-db"]["target"]["kind"], "original")
         self.assertEqual(by_id["service-up-db"]["target"]["deployed"], "oss-postgres")
+
+    def _fake_probe_report(self, actions, relations=(), reason="a1", chain_passes=False, web=None):
+        """Module 8 with one FAKE attack probe that always passes. It checks the roll-up only;
+        nothing is attacked and a PASS here is not a real test result."""
+        temporary = tempfile.TemporaryDirectory(prefix="cr-validator-unit-")
+        self.addCleanup(temporary.cleanup)
+        ir = copy.deepcopy(IR)
+        plan = ir["environment_plan"]
+        plan.pop("verify_blocked")
+        plan["hosts"][1].update(web or {"image_hint": "vuln-struts2-s2-045", "component_mode": "real"})
+        plan["connections"] = [
+            {"from_host": "attacker", "to_host": "web", "port": 8080, "protocol": "tcp", "reason": reason},
+            {"from_host": "web", "to_host": "db", "port": 5432, "protocol": "tcp", "reason": "data"},
+        ]
+        ir.update(actions=actions, relations=list(relations),
+                  evidence=[{"id": "q1", "quote": "QA-A", "locator": {"kind": "paragraph", "ref": "1"}}])
+        with patch.object(config, "DATA_DIR", Path(temporary.name)), \
+                patch.object(runner.store, "get", return_value=ir), \
+                patch.object(runner, "get_generated", return_value={}), \
+                patch.object(runner.manager, "compose_ps_result", return_value=_compose_ps_result()), \
+                patch.object(runner.manager, "vulnerable_hosts", return_value=[]), \
+                patch.object(runner.manager, "probe_in_service",
+                             return_value={"returncode": 0, "stdout": "CONNECTED", "stderr": ""}), \
+                patch.object(runner.manager, "exec_in_service", return_value={
+                    "returncode": 0, "stdout": "python-runtime-ok accepting connections 16.16", "stderr": ""}), \
+                patch.object(runner, "_attack_isolation_ok", return_value=(True, "QA fake")), \
+                patch.object(runner, "_ATTACK_PROBES",
+                             {"vuln-struts2-s2-045": lambda *a: ("PASS", "QA", "fake observation", True)}), \
+                patch.object(runner, "_ATTACK_PROBE_TECHNIQUE", {"vuln-struts2-s2-045": "T1190"}), \
+                patch.object(runner, "_module9_chain_passes", return_value=chain_passes) as module9:
+            report = runner.run("runner-test")
+        return report, {check["id"]: check for check in report["checks"]}, module9
+
+    def test_one_probe_never_makes_the_whole_chain_pass(self):
+        """Review 07: module 8 alone cannot say the chain passed; module 9's rules decide."""
+        one = [{"id": "a1", "name": "QA-one", "target_host_ref": "web", "attack_technique": "T1190"}]
+        report, checks, module9 = self._fake_probe_report(one)
+        # The single check is reported as that check, and the step it reproduces.
+        self.assertEqual((checks["attack-1"]["status"], checks["action-a1"]["status"]), ("PASS", "PASS"))
+        self.assertEqual(report["fidelity"]["reproduced"], ["a1"])
+        # The whole chain is not passed: no predecessor, hand-over or run evidence rule said so.
+        self.assertEqual((report["levels"]["full_chain"], report["full_chain_capped"]), ("PARTIAL", True))
+        module9.assert_called_once()
+        # Only when the existing chain validation passes may the level be PASS.
+        allowed, _, _ = self._fake_probe_report(one, chain_passes=True)
+        self.assertEqual((allowed["levels"]["full_chain"], allowed["full_chain_capped"]), ("PASS", False))
+
+    def test_the_real_chain_rules_refuse_a_chain_without_runs(self):
+        ir = {"id": "runner-test", "actions": [{"id": "a1"}], "relations": []}
+        with patch("app.poc.store.get_runs", return_value=[]), \
+                patch("app.poc.chain.validation.latest_execute_job", return_value=None):
+            self.assertFalse(runner._module9_chain_passes("runner-test", ir))
+        with patch("app.poc.store.get_runs", side_effect=OSError("unreadable")):
+            self.assertFalse(runner._module9_chain_passes("runner-test", ir))
+
+    def test_one_probe_does_not_reproduce_two_steps(self):
+        """Review 07/08: two steps match one probe; it cannot tell them apart."""
+        two = [{"id": "a1", "name": "QA-one", "target_host_ref": "web", "attack_technique": "T1190"},
+               {"id": "a2", "name": "QA-two", "target_host_ref": "web", "attack_technique": "T1190"}]
+        report, checks, _ = self._fake_probe_report(
+            two, [{"id": "r1", "kind": "dependency", "from_action": "a1", "to_action": "a2"}], reason="a1 a2")
+        self.assertEqual(report["fidelity"]["reproduced"], [])
+        self.assertEqual((checks["action-a1"]["status"], checks["action-a2"]["status"]),
+                         ("NOT_TESTED", "NOT_TESTED"))
+        # The shared check names both steps and picks neither.
+        self.assertEqual(checks["attack-1"]["action_refs"], ["a1", "a2"])
+        self.assertNotIn("action_ref", checks["attack-1"])
+        self.assertNotIn("action_ref", checks["connectivity-1"])
+        self.assertNotEqual(report["levels"]["full_chain"], "PASS")
+
+    def test_a_probe_points_at_the_step_it_matches_not_the_first_listed(self):
+        """Review 08."""
+        mixed = [{"id": "a1", "name": "scan", "target_host_ref": "web", "attack_technique": "T1046",
+                  "evidence_refs": ["q1"]},
+                 {"id": "a2", "name": "exploit", "target_host_ref": "web", "attack_technique": "T1190"}]
+        report, checks, _ = self._fake_probe_report(mixed, reason="a1 a2")
+        self.assertEqual(checks["attack-1"]["action_ref"], "a2")
+        self.assertEqual((checks["action-a1"]["status"], checks["action-a2"]["status"]), ("NOT_TESTED", "PASS"))
+        self.assertEqual(checks["action-a2"]["supported_by"], ["connectivity-1", "attack-1"])
+        self.assertIn("攻擊探針", checks["chain-1"]["expected"])
+        # A single candidate whose technique openly differs from the probe is not a match.
+        conflict, conflict_checks, _ = self._fake_probe_report(mixed[:1])
+        self.assertEqual(conflict["fidelity"]["reproduced"], [])
+        self.assertNotIn("action_ref", conflict_checks["attack-1"])
+
+    def test_probe_source_and_substitute_wording_follow_what_ran(self):
+        """Review 13."""
+        actions = [{"id": "a1", "name": "QA-one", "target_host_ref": "web"},
+                   {"id": "a2", "name": "QA-two", "target_host_ref": "db"}]
+        _, checks, _ = self._fake_probe_report(
+            actions, reason="a1", web={"image_hint": "demo-api", "component_mode": "substitute"})
+        # pg_isready runs inside the database host, not from the web host.
+        self.assertEqual(checks["service-liveness-2"]["source_host_ref"], "db")
+        self.assertEqual(checks["connectivity-2"]["source_host_ref"], "web")
+        # No probe fits the real database: that is "no probe", not "substitute".
+        self.assertEqual(checks["attack-2"]["target"]["kind"], "original")
+        self.assertIn("無適用探針", checks["attack-2"]["name"])
+        self.assertNotIn("substitute", checks["attack-2"]["observed"])
+        self.assertIn("教學替代", checks["attack-1"]["name"])
+
+    def test_a_step_finds_its_plan_host_through_the_planners_id_folding(self):
+        """Review 12: the IR says "Web", the plan host is "web"."""
+        actions = [{"id": "a1", "name": "QA-one", "target_host_ref": "Web", "attack_technique": "T1190"}]
+        report, checks, _ = self._fake_probe_report(actions)
+        self.assertEqual((checks["action-a1"]["host_ref"], checks["action-a1"]["status"]), ("web", "PASS"))
+        self.assertTrue(runner._host_ref_eq("Web-01", "web_01"))
+        self.assertFalse(runner._host_ref_eq("web", "db"))
+
+    def test_report_keeps_each_step_as_it_stood_and_names_checks_by_kind(self):
+        """Review 10/14: the report carries its own quotes, service and check kind."""
+        actions = [{"id": "a1", "name": "QA-one", "target_host_ref": "web", "attack_technique": "T1190",
+                    "evidence_refs": ["q1"]}]
+        report, checks, _ = self._fake_probe_report(actions)
+        step = report["steps"][0]
+        self.assertEqual((step["action_id"], step["host_ref"], step["target"]["kind"]), ("a1", "web", "original"))
+        self.assertEqual(step["quotes"][0]["quote"], "QA-A")
+        self.assertEqual(checks["connectivity-1"]["service"], {"name": "http", "port": 8080, "protocol": "tcp"})
+        self.assertEqual([checks[i]["kind"] for i in ("service-up-web", "connectivity-1", "attack-1", "chain-1",
+                                                      "service-liveness-2", "action-a1")],
+                         ["service_up", "connectivity", "attack", "path", "liveness", "action"])
 
     def test_blocked_probe_passes_only_when_the_tcp_path_is_unreachable(self):
         blocked_report = self._run_report()

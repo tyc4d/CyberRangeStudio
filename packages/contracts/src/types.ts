@@ -262,7 +262,8 @@ export interface Quality {
 
 /** What a plan host deploys. A result on a substitute is never a result on the original product. */
 export interface TraceTarget {
-  kind: "original" | "substitute" | "not_deployed" | "unknown";
+  /** helper: a lab tool host (the attacker client); it stands in for nothing. */
+  kind: "original" | "substitute" | "helper" | "not_deployed" | "unknown";
   /** Component the plan deploys on the host. */
   deployed?: string;
   /** Software the source names, when a substitute stands in for it. */
@@ -277,7 +278,7 @@ export interface TraceTarget {
 export interface ValidationCheck {
   id: string;
   name: string;
-  category: "service_up" | "connectivity" | "dependency_present" | "behavior" | "chain" | "version" | "segmentation";
+  category: "service_up" | "connectivity" | "dependency_present" | "behavior" | "chain" | "version" | "segmentation" | "os_identity";
   status: CheckStatus;
   expected?: string;
   observed?: string;
@@ -290,6 +291,14 @@ export interface ValidationCheck {
   port?: number;
   /** What host_ref deployed when the check ran. */
   target?: TraceTarget;
+  /** What the check is, so the UI can name it from host_ref, source_host_ref and port. */
+  kind?: string;
+  /** Every step that shares this check; present only when more than one. Then action_ref is absent. */
+  action_refs?: string[];
+  /** Plan service on the port the check used. */
+  service?: { name: string; port: number; protocol: string };
+  /** Ids of the checks an action roll-up rests on. */
+  supported_by?: string[];
 }
 
 export interface ValidationReport {
@@ -297,6 +306,12 @@ export interface ValidationReport {
   deployment_id?: string;
   run_at?: string;
   levels: { env_build: CheckStatus; behavior_repro: CheckStatus; full_chain: CheckStatus };
+  /** true: module 8 alone would say PASS, but the PoC chain validation did not pass. */
+  full_chain_capped?: boolean;
+  /** Each step as it stood when this run was made. Absent in older reports. */
+  steps?: ({ action_id: string; name?: string } & Partial<StepSnapshot>)[];
+  deployed_host_ids?: string[];
+  not_deployed?: { host_id?: string; role?: string; reason?: string }[];
   checks: ValidationCheck[];
   fidelity?: {
     reproduced?: string[];
@@ -472,7 +487,7 @@ export interface ExportManifest {
   contains_secrets: false;
 }
 
-// --- Traceability (GET /api/poc/{id}/trace). Read-only join; it decides no verdict. ---
+// --- Traceability (GET /api/poc/{id}/trace). Instructor only, read-only; it decides no verdict. ---
 export interface TraceQuote {
   id: string;
   /** false: the step cites this id but the scenario has no such quote. */
@@ -480,69 +495,87 @@ export interface TraceQuote {
   quote?: string;
   locator?: { kind?: string; ref?: string };
   quote_match?: "exact" | "strong" | "partial" | "none";
+  match_level?: string;
   quote_verified?: boolean;
+}
+/** What one step is (or was) aimed at: plan host, what that host deploys, scenario service, source quotes. */
+export interface StepSnapshot {
+  host_ref: string | null;
+  target: TraceTarget;
+  service: { id: string; name: string; version?: string; cve?: string[] } | null;
+  quotes: TraceQuote[];
+  scenario_version?: number | string;
 }
 export interface TraceEvidenceItem {
   index: number;
   kind: PocEvidenceKind;
-  /** The file is bound to this run and its bytes match the recorded hash. */
+  /** The run's own log binds the file and its bytes match the recorded hash. */
   readable: boolean;
-  proves_effect: boolean;
+  /** What the existing rules verified with this file. A readable file alone proves nothing. */
+  verified: "effect" | "handover" | null;
   sha256?: string;
-  note?: string;
 }
 export interface TracePoc {
-  /** true only when the payload reached the target in the selected run. */
-  tested: boolean;
-  /** More than one attempt, or an unreadable log: no run is chosen. */
-  ambiguous: boolean;
+  /** run: one run is selected. ambiguous: more than one attempt. unverifiable: a stored row cannot be checked. */
+  state: "run" | "ambiguous" | "unverifiable";
   /** Status after the chain's evidence checks for the current job. */
   status: PocCheckStatus;
   /** Status the runner wrote at the time. */
   reported_status?: PocCheckStatus;
-  log_verified?: boolean;
-  ownership_verified?: boolean;
+  run_id?: string;
+  job_id?: string;
+  /** verified / failed / not_checked (a predecessor stopped the step first) / unknown (not recorded). */
+  ownership?: "verified" | "failed" | "not_checked" | "unknown";
+  /** true only when the payload reached the target. */
+  tested?: boolean;
   stages?: ExecutionResult["stages"];
+  /** The scenario was edited after this run. */
+  scenario_changed?: boolean;
+  /** As written into the run's own hashed log. null: the run has no such record. */
+  recorded?: StepSnapshot | null;
+  blocked_by?: "ownership" | "predecessor";
+  unmet_predecessors?: string[];
   started_at?: string;
   ended_at?: string;
   failure_reason?: string;
   exit_code?: number;
   poc_source?: string;
-  /** The host the run's hashed log names, and what that host deploys. */
-  ran_against?: { host_ref: string; target: TraceTarget };
-  evidence: TraceEvidenceItem[];
+  evidence?: TraceEvidenceItem[];
 }
 export interface StepTrace {
   action_id: string;
   name: string;
   technique?: string;
-  host: { id: string; role?: string } | null;
-  service: { id: string; name: string; version?: string; cve?: string[] } | null;
-  /** What the current plan deploys for this step's host. */
-  target: TraceTarget;
-  quotes: TraceQuote[];
+  host?: { id: string; role?: string };
+  /** The current plan: what a run of this step would be aimed at. Not a test record. */
+  planned: StepSnapshot;
   strategy?: PocStrategy;
-  expected_evidence: string;
   not_executable_reason?: string;
   required_predecessors: string[];
-  /** null: the current job holds no run for this step. */
+  /** null: the current job holds nothing for this step. */
   poc: TracePoc | null;
-  /** Module 8 checks that name this step. */
-  checks: ValidationCheck[];
 }
 export interface ScenarioTrace {
   scenario_id: string;
   generated_at: string;
+  scenario_version?: number | string;
   job?: { id: string; state: string };
-  validation_run_at?: string;
   steps: StepTrace[];
 }
 export interface TraceEvidenceContent {
+  scenario_id: string;
   action_id: string;
+  run_id: string;
+  job_id: string;
   index: number;
   kind: PocEvidenceKind;
+  /** Hash and size of the whole file. */
   sha256?: string;
   size: number;
+  /** file: the text is the file. output_excerpt: the text is the target's output taken from the run log. */
+  content: "file" | "output_excerpt";
+  reason?: string;
+  cleanup?: string;
   truncated: boolean;
   text: string;
 }

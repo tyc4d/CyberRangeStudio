@@ -29,21 +29,25 @@ with the three rounds of the brief, so that each round changes only what is miss
 | Substitute vs original, per step | Only per host, in a different card from the result. A PASS on a substitute and a PASS on the original product looked the same in the check table and in the PoC result. | Missing where the result is read. |
 | Redundancy | PoC page: "five metrics, never merged" said three times (section text, notice, backend summary); result card repeated internal paths and hashes. Report page: substitutes listed twice (card from the plan, table from the report). | Removed in Round 1 where touched. |
 
-Round 1 adds (this commit):
+Round 1 adds (state after the review fixes in `docs/artex-round1-fixes.md`):
 
-- `app/traceability.py`: one function that says what a plan host deploys: `original`, `substitute`,
-  `not_deployed` or `unknown`. Module 8 and module 9 both use it.
-- Module 8: each check records `host_ref`, `source_host_ref`, `port` and the `target` as deployed when the
-  check ran. Additive fields; old reports stay valid and show "not recorded".
-- Module 9: `GET /api/poc/{id}/trace` (read-only join of plan, IR, current job runs, verified status,
-  hashed log, module 8 checks) and `GET /api/poc/{id}/trace/evidence` (content of one evidence file of the
-  selected run; hash-checked, found by action and index, never by a path from the client).
-  The frozen `poc-validation` shapes are not changed.
+- `app/traceability.py`: one place that says what a plan host deploys (`original`, `substitute`,
+  `not_deployed`, `unknown`) and what a step is aimed at (plan host, service, source quotes). A host or
+  service is named only when the plan gives one clear answer.
+- Module 8: each check records `kind`, `host_ref`, `source_host_ref`, `port`, `service` and the `target` as
+  deployed when the check ran. The report records each step as it stood (`steps`). Additive fields; old
+  reports stay valid and show "not recorded". `full_chain` is PASS only when module 9's chain validation
+  passes.
+- PoC runner: each hashed run log records the step's target, service and quotes at run time, and which gate
+  stopped a blocked step.
+- Module 9: `GET /api/poc/{id}/trace` and `GET /api/poc/{id}/trace/evidence`. Instructor only, read-only,
+  not cached. The trace shows the current plan and the run's own record apart. Evidence is served for the
+  run id and file hash the caller names, by action and position, never by a path. The frozen
+  `poc-validation` shapes are not changed.
 - Web: one trace dialog, opened with one click from the PoC plan row, the PoC result, the chain row and each
-  Report check. It shows host, service, substitute or original, source quotes, what was tested, what
-  happened and the evidence content. A target tag is also in the rows.
+  Report check.
 
-Not changed in Round 1: verdict rules, chain rules, guards, the canvases.
+Not changed in Round 1: module 9 verdict and chain rules, guards, the Topology, Flow and Placement canvases.
 
 ## Round 2 — Graphs (not started)
 
@@ -57,8 +61,8 @@ Not changed in Round 1: verdict rules, chain rules, guards, the canvases.
 | Network segments | Topology draws networks; AttackReplay draws two fixed zones | AttackReplay does not show real segments. |
 | Allowed and blocked connections | `connections` drawn in Topology; `verify_blocked` not drawn | Blocked paths missing. |
 | Deployment state | Deploy page only | Not on the graph. |
-| Nothing loops | AttackReplay restarts its animation without end | Breaks the brief's rule. Fix in Round 2. |
-| Honest edges | AttackReplay draws attacker → first vulnerable host and that host → every dormant host. These are not plan connections. | Edges must come from the plan and the report only. |
+| Nothing loops | Fixed in Round 1: AttackReplay plays once | Keep this rule in the new canvases. |
+| Honest edges | Fixed in Round 1: AttackReplay draws the plan's connections only | Blocked paths and tested paths still need their own look. |
 
 ## Round 3 — Step provenance and waiting (not started)
 
@@ -72,24 +76,6 @@ Not changed in Round 1: verdict rules, chain rules, guards, the canvases.
 
 ## Notes for the Lead
 
-- The contracts file `validation-report.schema.json` gets four optional check fields. `poc-validation`
-  stays frozen. The trace shape is in `packages/contracts/src/types.ts` (`StepTrace`).
-- Removed from the Report page: the "Substitutes used" table inside the fidelity card. The substitute card
-  above it shows the same hosts, and each check now shows the target recorded at run time.
-
-## Round 1 — verification record
-
-- New unit tests: `apps/api/app/poc/test_trace.py` (target kinds stay distinct; a step with no run claims no
-  test; the trace never upgrades a status; changed, unbound or unredacted evidence is not served; evidence is
-  found by position only; two attempts choose none) and one test in `apps/api/app/validator/test_runner.py`
-  (every check records host, probing host, port and the target as deployed). All fixtures are synthetic. No
-  payload ran and nothing was deployed.
-- Browser check without a server: the built app in headless Chromium, every request answered from the built
-  files or from payloads that the real backend code produced from the test fixtures. PoC page and Report
-  page, zh-TW and en, at 1280, 390 and 360 px. Checked: the substitute and original marks in the rows, one
-  click opens the dialog, the dialog shows the source quote, the tested target and the evidence content,
-  Escape closes it, no horizontal overflow, no page error.
-- Not done: no run against a live API, a deployment or Proxmox (the task forbids servers). The Playwright
-  end-to-end suite was not run for the same reason.
-- Known limit, not new: module 8 writes check names and some expected text in Chinese, so the English Report
-  page and its trace dialog show those sentences in Chinese.
+- `validation-report.schema.json` gets optional fields only. `poc-validation` stays frozen. Trace types are in
+  `packages/contracts/src/types.ts`.
+- What changed after the Codex review, the tests, and the verification record: `docs/artex-round1-fixes.md`.

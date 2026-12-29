@@ -1,9 +1,11 @@
-"""Traceability: join each validation / PoC step to its host, service, source quote and evidence.
+"""Traceability: join each PoC step to its host, service, source quote and evidence.
 
-Read-only. It decides no verdict: the status is the one ``validate_chain`` gives for the
-current job, the target of a run is the one in that run's hash-verified log, and evidence
-is served only from the selected run after its bytes match the recorded hash. A step with
-no run says so; nothing is filled in from the plan to look like a test.
+Strictly read-only: it loads one IR, computes the plan from it and stores nothing. It
+decides no verdict. The status is the one ``validate_chain`` gives for the current job.
+What a run was aimed at comes from the snapshot in that run's own hash-verified log, never
+from today's plan; a run without a snapshot says so. Evidence is served only from the
+selected run, only when the run's log binds it, and only for the run and file hash the
+caller names. "Not run", "cannot be verified" and "more than one attempt" stay apart.
 """
 from __future__ import annotations
 
@@ -11,16 +13,23 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app import store
-from app.poc.chain.evidence import _PROOF_KINDS, artifact_bytes, execution_log
+from app.poc.chain.evidence import (
+    _PROOF_KINDS, artifact_bytes, evidence_is_bound, execution_log, registered_verifier,
+    scenario_digest,
+)
 from app.poc.chain.validation import _select_runs, latest_execute_job, validate_chain
-from app.traceability import plan_targets
+from app.traceability import step_snapshot
 
 MAX_EVIDENCE_CHARS = 64 * 1024
 _STAGES = ("started", "delivered", "responded", "vuln_behavior", "state_change", "action_complete")
 
 
 class EvidenceUnavailable(Exception):
-    """The evidence exists in a result but cannot be shown (changed, missing or not bound)."""
+    """The evidence is in a result but cannot be shown (changed, missing or not bound)."""
+
+
+class EvidenceStale(Exception):
+    """The caller asked for a run or file that is no longer the selected one."""
 
 
 def _load(scenario_id: str) -> dict[str, Any]:
@@ -30,150 +39,160 @@ def _load(scenario_id: str) -> dict[str, Any]:
     return ir
 
 
-def _host(ir: dict[str, Any], host_ref: str | None) -> dict[str, Any] | None:
-    if not host_ref:
+class _Selection:
+    """The current job's run per action, read once from one IR."""
+
+    def __init__(self, scenario_id: str, ir: dict[str, Any]):
+        from app.poc import service
+        from app.poc import store as poc_store
+
+        self.scenario_id, self.ir = scenario_id, ir
+        self.plan = service.build_plan(scenario_id, ir)
+        executions = [r for r in poc_store.get_runs(scenario_id) if isinstance(r, dict) and r.get("action_id")]
+        self.job = latest_execute_job(scenario_id)
+        self.chain = validate_chain(scenario_id, ir, self.plan, executions, execution_job=self.job)
+        selected, ambiguous = _select_runs(executions, job=self.job)
+        self.ambiguous = {str(a) for a in ambiguous}
+        self.runs: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        refused: set[str] = set()
+        for action_id, run in selected.items():
+            log = execution_log(run)
+            # A stored row is used only when its own hashed log names this scenario and this action.
+            if (log and log["context"].get("scenario_id") == scenario_id and log.get("action_id") == action_id
+                    and (self.job is None or log["context"].get("job_id") == self.job["id"])):
+                self.runs[str(action_id)] = (run, log)
+            else:
+                refused.add(str(action_id))
+        # A row whose log cannot be read is not "no run": something was stored, and it cannot be
+        # verified. Rows are kept in the order they were stored, so an unreadable row counts for
+        # the current job unless a later row verifiably belongs to another job (then it is history).
+        pending: list[str] = []
+        for run in executions:
+            log = execution_log(run)
+            if log is None:
+                pending.append(str(run["action_id"]))
+            elif self.job is not None and log["context"].get("job_id") != self.job["id"]:
+                pending.clear()
+        refused.update(pending)
+        self.unverifiable = refused - set(self.runs) - self.ambiguous
+        self.statuses = {str(p.get("action_id")): str(p.get("status")) for p in self.chain.get("per_action", [])}
+        self.handovers = {t.get("evidence_ref") for t in self.chain.get("transfers", [])
+                          if t.get("verified") is True and t.get("evidence_ref")}
+
+    def readable(self, run: dict[str, Any], log: dict[str, Any], item: Any) -> bytes | None:
+        """Bytes of one evidence item, or None unless the run's own log binds it."""
+        if not isinstance(item, dict) or item.get("redacted") is not True:
+            return None
+        if item.get("kind") == "log":
+            # Only the run's own log. Another log file attached to the result is not this run's.
+            if item.get("path") != run.get("logs_path"):
+                return None
+        else:
+            logged = [e for e in log.get("evidence", []) if isinstance(e, dict)
+                      and all(e.get(k) == item.get(k) for k in ("kind", "path", "sha256"))]
+            # Both the result and the sealed log must say the file is redacted.
+            if len(logged) != 1 or logged[0].get("redacted") is not True or not evidence_is_bound(item, log):
+                return None
+        return artifact_bytes(item)
+
+    def verified(self, action_id: str, run: dict[str, Any], log: dict[str, Any], item: dict[str, Any],
+                 content: bytes | None) -> str | None:
+        """What the existing rules verified with this file: 'effect', 'handover' or nothing.
+
+        A readable file of an effect kind proves nothing by itself.
+        """
+        if content is None:
+            return None
+        if item.get("path") in self.handovers:
+            return "handover"
+        proof = registered_verifier(run, log)
+        marker = proof.get("expected_marker") if proof else None
+        if (self.statuses.get(action_id) == "PASS" and item.get("kind") in _PROOF_KINDS
+                and isinstance(marker, str) and marker and marker.encode("utf-8") in content):
+            return "effect"
         return None
-    for source in (ir.get("hosts") or [], (ir.get("environment_plan") or {}).get("hosts") or []):
-        for host in source:
-            if isinstance(host, dict) and host.get("id") == host_ref:
-                out = {"id": str(host_ref)}
-                if host.get("role"):
-                    out["role"] = str(host["role"])
-                return out
-    return {"id": str(host_ref)}
 
 
-def _service(ir: dict[str, Any], service_ref: str | None) -> dict[str, Any] | None:
-    if not service_ref:
+def _ownership(run: dict[str, Any], log: dict[str, Any]) -> str:
+    if run.get("target_ownership_verified") is True:
+        return "verified"
+    return {"ownership": "failed", "predecessor": "not_checked"}.get(log.get("blocked_by"), "unknown")
+
+
+def _poc(sel: _Selection, action_id: str) -> dict[str, Any] | None:
+    """The selected run of one action. None only when nothing was stored for it in this job."""
+    status = sel.statuses.get(action_id, "NOT_TESTED")
+    if action_id in sel.ambiguous:
+        return {"state": "ambiguous", "status": status}
+    if action_id in sel.unverifiable:
+        return {"state": "unverifiable", "status": status}
+    if action_id not in sel.runs:
         return None
-    for service in ir.get("services") or []:
-        if isinstance(service, dict) and service.get("id") == service_ref:
-            out: dict[str, Any] = {"id": str(service_ref), "name": str(service.get("name") or service_ref)}
-            if service.get("version"):
-                out["version"] = str(service["version"])
-            cves = [str(c) for c in (service.get("cve") or []) if c]
-            if cves:
-                out["cve"] = cves
-            return out
-    return {"id": str(service_ref), "name": str(service_ref)}
-
-
-def _quotes(ir: dict[str, Any], action: dict[str, Any]) -> list[dict[str, Any]]:
-    """The source quotes the action cites, as written. A ref with no record is reported as missing."""
-    by_id = {str(e.get("id")): e for e in (ir.get("evidence") or []) if isinstance(e, dict) and e.get("id")}
-    quotes: list[dict[str, Any]] = []
-    for ref in action.get("evidence_refs") or []:
-        record = by_id.get(str(ref))
-        if record is None:
-            quotes.append({"id": str(ref), "found": False})
-            continue
-        quote: dict[str, Any] = {"id": str(ref), "found": True, "quote": str(record.get("quote") or "")}
-        for key in ("locator", "quote_match", "quote_verified"):
-            if record.get(key) is not None:
-                quote[key] = record[key]
-        quotes.append(quote)
-    return quotes
-
-
-def _evidence_items(run: dict[str, Any], bound: bool) -> list[dict[str, Any]]:
-    items = []
-    for index, evidence in enumerate(run.get("evidence") or []):
-        if not isinstance(evidence, dict):
-            continue
-        kind = evidence.get("kind")
-        readable = bound and evidence.get("redacted") is True and artifact_bytes(evidence) is not None
-        item: dict[str, Any] = {"index": index, "kind": kind, "readable": readable,
-                                "proves_effect": readable and kind in _PROOF_KINDS}
-        if isinstance(evidence.get("sha256"), str):
-            item["sha256"] = evidence["sha256"]
-        if evidence.get("note"):
-            item["note"] = str(evidence["note"])
-        items.append(item)
-    return items
-
-
-def _poc(run: dict[str, Any] | None, ambiguous: bool, status: str,
-         targets: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
-    """What one selected run did. None when this job holds no run for the action."""
-    if ambiguous:
-        # More than one attempt, or an attempt whose log cannot be read: none is chosen.
-        return {"tested": False, "ambiguous": True, "status": status, "evidence": []}
-    if run is None:
-        return None
-    log = execution_log(run)
+    run, log = sel.runs[action_id]
     stages = run.get("stages") if isinstance(run.get("stages"), dict) else {}
+    context = log["context"]
     out: dict[str, Any] = {
-        "tested": stages.get("delivered") is True,
-        "ambiguous": False,
+        "state": "run",
         "status": status,
         "reported_status": run.get("status"),
-        "log_verified": log is not None,
-        "ownership_verified": run.get("target_ownership_verified") is True,
+        "run_id": context["run_id"],
+        "job_id": context["job_id"],
+        # Three separate facts: ownership was checked, the payload reached the target, the step passed.
+        "ownership": _ownership(run, log),
+        "tested": stages.get("delivered") is True,
         "stages": {key: stages.get(key) is True for key in _STAGES},
-        "evidence": _evidence_items(run, log is not None),
+        # The scenario this run was made on is not the scenario as it is now.
+        "scenario_changed": context.get("scenario_sha256") != scenario_digest(sel.ir),
+        # As written into the run's hashed log. None: the run predates this record.
+        "recorded": log.get("snapshot") if isinstance(log.get("snapshot"), dict) else None,
+        "evidence": [],
     }
     for key in ("started_at", "ended_at", "failure_reason", "exit_code"):
         if run.get(key) is not None:
             out[key] = run[key]
+    if log.get("blocked_by"):
+        out["blocked_by"] = log["blocked_by"]
+    if log.get("unmet_predecessors"):
+        out["unmet_predecessors"] = [str(a) for a in log["unmet_predecessors"]]
     poc = run.get("poc") if isinstance(run.get("poc"), dict) else {}
     if poc.get("source_url"):
         out["poc_source"] = str(poc["source_url"])
-    ownership = (log or {}).get("ownership")
-    if isinstance(ownership, dict) and ownership.get("service_ref"):
-        # The host the runner's ownership guard verified for THIS run, from the hashed log.
-        host_ref = str(ownership["service_ref"])
-        out["ran_against"] = {"host_ref": host_ref, "target": targets.get(host_ref, {"kind": "unknown"})}
+    for index, item in enumerate(run.get("evidence") or []):
+        if not isinstance(item, dict):
+            continue
+        content = sel.readable(run, log, item)
+        entry: dict[str, Any] = {"index": index, "kind": item.get("kind"), "readable": content is not None,
+                                 "verified": sel.verified(action_id, run, log, item, content)}
+        if isinstance(item.get("sha256"), str):
+            entry["sha256"] = item["sha256"]
+        out["evidence"].append(entry)
     return out
 
 
 def build_trace(scenario_id: str) -> dict[str, Any]:
-    """One entry per scenario action. Raises KeyError for an unknown scenario."""
-    from app.poc import service
-    from app.poc import store as poc_store
-
+    """One entry per scenario action. Raises KeyError for an unknown scenario. Writes nothing."""
     ir = _load(scenario_id)
-    plan = service.plan(scenario_id)
-    executions = poc_store.get_runs(scenario_id)
-    job = latest_execute_job(scenario_id)
-    chain = validate_chain(scenario_id, ir, plan, executions, execution_job=job)
-    runs, ambiguous = _select_runs(executions, job=job)
-    statuses = {str(p.get("action_id")): str(p.get("status")) for p in chain.get("per_action", [])}
-    targets = plan_targets(ir, scenario_id)
-    report = None
-    try:
-        from app.validator import runner as validator
-
-        report = validator.get_latest_report(scenario_id)
-    except Exception:
-        report = None
-    checks_by_action: dict[str, list[dict[str, Any]]] = {}
-    for check in (report or {}).get("checks") or []:
-        if isinstance(check, dict) and check.get("action_ref"):
-            checks_by_action.setdefault(str(check["action_ref"]), []).append(check)
-
-    items = {str(i.get("action_id")): i for i in plan.get("items", []) if isinstance(i, dict)}
+    sel = _Selection(scenario_id, ir)
+    items = {str(i.get("action_id")): i for i in sel.plan.get("items", []) if isinstance(i, dict)}
+    roles = {str(h.get("id")): h.get("role") for h in ir.get("hosts") or [] if isinstance(h, dict)}
     steps = []
     for action in ir.get("actions") or []:
         if not isinstance(action, dict) or not action.get("id"):
             continue
         action_id = str(action["id"])
         item = items.get(action_id, {})
-        deploy_host = service._compose_service_ref(ir, item) if item else ""
         step: dict[str, Any] = {
             "action_id": action_id,
             "name": str(action.get("name") or action_id),
-            "host": _host(ir, item.get("target_host_ref") or action.get("target_host_ref")),
-            "service": _service(ir, item.get("service_ref")),
-            # What the current plan deploys for this step's host. A run records its own target.
-            "target": targets.get(deploy_host, {"kind": "unknown"}),
-            "quotes": _quotes(ir, action),
+            # The current plan: what a run of this step WOULD be aimed at. Not a test record.
+            "planned": step_snapshot(ir, scenario_id, action_id, None, item.get("service_ref")),
             "strategy": item.get("strategy"),
-            "expected_evidence": item.get("expected_evidence") or "",
             "required_predecessors": list(item.get("required_predecessors") or []),
-            "poc": _poc(runs.get(action_id), action_id in ambiguous,
-                        statuses.get(action_id, "NOT_TESTED"), targets),
-            "checks": checks_by_action.get(action_id, []),
+            "poc": _poc(sel, action_id),
         }
+        host_ref = action.get("target_host_ref")
+        if isinstance(host_ref, str) and host_ref:
+            step["host"] = {"id": host_ref, **({"role": str(roles[host_ref])} if roles.get(host_ref) else {})}
         technique = action.get("attack_technique") or action.get("technique_id")
         if technique:
             step["technique"] = str(technique)
@@ -182,47 +201,44 @@ def build_trace(scenario_id: str) -> dict[str, Any]:
         steps.append(step)
     out: dict[str, Any] = {"scenario_id": scenario_id,
                            "generated_at": datetime.now(timezone.utc).isoformat(), "steps": steps}
-    if job is not None:
-        out["job"] = {"id": job["id"], "state": job["state"]}
-    if report and report.get("run_at"):
-        out["validation_run_at"] = report["run_at"]
+    if ir.get("ir_version") is not None:
+        out["scenario_version"] = ir["ir_version"]
+    if sel.job is not None:
+        out["job"] = {"id": sel.job["id"], "state": sel.job["state"]}
     return out
 
 
-def read_evidence(scenario_id: str, action_id: str, index: int) -> dict[str, Any]:
-    """Content of one evidence file of the action's selected run.
+def read_evidence(scenario_id: str, action_id: str, index: int, run_id: str, sha256: str) -> dict[str, Any]:
+    """Content of one evidence file, for exactly the run and file hash the caller saw in the trace.
 
-    The file is found by action and position, never by a path from the caller. It is
-    returned only when the run's log binds it and its bytes match the recorded hash.
-    Raises KeyError when there is no such run or item, EvidenceUnavailable otherwise.
+    The file is found by action and position, never by a path. Raises KeyError when the
+    action has no selected run or no such item, EvidenceStale when the selected run or the
+    file is no longer the one named, EvidenceUnavailable when it cannot be shown.
     """
-    from app.poc import store as poc_store
-
-    _load(scenario_id)
-    runs, ambiguous = _select_runs(poc_store.get_runs(scenario_id), job=latest_execute_job(scenario_id))
-    run = runs.get(action_id)
-    if run is None or action_id in ambiguous:
+    sel = _Selection(scenario_id, _load(scenario_id))
+    if action_id not in sel.runs:
         raise KeyError(action_id)
+    run, log = sel.runs[action_id]
     evidence = run.get("evidence") or []
     if type(index) is not int or not 0 <= index < len(evidence) or not isinstance(evidence[index], dict):
         raise KeyError(index)
     item = evidence[index]
-    log = execution_log(run)
-    if log is None:
-        raise EvidenceUnavailable("the run log is missing or changed, so its evidence is not bound to this run")
-    if item.get("redacted") is not True:
-        raise EvidenceUnavailable("this evidence is not marked as redacted")
-    content = artifact_bytes(item)
+    if log["context"]["run_id"] != run_id or item.get("sha256") != sha256:
+        raise EvidenceStale("a newer run replaced the one this evidence was listed for; read the trace again")
+    content = sel.readable(run, log, item)
     if content is None:
-        raise EvidenceUnavailable("the evidence file is missing or does not match its recorded hash")
+        raise EvidenceUnavailable(
+            "the evidence file is missing, changed, not redacted or not bound to this run")
+    out: dict[str, Any] = {"scenario_id": scenario_id, "action_id": action_id, "run_id": run_id,
+                           "job_id": log["context"]["job_id"], "index": index, "kind": item.get("kind"),
+                           "sha256": item.get("sha256"), "size": len(content)}
     if item.get("kind") == "log":
-        # The log file is the runner's record. Show the target's output and the runner's reason.
-        text = str(log.get("output") or "")
-        for label in ("reason", "cleanup"):
-            if log.get(label):
-                text += f"\n[{label}] {log[label]}"
+        # The hash and size are the whole log file's. The text is only the target's output from it.
+        text, out["content"] = str(log.get("output") or ""), "output_excerpt"
+        for key in ("reason", "cleanup"):
+            if log.get(key):
+                out[key] = str(log[key])
     else:
-        text = content.decode("utf-8", errors="replace")
-    return {"action_id": action_id, "index": index, "kind": item.get("kind"), "sha256": item.get("sha256"),
-            "size": len(content), "truncated": len(text) > MAX_EVIDENCE_CHARS,
-            "text": text[:MAX_EVIDENCE_CHARS]}
+        text, out["content"] = content.decode("utf-8", errors="replace"), "file"
+    out.update(truncated=len(text) > MAX_EVIDENCE_CHARS, text=text[:MAX_EVIDENCE_CHARS])
+    return out

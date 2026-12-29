@@ -54,7 +54,7 @@ export function VersionBasisCard({ ir, context }: { ir: ScenarioIR; context: "ia
                 <td>{r.hostName}</td><td>{r.software}</td>
                 <td>{r.stated ?? <span className="muted">{t("vb.notStated")}</span>}</td>
                 <td className="mono">{r.deployed ?? "—"}</td>
-                <td><BasisTag of={{ version_basis: r.basis }} /><div className="muted" style={{ fontSize: 13, marginTop: 2 }}>{BASIS[r.basis].explain}</div></td>
+                <td><BasisTag of={{ version_basis: r.basis }} /></td>
               </tr>
             ))}
           </tbody>
@@ -107,7 +107,7 @@ export function SubstituteCard({ ir, context }: { ir: ScenarioIR; context: "iac"
                 <td>{r.hostName}</td>
                 <td>{r.original || <span className="muted">—</span>}</td>
                 <td><span className="tag sub">{t("sub.tag")}</span> <span className="mono">{r.image ?? "—"}</span></td>
-                <td>{SUBSTITUTE_BASIS[r.basis]?.label ?? (r.basis || "—")}<div className="muted" style={{ fontSize: 13 }}>{SUBSTITUTE_BASIS[r.basis]?.explain}</div></td>
+                <td><span title={SUBSTITUTE_BASIS[r.basis]?.explain}>{SUBSTITUTE_BASIS[r.basis]?.label ?? (r.basis || "—")}</span></td>
                 <td>{r.ports.length ? r.ports.map((p, i) => <div key={i} className="mono">{t("sub.portUse", { port: p.port, stated: p.stated })}</div>) : <span className="muted">{t("sub.portSame")}</span>}</td>
               </tr>
             ))}

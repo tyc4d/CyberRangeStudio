@@ -15,7 +15,8 @@ from cr_contracts import iter_errors
 from app import config, store
 from app.deploy import manager
 from app.iac.generator import PlanError, get_generated, inspect_plan, validate_id
-from app.traceability import targets_by_host
+from app.traceability import _normal as _fold_host
+from app.traceability import plan_host_id, step_snapshot, targets_by_host
 
 
 def _db() -> sqlite3.Connection:
@@ -74,10 +75,37 @@ def _check(check_id: str, name: str, category: str, status: str, expected: str, 
     return item
 
 
+_CHECK_KINDS = (("service-up-", "service_up"), ("os-", "os_identity"), ("pve-check-", "isolation_gate"),
+                ("dependency-", "dependency"), ("version-", "version"), ("connectivity-", "connectivity"),
+                ("attack-", "attack"), ("chain-", "path"), ("service-liveness-", "liveness"),
+                ("segmentation-", "segmentation"), ("action-", "action"))
+
+
+def _module9_chain_passes(scenario_id: str, ir: dict[str, Any]) -> bool:
+    """The existing chain rules, read-only: required predecessors, hand-over and run evidence."""
+    try:
+        from app.poc import service as poc_service
+        from app.poc import store as poc_store
+        from app.poc.chain.validation import validate_chain
+
+        chain = validate_chain(scenario_id, ir, poc_service.build_plan(scenario_id, ir),
+                               poc_store.get_runs(scenario_id))
+        return chain.get("passes") is True and chain.get("objective_reached") is True
+    except Exception:
+        return False
+
+
 def _trace(check: dict[str, Any], evidence_path: str, host: Any = None, source: Any = None,
-           port: Any = None) -> None:
-    """Record what this check ran against: the target host, the probing host and the port."""
+           port: Any = None, action_refs: list[str] | None = None) -> None:
+    """Record what this check ran against: the target host, the probing host and the port.
+
+    ``kind`` lets a reader name the check in its own language from these recorded facts.
+    A check shared by several steps lists them all in ``action_refs`` and names no single step.
+    """
     check["evidence"] = evidence_path
+    check["kind"] = next((kind for prefix, kind in _CHECK_KINDS if check["id"].startswith(prefix)), "other")
+    if action_refs and len(action_refs) > 1:
+        check["action_refs"] = list(action_refs)
     if isinstance(host, str) and host:
         check["host_ref"] = host
     if isinstance(source, str) and source:
@@ -113,6 +141,7 @@ _REPORT_TRANSLATIONS = {
     "action-specific behavior is executed and verified": "已執行並驗證該動作專屬行為",
     "unmapped behavior": "未對應的行為",
     "declared TCP path and its benign service behavior pass": "宣告的 TCP 路徑及其無害服務行為皆通過",
+    "declared TCP path and its attack probe pass": "宣告的 TCP 路徑及其攻擊探針皆通過",
     "one TCP connection to declared service": "對宣告服務建立一條 TCP 連線",
     "TCP connection from": "TCP 連線來源",
     "is blocked": "遭封鎖",
@@ -191,8 +220,9 @@ def _host_ref_eq(target_ref: Any, host_id: Any) -> bool:
     a, b = target_ref.strip(), host_id.strip()
     if not a or not b:
         return False
-    # Tolerate a "host:"/prefix form while still requiring the id to match.
-    return a == b or a.split(":")[-1] == b or b.split(":")[-1] == a
+    # Tolerate a "host:"/prefix form while still requiring the id to match, and the planner's
+    # own folding of an IR host id into a plan host id ("Web-01" is plan host "web_01").
+    return a == b or a.split(":")[-1] == b or b.split(":")[-1] == a or _fold_host(a) == _fold_host(b)
 
 
 def _explicit_action_refs(connection: dict[str, Any], actions: list[dict[str, Any]]) -> list[str]:
@@ -690,7 +720,8 @@ def run(scenario_id: str) -> dict[str, Any]:
         port = connection.get("port")
         protocol = connection.get("protocol", "tcp")
         action_refs = _action_refs_for_connection(connection, actions)
-        action_ref = action_refs[0] if action_refs else None
+        # A path that several steps share names no single step: never the first one in the list.
+        action_ref = action_refs[0] if len(action_refs) == 1 else None
 
         # A path to/from a host the plan did not deploy cannot exist. Say so precisely
         # (not "container not running"), and mark any attack behavior on it NOT_TESTED-
@@ -701,7 +732,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             note = f"主機 {which} 未部署（not deployed）：{reason}"
             connectivity = _check(f"connectivity-{index}", f"{source} 可連線至 {target}:{port}", "connectivity",
                                   "NOT_TESTED", f"one TCP connection to declared service {target}:{port}", note, action_ref)
-            _trace(connectivity, evidence_path, target, source, port)
+            _trace(connectivity, evidence_path, target, source, port, action_refs)
             checks.append(connectivity)
             connectivity_checks.append(connectivity)
             connectivity_by_index[index] = connectivity
@@ -710,7 +741,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             if target in not_deployed_by_id and targets_an_action:
                 attack = _check(f"attack-{index}", f"{target} 攻擊行為（目標未部署，未執行）", "behavior",
                                 "NOT_TESTED", "action-specific attack probe", note, action_ref)
-                _trace(attack, evidence_path, target, source, port)
+                _trace(attack, evidence_path, target, source, port, action_refs)
                 checks.append(attack)
                 behavior_checks.append(attack)
                 attack_behavior_by_index[index] = attack
@@ -720,7 +751,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             chain = _check(f"chain-{index}", f"{source} 完成至 {target} 的宣告路徑", "chain",
                            _aggregate(chain_inputs), "declared TCP path and its behavior pass",
                            note, action_ref)
-            _trace(chain, evidence_path, target, source, port)
+            _trace(chain, evidence_path, target, source, port, action_refs)
             checks.append(chain)
             declared_chain_checks.append(chain)
             continue
@@ -755,7 +786,7 @@ def run(scenario_id: str) -> dict[str, Any]:
         connectivity = _check(f"connectivity-{index}", f"{source} 可連線至 {target}:{port}", "connectivity",
                               connectivity_status, f"one TCP connection to declared service {target}:{port}",
                               connectivity_observed, action_ref)
-        _trace(connectivity, evidence_path, target, source, port)
+        _trace(connectivity, evidence_path, target, source, port, action_refs)
         checks.append(connectivity)
         connectivity_checks.append(connectivity)
         connectivity_by_index[index] = connectivity
@@ -804,7 +835,9 @@ def run(scenario_id: str) -> dict[str, Any]:
                     live_expected = "service answers with its expected benign response"
             live = _check(f"service-liveness-{index}", f"{target} 服務存活（非攻擊行為）", "connectivity",
                           live_status, live_expected, live_observed, action_ref)
-            _trace(live, evidence_path, target, source, port)
+            # pg_isready runs inside the target; the HTTP probe runs from the source host.
+            _trace(live, evidence_path, target, target if target_component == "oss-postgres" else source,
+                   port, action_refs)
             checks.append(live)
             connectivity_checks.append(live)
             service_behavior_by_index[index] = live
@@ -839,12 +872,18 @@ def run(scenario_id: str) -> dict[str, Any]:
         elif mapped_actions:
             # A scenario action targets this host, but no real attack probe applies here
             # (harmless substitute / demo). Report it as not reproduced, never PASS.
-            attack = _check(f"attack-{index}", f"{target} 攻擊行為未重現（教學替代）", "behavior", "NOT_TESTED",
-                            "action-specific attack probe",
-                            "no action-specific attack probe applies to this substitute; the attack behavior was not reproduced",
+            # No probe fits this component. That does not make it a substitute: say "substitute"
+            # only when the plan deploys one here.
+            stand_in = bool(resolved_target.get("substitute") or target_host.get("substitute_for"))
+            attack = _check(f"attack-{index}",
+                            f"{target} 攻擊行為未重現（{'教學替代' if stand_in else '無適用探針'}）",
+                            "behavior", "NOT_TESTED", "action-specific attack probe",
+                            ("no action-specific attack probe applies to this substitute; the attack behavior was not reproduced"
+                             if stand_in else
+                             "no action-specific attack probe applies to this target; the attack behavior was not reproduced"),
                             action_ref)
         if attack is not None:
-            _trace(attack, evidence_path, target, source, port)
+            _trace(attack, evidence_path, target, source, port, action_refs)
             checks.append(attack)
             behavior_checks.append(attack)
             attack_behavior_by_index[index] = attack
@@ -859,9 +898,11 @@ def run(scenario_id: str) -> dict[str, Any]:
                                        "a mapped benign behavior", "no behavior probe exists for the target service"))
         chain_status = _aggregate(chain_inputs)
         chain = _check(f"chain-{index}", f"{source} 完成至 {target} 的宣告路徑", "chain",
-                       chain_status, "declared TCP path and its benign service behavior pass",
+                       chain_status,
+                       ("declared TCP path and its attack probe pass" if index in attack_behavior_by_index
+                        else "declared TCP path and its benign service behavior pass"),
                        "; ".join(check["observed"] for check in chain_inputs), action_ref)
-        _trace(chain, evidence_path, target, source, port)
+        _trace(chain, evidence_path, target, source, port, action_refs)
         checks.append(chain)
         declared_chain_checks.append(chain)
 
@@ -930,20 +971,29 @@ def run(scenario_id: str) -> dict[str, Any]:
 
     probe_reproduced: set[str] = set()
     indirect_cover: dict[str, str] = {}
+    shared_probe: dict[str, list[str]] = {}
     for index, check in attack_behavior_by_index.items():
         if check.get("status") != "PASS":
             continue
         ptech = check.get("technique")
         candidates = explicit_refs_by_index.get(index, [])
         matched = [aid for aid in candidates if _tech_match(_action_tech(action_by_id.get(aid, {})), ptech)]
-        if not matched and len(candidates) == 1:
+        # One candidate with no technique data is unambiguous. One candidate whose technique
+        # openly differs from the probe's is a conflict, not a match.
+        if not matched and len(candidates) == 1 and not (ptech and _action_tech(action_by_id.get(candidates[0], {}))):
             matched = list(candidates)
-        probe_reproduced |= set(matched)
-        covering = sorted(matched)[0] if matched else None
-        if covering:
+        check.pop("action_ref", None)
+        if len(matched) == 1:
+            # One probe result is that one step's result, and the check points at that step.
+            probe_reproduced.add(matched[0])
+            check["action_ref"] = matched[0]
             for aid in candidates:
-                if aid not in matched:
-                    indirect_cover.setdefault(aid, covering)
+                if aid != matched[0]:
+                    indirect_cover.setdefault(aid, matched[0])
+        elif len(matched) > 1:
+            # One probe cannot tell several matching steps apart: none is individually reproduced.
+            for aid in matched:
+                shared_probe[aid] = sorted(matched)
 
     # An action is reproduced (PASS) only when a real action-specific attack probe
     # attributed to IT PASSed. A proven connectivity prerequisite alone is PARTIAL; a
@@ -968,6 +1018,10 @@ def run(scenario_id: str) -> dict[str, Any]:
         elif action_id in probe_reproduced:
             status = "PASS"
             observed = "An action-specific attack probe for this technique reproduced this behavior against the real target."
+        elif action_id in shared_probe:
+            status = "NOT_TESTED"
+            observed = (f"同一個攻擊探針同時符合動作 {'、'.join(shared_probe[action_id])}，無法分辨是哪一個"
+                        "（one probe matches several steps; not individually verified）；不計入已重現。")
         elif action_id in indirect_cover:
             status = "NOT_TESTED"
             observed = (f"由同目標行為 {indirect_cover[action_id]} 的攻擊探針間接涵蓋，未單獨驗證"
@@ -984,8 +1038,12 @@ def run(scenario_id: str) -> dict[str, Any]:
             observed = "No action-specific attack probe was exercised; the Scenario IR action was not executed."
         action_check = _check(f"action-{action_id}", f"情境動作 {action_id}：{action.get('name', action_id)}",
                               "chain", status, "action-specific behavior is executed and verified", observed, action_id)
-        _trace(action_check, evidence_path, next(
+        _trace(action_check, evidence_path, plan_host_id(ir, action.get("target_host_ref")) or next(
             (host_id for host_id in plan_host_ids if _host_ref_eq(action.get("target_host_ref"), host_id)), None))
+        # The checks this roll-up rests on, so a reader can open the real observation.
+        action_check["supported_by"] = [
+            by_index[index]["id"] for index in related_indexes
+            for by_index in (connectivity_by_index, attack_behavior_by_index) if index in by_index]
         checks.append(action_check)
         action_step_checks.append(action_check)
         action_step_status[action_id] = status
@@ -1010,12 +1068,27 @@ def run(scenario_id: str) -> dict[str, Any]:
     # is still NOT_TESTED/PARTIAL/FAIL, _aggregate keeps full_chain below PASS, so a
     # benign-only run can never claim a reproduced chain.
 
+    # Module 8 rolls up probes and paths. It does not check required predecessors, state
+    # hand-over or run evidence, so by itself it can never call the whole chain passed: that
+    # needs module 9's chain validation of the current job. Without it the level stops at PARTIAL.
+    full_chain_capped = False
+    if full_chain == "PASS" and not _module9_chain_passes(scenario_id, ir):
+        full_chain, full_chain_capped = "PARTIAL", True
+
     substitutes = _build_substitutes(component_report["components"])
-    # What each check's target host deployed when the check ran (original or substitute).
-    targets = targets_by_host(component_report)
+    # What each check's target host deployed when the check ran (original or substitute),
+    # and the plan service on the port it used.
+    targets = targets_by_host(component_report, plan)
+    plan_hosts = {host["id"]: host for host in plan.get("hosts", [])
+                  if isinstance(host, dict) and isinstance(host.get("id"), str)}
     for check in checks:
         if check.get("host_ref") in targets:
             check["target"] = targets[check["host_ref"]]
+        on_port = [svc for svc in plan_hosts.get(check.get("host_ref"), {}).get("services", [])
+                   if isinstance(svc, dict) and "port" in check and svc.get("port") == check["port"]]
+        if len(on_port) == 1:
+            check["service"] = {"name": str(on_port[0].get("name") or ""), "port": check["port"],
+                                "protocol": str(on_port[0].get("protocol") or "tcp")}
 
     reproduced = [action_id for action_id, status in action_step_status.items() if status == "PASS"]
     partial = [action_id for action_id, status in action_step_status.items() if status == "PARTIAL"]
@@ -1033,6 +1106,11 @@ def run(scenario_id: str) -> dict[str, Any]:
             for item in not_deployed_hosts
         ],
         "skipped_connections": skipped_connections,
+        "full_chain_capped": full_chain_capped,
+        # Each step as it stood in the scenario when this run was made: host, what the host
+        # deployed, service and source quotes. A later scenario edit does not change this record.
+        "steps": [{"action_id": action["id"], "name": str(action.get("name") or action["id"]),
+                   **step_snapshot(ir, scenario_id, action["id"])} for action in actions],
         "deployed_host_ids": component_report.get("deployed_host_ids", []),
         "level_criteria": {
             "env_build": (
@@ -1049,6 +1127,7 @@ def run(scenario_id: str) -> dict[str, Any]:
                 "取 env_build、behavior_repro、每條宣告路徑及每個情境 IR 動作（every Scenario IR action）中的最低狀態。"
                 "動作唯有在動作專屬攻擊探針對真實漏洞映像觀測到效果時才為 PASS（真實重現）；"
                 "僅連通性前置成立為 PARTIAL。任何必要步驟為 NOT_TESTED 或 FAIL 時整體不可為 PASS。"
+                "此外，整鏈 PASS 還須 PoC 攻擊鏈驗證通過（必要前置、狀態交接與執行佐證）；未通過或未執行時最高為 PARTIAL。"
             ),
         },
         "checks": checks,
