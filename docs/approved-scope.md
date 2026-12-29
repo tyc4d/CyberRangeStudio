@@ -49,3 +49,25 @@
 - **隔離守門(安全審查後保留)**:每次 exec/terminal 前重掃節點全員,拒絕任何「vmbr991 + 第二張網卡」的潛在出口節點;teardown 須實證兩台 VM 都消失才釋放 /30;netplan 寫入僅經 lab nonce/deploy_mode 守門。
 - **場景完整度**:planner 於 training 模式加「組合層」,為確有 PII 的情境補一台**內部 PII 資料庫**(oss-postgres,合成假資料,僅內網、無對外埠),標 `epistemic_status=composed`;並加「證據守門」避免把 prose 提到的軟體誤掛到無關主機。
 - **待產品負責人決策**:(a) 是否授予 runtime token 全節點 `VM.Audit`(讓出口節點掃描看得到池外 VM;ACL 變更,不影響連線);(b) 是否在主機端永久關閉 vmbr991 的 IPv6(目前實證安全,此為永久化);(c) 反向 shell(Target→Kali)預設不通,是否要支援。
+
+## 補充缺失一鍵自動補齊（2026-12-29 產品負責人核准）
+- 補充缺失頁新增「一鍵自動補齊」：對每個未解項目套用其最佳 AI 建議（有替代品→`substitute_chosen`；僅範例者依現有晶片對應為 `user_supplied`），沒有可用建議者標 `accepted_unknown` 並附 UNKNOWN_DEFAULT_NOTE。套用前顯示確認摘要（列出每項值、狀態、警語），批次執行、逐項仍可編輯。前端已完成於 `agent/unslop-dossier`（commit 4fdb2bb）。
+- **誠實要求（產品負責人 2026-12-29 決定）**：自動補齊的答案必須帶「機器推論（machine / inferred）」來源標記，與使用者親自輸入可明確區分；UI 顯示其來源，規劃／計分可辨識；自動填入值可覆寫。不得把 AI 猜測記成使用者事實。此需後端與 contract 變更（`supplement` 目前一律存 `source="user"`、僅接受三種 status，皆非 inferred）。
+- 已知品質注意：建議首選常為通用猜測（種子情境把 OS 與 OS 版本都填「Windows Server」），故「可辨識、可覆寫」為必要條件。
+
+## 部署即時進度（WebSocket，2026-12-29 產品負責人核准）
+- 部署頁改為透過 WebSocket (`/api/deploy/{id}/events`) 即時顯示部署進度階段，取代純計時輪詢（輪詢保留為後援：無 socket 時 5s、有 socket 時 30s，因 events 不含自行停止的容器）。
+- 後端純加法：`do_up`/`do_reset` 改為薄包裝，內部 `_do_up`/`_do_reset` 僅新增事件發送，不改任何部署邏輯、隔離守門、PVE 網路或阻斷語意；事件無法中斷部署，run 以外不發送。
+- 發送階段（真實階段，非假進度）：PVE up = preflight, vm_clone, vm_start, files, compose_up, isolation, ready；reset 另有 vm_stop/rollback；本機 Docker = preflight, compose_up, isolation；失敗後 cleanup；每個 run 有 run_started/run_finished；dry-run 僅 preflight→planned。結束後無任何持續動畫。
+- WS 存取控管：`app/net_guard.py` 於 accept 前對所有 WebSocket 套用與 REST 相同的來源位址規則（CIDR 原本未涵蓋 WS）；另檢查瀏覽器 Origin（API 自身 host、localhost、CR_ALLOWED_CIDRS 內 IP；其餘需加入 CR_WS_ALLOWED_ORIGINS，否則前端退回輪詢）。REST 部署路由本無登入檢查，WS 亦同。
+- 限制：階段歷史存於記憶體，API 重啟後 stepper 清空（deployment_records 仍為持久紀錄）；down 無階段；reset 事件存在但頁面尚無 reset 按鈕。尚未對真實 Proxmox 實跑（測試時以替身取代所有 hypervisor 呼叫）。測試：後端 954 passed/4 skipped（27 新，deploy/test_events.py）、tsc/i18n/build 綠；Playwright e2e 未跑。於 agent/unslop-dossier。
+
+## 使用 VMID 80000 Windows 範本（2026-12-30 產品負責人核准）
+- 產品負責人授權：**VMID 80000（WindowsServer2019 範本）現在可用**。其餘保護清單（501、2001/2002、3001-3004、**80001 Win11**）與 **vmbr0／主機網路** 仍一律不碰。
+- 安全模式：只**複製** 80000 範本成我方 900000–900999 Windows 靶機（帶 ownership 標記、掛隔離橋 **vmbr991**、可靠清理），**絕不修改/刪除/停止 80000 本身**，全程經 app guarded backend（ownership/隔離/保護 VMID 守門）。
+- 關鍵風險：80000 的 `net0` 掛在 **vmbr0**；複製後**必須把網卡改到 vmbr991**，隔離守門須在開機前拒絕任何 vmbr0 網卡。ostype=win10、4 GiB/4 core、磁碟 32G（local-lvm）。節點記憶體預算仍是硬限制。
+
+## 補充缺失網路查證（web lookup，2026-12-30 產品負責人核准）
+- 一鍵自動補齊可對「公開可查」的缺口（CVE 對應產品/版本、OS、OS release、預設埠）用 OpenAI 網路搜尋提出**有引用來源**的建議；預設關閉（CR_WEB_SEARCH=1 開啟），僅在按下自動補齊、確認前執行；analysis/extraction 不搜尋。
+- 誠實：只有實際搜尋且句子帶引用、值格式正確才保留；否則維持 open。來源標記 origin=web + citation；人工編輯後變 user 並移除引用；epistemic_status 不變。限制：伺服器不開引用頁比對，句子是模型措辭，UI 提示使用者自行開來源。
+- **隱私（產品負責人知悉）**：送到搜尋的只有「產品/協定/OS 名稱與 CVE 編號」；**不送**主機名、引文、情境名稱。含網域/IP/@ 的名稱會被丟棄，但產品名內含的組織名可能漏網。成本約每次搜尋 US$0.01，每題至多 3 搜尋、每次至多 8 題，受預算守門。
