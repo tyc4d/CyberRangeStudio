@@ -19,7 +19,7 @@ import { ApiNotice, Busy, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGa
 /* ---------- small shared bits ---------- */
 
 const STATUS_COLOR: Record<PocCheckStatus, string> = {
-  PASS: "var(--accent)", FAIL: "var(--err)", PARTIAL: "var(--partial)",
+  PASS: "var(--ok)", FAIL: "var(--err-ink)", PARTIAL: "var(--partial)",
   BLOCKED: "var(--sub)", NOT_TESTED: "var(--text-dim)",
 };
 const statusLabel = (s: PocCheckStatus) =>
@@ -152,7 +152,7 @@ function ResultCard({ r, name }: { r: ExecutionResult; name: string }) {
         {STAGE_KEYS.map(({ key, label }) => {
           const on = r.stages?.[key];
           return (
-            <span key={key} className="row" style={{ gap: 4, flexWrap: "nowrap", color: on ? "var(--accent)" : "var(--text-dim)" }}>
+            <span key={key} className="row" style={{ gap: 4, flexWrap: "nowrap", color: on ? "var(--ok)" : "var(--text-dim)" }}>
               <span aria-hidden>{on ? "●" : "○"}</span>{t(label)}
             </span>
           );
@@ -160,7 +160,7 @@ function ResultCard({ r, name }: { r: ExecutionResult; name: string }) {
       </div>
 
       <div className="row" style={{ fontSize: 14, gap: 16 }}>
-        <span style={{ color: r.target_ownership_verified ? "var(--text-dim)" : "var(--err)" }}>
+        <span style={{ color: r.target_ownership_verified ? "var(--text-dim)" : "var(--err-ink)" }}>
           <Bool v={r.target_ownership_verified} /> {r.target_ownership_verified ? t("poc.exec.ownership") : t("poc.exec.ownershipNo")}
         </span>
         {typeof r.confidence === "number" && <span className="muted">{t("poc.exec.confidence")}: {Math.round(r.confidence * 100)}%</span>}

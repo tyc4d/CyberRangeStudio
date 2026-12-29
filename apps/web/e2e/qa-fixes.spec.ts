@@ -144,7 +144,7 @@ test("導覽列的缺失數與缺失頁「待補充」數一致", async ({ page 
 test("首頁「＋ 新建情境」在已選情境時也開啟空白匯入表單", async ({ page }) => {
   const id = seed();
   await open(page, id, "/");
-  await page.getByRole("button", { name: `＋ ${L("home.new")}` }).click();
+  await page.getByRole("button", { name: L("home.new") }).click();
   await expect(heading(page, L("imp.title"))).toBeVisible();
   await expect(page.getByRole("button", { name: L("imp.start") })).toBeVisible();
   await expect(page.getByRole("button", { name: L("imp.importNew") })).toHaveCount(0);

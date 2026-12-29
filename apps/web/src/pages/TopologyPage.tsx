@@ -100,7 +100,7 @@ function HostNode({ data }: NodeProps<{ host: EnvHost }>) {
             )}
             {(h as Versioned).version_basis && <><BasisTag of={h as Versioned} />{(h as Versioned).deployed_version && <span className="mono muted" style={{ fontSize: 11 }}>{(h as Versioned).deployed_version}</span>}</>}
             {h.exposure_basis === "inferred_entry_point" && <span className="tag sub" title={t("tp.entry.hint")}>{t("tp.entry")}</span>}
-            {h.deployable === false && <span className="tag" style={{ color: "var(--err, #ff6b6b)" }} title={t("tp.notDeployable.hint")}>{t("tp.notDeployable")}</span>}
+            {h.deployable === false && <span className="tag" style={{ color: "var(--err-ink)" }} title={t("tp.notDeployable.hint")}>{t("tp.notDeployable")}</span>}
           </div>
         </div>
       </article>

@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from "react";
 import gsap from "gsap";
+import { Plus } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
@@ -24,21 +25,21 @@ function BackendStatus() {
   const r = routers.data ?? {};
   return (
     <div className="card">
-      <h2>{t("home.backend")}</h2>
-      <div className="row" style={{ gap: 18 }}>
+      <h2 className="brief-title">{t("home.backend")}</h2>
+      <div className="modules">
         {MODULES.map((m) => {
           const s = r[m.key];
           const ok = s === "ok";
           return (
-            <span key={m.key} title={s ?? t("home.modNoReport")} style={{ fontSize: 14 }}>
-              <span className={`dot ${ok ? "done" : s ? "err" : ""}`} style={{ marginRight: 6 }} />
+            <span key={m.key} title={s ?? t("home.modNoReport")}>
+              <span className={`dot ${ok ? "done" : s ? "err" : ""}`} />
               {t(m.label)}
               {!ok && <span className="muted"> ({s ? t("home.modFailed") : t("home.modUnknown")})</span>}
             </span>
           );
         })}
       </div>
-      <p className="muted" style={{ fontSize: 13, margin: "10px 0 0" }}>
+      <p className="modules-note">
         {t("home.modNote")}
       </p>
     </div>
@@ -71,32 +72,38 @@ function RangeLine() {
       const q = gsap.utils.selector(root);
       const tl = gsap.timeline({ defaults: { ease: "power3.out" } });
       tl.from(q(".rail-line"), { scaleX: 0, duration: 0.5 })
-        .from(q(".rail-done"), { scaleX: 0, duration: 0.7 }, "-=0.2")
-        .from(q(".stop .node"), { scale: 0, duration: 0.28, stagger: 0.06, transformOrigin: "50% 50%" }, 0.15)
-        .from(q(".stop .txt"), { opacity: 0, y: 6, duration: 0.3, stagger: 0.06 }, 0.2);
+        .from(q(".rail-done"), { scaleX: 0, duration: 0.5 }, "-=0.2")
+        .from(q(".stop .node"), { scale: 0, duration: 0.3, stagger: 0.04, transformOrigin: "50% 50%" }, 0.15)
+        .from(q(".stop .txt"), { opacity: 0, y: 6, duration: 0.3, stagger: 0.04 }, 0.2);
     });
     return () => mm.revert();
   }, [ir?.id, reached]);
 
   return (
     <section className="rangeline" data-testid="rangeline" ref={root}>
-      <h2>{ir ? ir.name || ir.id : t("home.heroEmpty")}</h2>
-      <p>{ir ? t("home.heroIr") : t("home.heroNone")}</p>
-      <div className="track">
-        <span className="rail-line" aria-hidden />
-        <span className="rail-done" aria-hidden style={{ width: `${share * 100 * (8 / 9)}%` }} />
-        {STOPS.map((s, i) => {
-          const st = states[i];
-          return (
-            <Link key={s.key} to={s.to} className={`stop ${st?.dot ?? ""} ${s.key === "topology" ? "gate-stop" : ""}`} title={st?.title}>
-              <span className="node" aria-hidden>{i + 1}</span>
-              <span className="txt">
-                {t(s.label)}
-                <span className="s">{ir ? st?.title ?? t("home.stopAny") : " "}</span>
-              </span>
-            </Link>
-          );
-        })}
+      {/* The file's own label: which scenario is open, or that none is. */}
+      {ir
+        ? <span className="evi-tab" title={ir.id}>{t("home.caseTab")}<span className="mono">{ir.id}</span></span>
+        : <span className="evi-tab idle">{t("shell.workflow")}</span>}
+      <div className="folder">
+        <h2>{ir ? ir.name || ir.id : t("home.heroEmpty")}</h2>
+        <p>{ir ? t("home.heroIr") : t("home.heroNone")}</p>
+        <div className="track">
+          <span className="rail-line" aria-hidden />
+          <span className="rail-done" aria-hidden style={{ width: `${share * 100 * (8 / 9)}%` }} />
+          {STOPS.map((s, i) => {
+            const st = states[i];
+            return (
+              <Link key={s.key} to={s.to} className={`stop ${st?.dot ?? ""} ${s.key === "topology" ? "gate-stop" : ""}`} title={st?.title}>
+                <span className="node" aria-hidden>{i + 1}</span>
+                <span className="txt">
+                  {t(s.label)}
+                  <span className="s">{ir ? st?.title ?? t("home.stopAny") : " "}</span>
+                </span>
+              </Link>
+            );
+          })}
+        </div>
       </div>
     </section>
   );
@@ -117,25 +124,25 @@ export function HomePage() {
   });
 
   return (
-    <div className="page">
+    <div className="page home">
       <PageHead title={t("home.title")} desc={t("home.desc")}>
-        <Link to="/import" state={{ fresh: true }}><button className="primary">＋ {t("home.new")}</button></Link>
+        <Link to="/import" state={{ fresh: true }}><button className="primary"><Plus size={16} strokeWidth={1.5} aria-hidden />{t("home.new")}</button></Link>
       </PageHead>
 
       <RangeLine />
 
       <div className="card flush">
         <div className="card-head">
-          <h2>{t("home.list")}</h2>
+          <h2 className="brief-title">{t("home.list")}</h2>
           <div className="right">
             {list.loading && <span className="spinner" />}
             <button className="small" onClick={() => list.reload()} disabled={list.loading}>{t("home.refresh")}</button>
           </div>
         </div>
         {list.error ? (
-          <div style={{ padding: 14 }}><ApiNotice error={list.error} what={t("home.listWhat")} onRetry={() => list.reload()} /></div>
+          <div className="card-state"><ApiNotice error={list.error} what={t("home.listWhat")} onRetry={() => list.reload()} /></div>
         ) : list.loading && !list.data ? (
-          <div style={{ padding: 16 }}><Busy label={t("home.listLoading")} /></div>
+          <div className="card-state"><Busy label={t("home.listLoading")} /></div>
         ) : rows.length === 0 ? (
           <Empty>{t("home.empty1")} <Link to="/import">{t("home.empty2")}</Link></Empty>
         ) : (
@@ -144,13 +151,13 @@ export function HomePage() {
             <tbody>
               {rows.map((s) => (
                 <tr key={s.id} className={`clickable ${s.id === currentId ? "sel" : ""}`} onClick={() => open(s.id)}>
-                  <td>{s.name || <span className="muted">{t("home.unnamed")}</span>}{s.id === currentId && <span className="tag user" style={{ marginLeft: 8 }}>{t("home.current")}</span>}</td>
-                  <td className="mono muted hide-sm">{s.id}</td>
-                  <td className="nowrap muted hide-sm">{fmtTime(s.created_at)}</td>
-                  <td className="nowrap muted">{fmtTime(s.updated_at)}</td>
-                  <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                    <button className="small" onClick={(e) => { e.stopPropagation(); open(s.id); }}>{t("home.open")}</button>
-                    <button className="small" style={{ marginLeft: 6, color: "var(--err)" }} disabled={del.busy}
+                  <td className="name">{s.name || <span className="muted">{t("home.unnamed")}</span>}{s.id === currentId && <span className="evi-tab hang">{t("home.current")}</span>}</td>
+                  <td className="typed hide-sm">{s.id}</td>
+                  <td className="typed nowrap hide-sm">{fmtTime(s.created_at)}</td>
+                  <td className="typed nowrap">{fmtTime(s.updated_at)}</td>
+                  <td className="row-actions">
+                    <button className="small quiet" onClick={(e) => { e.stopPropagation(); open(s.id); }}>{t("home.open")}</button>
+                    <button className="small quiet danger" disabled={del.busy}
                       onClick={(e) => { e.stopPropagation(); if (window.confirm(t("home.deleteConfirm", { name: s.name || s.id }))) void del.run(s.id); }}>
                       {t("home.delete")}
                     </button>
@@ -160,7 +167,7 @@ export function HomePage() {
             </tbody>
           </table>
         )}
-        {del.error && <div style={{ padding: 14 }}><ApiNotice error={del.error} what={t("home.deleteWhat")} onRetry={() => del.clearError()} /></div>}
+        {del.error && <div className="card-state"><ApiNotice error={del.error} what={t("home.deleteWhat")} onRetry={() => del.clearError()} /></div>}
       </div>
 
       <BackendStatus />

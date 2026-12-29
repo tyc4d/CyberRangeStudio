@@ -370,6 +370,7 @@ const en: Messages = {
   "home.colUpdated": "Updated",
   "home.unnamed": "(No name)",
   "home.current": "Current",
+  "home.caseTab": "Current scenario",
   "home.open": "Open",
   "home.delete": "Delete",
   "home.deleteConfirm": "Delete scenario \"{name}\"? This also removes its versions and imported source. This cannot be undone.",

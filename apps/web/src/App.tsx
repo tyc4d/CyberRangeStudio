@@ -50,7 +50,7 @@ function BudgetChip() {
   }, []);
   if (!b || !b.hard_cap_usd) return null;
   const pct = Math.min(100, (b.est_total_usd / b.hard_cap_usd) * 100);
-  const color = pct > 90 ? "var(--err)" : pct > 80 ? "var(--warn)" : "var(--text-dim)";
+  const color = pct > 90 ? "var(--err-ink)" : pct > 80 ? "var(--warn)" : "var(--text-dim)";
   return (
     <div className="budget" style={{ color }}>
       {t("shell.budget", { used: b.est_total_usd.toFixed(2), cap: b.hard_cap_usd })}

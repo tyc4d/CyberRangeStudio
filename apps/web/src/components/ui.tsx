@@ -22,13 +22,16 @@ export const claimLabel = (status?: EpistemicStatus | string, source?: Source | 
   isImported(source) && status === "supported" ? IMPORTED.label : EPISTEMIC[status as EpistemicStatus]?.label ?? String(status ?? "—");
 export const EPISTEMIC_ORDER: EpistemicStatus[] = ["supported", "inferred", "absent", "insufficient"];
 
+/** The struck-out bar. It means one thing: the quotes behind this claim do not hold up against the source. */
+const Redaction = () => <span className="redaction" aria-hidden />;
+
 export function EpistemicBadge({ status, source }: { status?: EpistemicStatus; source?: Source }) {
   if (isImported(source) && status === "supported")
     return <span className="badge validated" title={IMPORTED.hint}><span aria-hidden>{IMPORTED.glyph}</span> {IMPORTED.label}</span>;
   if (!status) return <span className="badge" title={t("epi.noStatus")}>—</span>;
   const e = EPISTEMIC[status];
   if (!e) return <span className="badge">{String(status)}</span>;
-  return <span className={`badge ${status}`} title={e.hint}><span aria-hidden>{e.glyph}</span> {e.label}</span>;
+  return <span className={`badge ${status}`} title={e.hint}>{status === "insufficient" ? <Redaction /> : <><span aria-hidden>{e.glyph}</span>{" "}</>}{e.label}</span>;
 }
 
 // ---- citation quality: how well the quotes behind a claim match the source. Independent of the claim's own status. ----
@@ -111,7 +114,7 @@ export function CitationBadge({ summary, source, basis }: { summary: CitationSum
   const c = CITATION[summary.state];
   const onlyFragments = summary.state === "some" && summary.ok === 0 && (summary.missing ?? 0) === 0;
   const hint = onlyFragments ? t("cite.onlyFragments.hint") : c.hint;
-  return <span className={`badge ${c.cls}`} title={hint}>{citationText(summary)}</span>;
+  return <span className={`badge ${c.cls}`} title={hint}>{summary.state === "none" && <Redaction />}{citationText(summary)}</span>;
 }
 /** Human-readable position of a quote: "第 7 段" instead of "paragraph 7". Null when the backend gave none. */
 export function locatorText(locator?: { kind?: string; ref?: unknown } | null): string | null {

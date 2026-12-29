@@ -135,7 +135,7 @@ test.afterAll(async ({ request }) => {
 test("情資上傳到拓樸核准（上傳、分析、補充、流程、依賴、拓樸、IaC、核准）", async () => {
   await step("upload-report", async () => {
     await page.goto("/");
-    await page.getByRole("button", { name: `＋ ${L("home.new")}` }).click();
+    await page.getByRole("button", { name: L("home.new") }).click();
     await expect(heading(L("imp.title"))).toBeVisible();
     await page.locator('input[type="file"]').setInputFiles(REPORT_FIXTURE);
     await expect(page.getByText(L("imp.loaded", { name: "demo-intrusion.md" }).split("{")[0])).toBeVisible();
