@@ -2,15 +2,19 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import type { ScenarioIR } from "@contracts";
 import { api, type ApiError } from "../lib/api";
+import { currentRun, useDeployEvents } from "../lib/deployEvents";
 import { useAction, useLoad } from "../lib/hooks";
 import { isPlanApproved } from "../lib/plan";
 import { useScenario } from "../lib/scenario";
 import { ApiNotice, Busy, DataView, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGate } from "../components/ui";
+import { DeployProgress } from "./DeployProgress";
 import { PlacementPanel } from "./PlacementPanel";
 import { getLocale, live, t, type MsgKey } from "../i18n";
 import type { EnvConnection, EnvHost, EnvNetwork } from "@contracts";
 
 const POLL_MS = 5000;
+/** With live events a poll is only a check for what the events do not carry, such as a container that stops by itself. */
+const POLL_LIVE_MS = 30000;
 
 function stateClass(s: string): string {
   const v = s.toLowerCase();
@@ -178,14 +182,21 @@ function Body({ ir }: { ir: ScenarioIR }) {
   const [auto, setAuto] = useState(true);
   const [lastAt, setLastAt] = useState<Date | null>(null);
 
+  // Stages arrive as they happen, also from a run started in another tab. When a run ends, read the new state at once.
+  const { events, connected } = useDeployEvents(ir.id, (e) => {
+    if (e.type === "run_finished") { void status.reload(true); void health.reload(true); void preflight.reload(true); void records.reload(true); }
+    else if (e.type === "stage" && e.status !== "started") void status.reload(true);
+  });
+  const run = currentRun(events);
+
   // Live status: poll while the tab is visible. Stop when the endpoint is not there, to avoid hammering a 404.
   const pollable = auto && status.error?.kind !== "unimplemented";
   useEffect(() => {
     if (!pollable) return;
     // Health is polled too: right after "up" the containers are still "starting", and it must not stay that way on screen.
-    const t = setInterval(() => { if (!document.hidden) { void status.reload(true); void health.reload(true); } }, POLL_MS);
+    const t = setInterval(() => { if (!document.hidden) { void status.reload(true); void health.reload(true); } }, connected ? POLL_LIVE_MS : POLL_MS);
     return () => clearInterval(t);
-  }, [pollable, status.reload, health.reload]);
+  }, [pollable, connected, status.reload, health.reload]);
   useEffect(() => { if (status.data && !status.loading) setLastAt(new Date()); }, [status.data, status.loading]);
 
   const after = async () => { await Promise.all([status.reload(), preflight.reload(), health.reload(true), records.reload(true)]); void reloadIr(); };
@@ -291,7 +302,8 @@ function Body({ ir }: { ir: ScenarioIR }) {
       {isProxmox && preflight.error && (
         <><ApiNotice error={preflight.error} what={t("dp.n.preflightWhat")} onRetry={() => preflight.reload()} /><div className="muted" style={{ fontSize: 13, marginTop: -8 }}>{t("dp.n.preflightNote")}</div></>
       )}
-      {up.busy && <div className="card"><Busy label={t("dp.busyUp")} elapsed={up.elapsed} /></div>}
+      {run && <DeployProgress run={run} connected={connected} elapsed={up.busy ? up.elapsed : undefined} />}
+      {up.busy && !run?.active && <div className="card"><Busy label={t("dp.busyUp")} elapsed={up.elapsed} /></div>}
       {down.busy && <div className="card"><Busy label={t("dp.busyDown")} elapsed={down.elapsed} /></div>}
       {up.error && !(staleApprovalRejected && stale409Recovered) && <CommandFailure error={up.error} what={t("dp.upWhat")} />}
       <CommandFailure error={down.error} what={t("dp.downWhat")} />

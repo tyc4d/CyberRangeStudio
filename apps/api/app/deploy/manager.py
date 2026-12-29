@@ -18,7 +18,7 @@ from typing import Any
 import yaml
 
 from app import config, store
-from app.deploy import vm
+from app.deploy import events, vm
 from app.iac.generator import (PlanError, generated_dir, get_generated, inventory_confirmation_message,
                                inventory_plan_blockers, validate_id)
 from app.iac.generator import _PUBLISHED_PORT_MAX, _PUBLISHED_PORT_MIN
@@ -243,6 +243,12 @@ def deploy_backend() -> str:
     if value not in {"local-docker", "proxmox"}:
         raise PlanError(["CR_DEPLOY_BACKEND must be 'local-docker' or 'proxmox'"])
     return value
+
+
+def _observed_backend() -> str:
+    """Backend name for progress events only. It selects nothing: a refused plan must stop before
+    ``deploy_backend()``, and a bad setting is reported by the deployment itself."""
+    return os.getenv("CR_DEPLOY_BACKEND", "local-docker").strip().lower()
 
 
 def _proxmox_backend() -> Any:
@@ -874,6 +880,14 @@ def _training_access_response(access: Any, outcome: dict[str, Any]) -> dict[str,
 
 def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = None,
           deploy_mode: str = "analysis") -> dict[str, Any]:
+    """Deploy one scenario (see ``_do_up``) and publish the stages it reaches to live viewers."""
+    with events.run(scenario_id, "up", _observed_backend()) as finish:
+        result = _do_up(scenario_id, expose, lan_host, deploy_mode)
+        finish(result)
+        return result
+
+
+def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str) -> dict[str, Any]:
     """deploy_mode="training" (student SSH access) is explicit, Proxmox-only and env-gated;
     "analysis" (the zero-NIC default) is unchanged."""
     if deploy_mode not in {"analysis", "training"}:
@@ -942,6 +956,8 @@ def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = Non
             if not isolation["isolated"]:
                 success = False
                 outcome.update(ok=False, state="failed", error="Proxmox worker isolation was not confirmed")
+                events.close(False, outcome["error"])
+                events.stage("cleanup")
                 try:
                     cleanup = backend.down(scenario_id, vmid=outcome["vmid"], host_id="worker")
                     outcome["cleanup"] = cleanup
@@ -952,6 +968,7 @@ def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = Non
                     outcome["cleanup"] = {"ok": False, "error": type(exc).__name__}
                     outcome["recoverable_orphan"] = {"vmid": outcome["vmid"], "scenario_id": scenario_id,
                                                      "host_id": "worker", "state": "isolation_unconfirmed"}
+                events.close("recoverable_orphan" not in outcome)
         state = "running" if success else str(outcome.get("state") or "failed")
         details = {"backend": "proxmox", "vmid": outcome.get("vmid"), "host_id": "worker",
                    "generation_id": outcome.get("generation_id"),
@@ -1037,6 +1054,7 @@ def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = Non
     success = False
     for attempt in range(1, _UP_ATTEMPTS + 1):
         host_ports = allocate_host_ports(scenario_id, bind_ip, avoid)
+        events.stage("compose_up")
         result = _compose_command(
             scenario_id, "up",
             ["-d", "--pull", "never", "--wait", "--wait-timeout", str(_UP_WAIT_SECONDS)],
@@ -1056,18 +1074,27 @@ def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = Non
         # failed first, then remove everything this attempt created.
         created_something = bool(live.get("containers")) or "Created" in result.get("stderr", "")
         diagnostics = failure_diagnostics(scenario_id, live) if created_something else None
+        events.close(False, (result.get("stderr") or live.get("error") or "").strip()[-500:])
+        if created_something:
+            events.stage("cleanup")
         cleanup = _cleanup_failed_up(scenario_id) if created_something else None
+        events.close(bool(cleanup and cleanup["clean"]))
         port_clash = "port is already allocated" in result.get("stderr", "") or \
             "address already in use" in result.get("stderr", "")
         if not port_clash:
             break
         avoid.update(int(value) for value in host_ports.values())
+    if success:
+        events.stage("isolation")
     isolation = host_isolation_report(scenario_id) if success else None
     if success and not isolation["isolated"] and preflight.get("vulnerable_hosts"):
         # Never leave a deliberately vulnerable image running on a network from which
         # it can reach the host.
         diagnostics = {"isolation": isolation}
+        events.close(False, "lab networks are not isolated from the host")
+        events.stage("cleanup")
         cleanup = _cleanup_failed_up(scenario_id)
+        events.close(cleanup["clean"])
         success = False
         result = {**result, "returncode": 3,
                   "stderr": "deployment removed: lab networks are not isolated from the host, and the plan contains "
@@ -1352,6 +1379,14 @@ def do_down(scenario_id: str) -> dict[str, Any]:
 
 
 def do_reset(scenario_id: str) -> dict[str, Any]:
+    """Reset the active worker (see ``_do_reset``) and publish the stages it reaches to live viewers."""
+    with events.run(scenario_id, "reset", _observed_backend()) as finish:
+        result = _do_reset(scenario_id)
+        finish(result)
+        return result
+
+
+def _do_reset(scenario_id: str) -> dict[str, Any]:
     """Reset the active Proxmox worker to its approved deployed snapshot."""
     scenario_id = validate_id(scenario_id)
     selected = deploy_backend()

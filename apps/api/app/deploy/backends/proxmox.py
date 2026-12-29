@@ -17,6 +17,7 @@ from urllib.parse import quote
 
 import yaml
 
+from app.deploy import events
 from app.deploy.pve_client import (PveClient, PveError, PveSettings, PROTECTED_VMIDS,
                                    redact, redact_output, template_fingerprint, template_identity_ok)
 from app.deploy.backends.probe_supervisor import PROBE_SUPERVISOR_PATH, PROBE_SUPERVISOR_SCRIPT
@@ -836,6 +837,8 @@ class ProxmoxBackend:
                         "PVE clone task identity could not be persisted; reservation retained for manual reconciliation"
                     ) from None
 
+            if self.settings.mode != "dry-run":   # a dry run creates nothing, so it reports no VM stage
+                events.stage("vm_clone")
             self._clone_worker(vmid, pending_name, on_task=record_clone_task)
             clone_completed = True
             if reservation_written:
@@ -857,10 +860,12 @@ class ProxmoxBackend:
                     planned["deploy_mode"] = "training"
                     planned["access"] = {"access_ip": lease["ip"]}
                 return planned
+            events.stage("vm_start")
             self._assert_owned(vmid, scenario_id, host_id)
             self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/start", {},
                               scenario_id, host_id, "start owned worker VM")
             self._wait_qga(vmid, scenario_id, host_id)
+            events.stage("files")
             if access is not None:
                 # Guest filter goes up before any container (and so the jump port) exists.
                 self._guest_write(vmid, pve_access.JUMP_KEYS_GUEST,
@@ -889,6 +894,7 @@ class ProxmoxBackend:
                 raise ProxmoxBackendError("could not restrict permissions on the probe supervisor")
             command = _compose_command(scenario_id, "up", "--detach", "--pull", "never",
                                        "--wait", "--wait-timeout", "240")
+            events.stage("compose_up")
             exec_result = self._guest_exec(vmid, command, scenario_id=scenario_id, host_id=host_id, timeout=900)
             if int(exec_result.get("exitcode", 1)) != 0:
                 code = _safe_guest_diagnostic(exec_result.get("exitcode", 1), (generated_secret,))
@@ -898,10 +904,12 @@ class ProxmoxBackend:
                 if detail:
                     message += f": {detail}"
                 raise ProxmoxBackendError(message)
+            events.stage("isolation")
             isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id,
                                               reservation_db=reservation_db)
             if not isolation.get("checked") or not isolation.get("isolated"):
                 raise ProxmoxBackendError("worker isolation verification failed; deployment rejected")
+            events.stage("ready")
             self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/snapshot",
                               {"snapname": "deployed", "description": f"compose_sha256={digest}"},
                               scenario_id, host_id, "record deployed reset point")
@@ -950,6 +958,8 @@ class ProxmoxBackend:
             return result
         except (PveError, ProxmoxBackendError) as exc:
             result.update(ok=False, state="failed", error=str(redact(str(exc))))
+            events.close(False, result["error"])
+            events.stage("cleanup")
             # Clean only if all three live ownership checks still pass.
             try:
                 if ownership_configured:
@@ -1047,6 +1057,7 @@ class ProxmoxBackend:
                 result["access_revocation"] = self._release_lease(reservation_db, vmid,
                                                                   bastion_published=bastion_published,
                                                                   access=access)
+            events.close("recoverable_orphan" not in result)
             return result
 
     def status(self, scenario_id: str, *, vmid: int, host_id: str = "worker") -> dict[str, Any]:
@@ -1107,14 +1118,17 @@ class ProxmoxBackend:
 
             state = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/current")
             if state.get("status") == "running":
+                events.stage("vm_stop")
                 self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/shutdown", {},
                                   scenario_id, host_id, "stop owned worker before reset")
                 self._wait_stopped(vmid)
             elif state.get("status") != "stopped":
                 raise ProxmoxBackendError("worker state is not safe for reset")
+            events.stage("rollback")
             self._assert_owned(vmid, scenario_id, host_id)
             self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/snapshot/deployed/rollback", {},
                               scenario_id, host_id, "rollback owned worker to approved deployed snapshot")
+            events.stage("vm_start")
             self._assert_owned(vmid, scenario_id, host_id)
             self._owned_write("POST", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/start", {},
                               scenario_id, host_id, "start reset owned worker")
@@ -1122,10 +1136,12 @@ class ProxmoxBackend:
             if training_ip is not None:
                 # nftables state is not part of the disk snapshot; restore the guest filter first.
                 self._apply_guest_nft(vmid, scenario_id, host_id, training_ip)
+            events.stage("isolation")
             isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id,
                                               reservation_db=reservation_db)
             if not isolation.get("checked") or not isolation.get("isolated"):
                 raise ProxmoxBackendError("worker isolation could not be confirmed after reset; reservation retained")
+            events.stage("compose_up")
             compose_start = self._guest_exec(
                 vmid, _compose_command(scenario_id, "up", "--detach", "--pull", "never",
                                        "--wait", "--wait-timeout", "240"),
@@ -1136,6 +1152,7 @@ class ProxmoxBackend:
                 if detail:
                     message += f": {detail}"
                 raise ProxmoxBackendError(message)
+            events.stage("ready")
             isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id,
                                               reservation_db=reservation_db)
             if not isolation.get("checked") or not isolation.get("isolated"):

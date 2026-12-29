@@ -19,6 +19,10 @@ ALLOWED_CIDRS = tuple(
     if c.strip()
 )
 
+# Browser origins that may open a WebSocket besides the app's own (comma-separated, e.g. a demo tunnel's
+# "https://demo.example"). Browsers do not apply CORS to WebSockets, so the API checks the origin itself.
+WS_ALLOWED_ORIGINS = tuple(o.strip().rstrip("/") for o in os.getenv("CR_WS_ALLOWED_ORIGINS", "").split(",") if o.strip())
+
 # --- OpenAI / budget ---
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 

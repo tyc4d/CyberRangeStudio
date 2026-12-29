@@ -39,7 +39,7 @@ export default defineConfig({
     ...(process.env.CR_VITE_ALLOWED_HOSTS ? { allowedHosts: process.env.CR_VITE_ALLOWED_HOSTS.split(",").map((h) => h.trim()).filter(Boolean) } : {}),
     port: 5173,
     ...(process.env.CR_VITE_NO_HMR ? { hmr: false } : {}),
-    proxy: { "/api": { target: process.env.CR_API_URL ?? "http://0.0.0.0:8077", changeOrigin: true } },
+    proxy: { "/api": { target: process.env.CR_API_URL ?? "http://0.0.0.0:8077", changeOrigin: true, ws: true } },
   },
   preview: { host: "0.0.0.0" },
 });

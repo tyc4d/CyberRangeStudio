@@ -1,11 +1,12 @@
 """Module 7: controlled local Docker Compose lifecycle."""
 from typing import Any
 
+import anyio
 from pydantic import BaseModel
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 
 from app import store
-from app.deploy import manager
+from app.deploy import events, manager
 from app.iac.generator import PlanError, inventory_confirmation_message, inventory_plan_blockers, validate_id
 from app.planner.approval import topology_approval_state
 
@@ -128,3 +129,36 @@ def deployment_reset(scenario_id: str, request: ResetRequest):
 def deployment_records(scenario_id: str, limit: int = 100):
     scenario_id = _validate(scenario_id)
     return {"scenario_id": scenario_id, "records": manager.records(scenario_id, limit)}
+
+
+@router.websocket("/{scenario_id}/events")
+async def deployment_events(websocket: WebSocket, scenario_id: str):
+    """Stage events of the current or last deployment, then live ones. Read-only.
+
+    Access is the same as for the REST routes here: the source-address rule, applied to
+    WebSockets by ``app.net_guard.WebSocketGuard``.
+    """
+    try:
+        scenario_id = validate_id(scenario_id)
+    except PlanError:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    queue, replay = events.subscribe(scenario_id)
+
+    async def send() -> None:
+        try:
+            await websocket.send_json({"type": "replay", "events": replay})
+            while True:
+                await websocket.send_json(await queue.get())
+        except (WebSocketDisconnect, RuntimeError):
+            pass  # the client has gone; the receive loop below ends for the same reason
+
+    try:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(send)
+            while (await websocket.receive())["type"] != "websocket.disconnect":
+                pass  # nothing is accepted from the client
+            tasks.cancel_scope.cancel()
+    finally:
+        events.unsubscribe(scenario_id, queue)
