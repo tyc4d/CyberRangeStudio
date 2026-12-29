@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -13,9 +14,12 @@ from app import store
 from app.planner.catalogue import public_catalogue
 from app.planner.dependencies import plan_dependencies
 from app.planner.approval import topology_approval_state
+from app import store_auth
+from app.flags.profiles import placement_digest, scoring_objective
 from app.planner.topology import attach_environment_plan, connections_digest
 
 router = APIRouter(prefix="/api/planning", tags=["planning"])
+log = logging.getLogger(__name__)
 
 
 class ApprovalRequest(BaseModel):
@@ -103,6 +107,9 @@ def approve_topology(scenario_id: str, request: ApprovalRequest):
         "approved_at": datetime.now(timezone.utc).isoformat(),
         "connections_digest": connections_digest(plan),
     }
+    flag_digest = placement_digest(plan)
+    if flag_digest is not None:
+        approval["placement_digest"] = flag_digest
     if request.approved:
         approval["approved_ir_version"] = current_version
         approval["based_on_ir_version"] = current_version
@@ -118,9 +125,25 @@ def approve_topology(scenario_id: str, request: ApprovalRequest):
             "approval": state,
         })
     saved = _validated_update(scenario_id, ir, "topology-approval")
+    if request.approved:
+        _sync_planted_exercise(scenario_id, saved)
     response = copy.deepcopy(saved["environment_plan"])
     response["approval_state"] = topology_approval_state(saved)
     return response
+
+
+def _sync_planted_exercise(scenario_id: str, ir: dict[str, Any]) -> None:
+    """An approved teaching plan with a flag placement has an exercise definition, so it can be assigned
+    before any lab exists. Nothing is planted here, and a flag the instructor chose is never replaced."""
+    plan = ir.get("environment_plan")
+    objective = scoring_objective(plan)
+    if objective is None or not objective.get("flag_placement"):
+        return
+    try:
+        store_auth.ensure_planted_exercise(scenario_id, title=str(ir.get("name") or scenario_id),
+                                           objective_id=objective["id"], placement_digest=placement_digest(plan))
+    except Exception:       # the approval itself stands; the instructor can still create the exercise by hand
+        log.exception("could not create the planted exercise definition for %s", scenario_id)
 
 
 @router.get("/{scenario_id}/topology")

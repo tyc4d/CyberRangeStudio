@@ -3,17 +3,24 @@
 Instructors (/api/instructor/...): mark a scenario as an exercise and set its flag (a typed value, or the
 scenario's real exploit marker so scoring matches validation truth), assign exercises to students and read
 progress. Students (/api/student/flag): submit a flag for their own assigned exercise.
-Flag values are never returned by any endpoint.
+Flag values are never returned by any endpoint, with one exception: an instructor may reveal the planted
+flag of one lab round (role-gated, never cached, audited without the value).
+
+An exercise with ``flag_source: planted`` has no flag of its own: the platform plants a different flag in
+every lab round and scores each student against their own round. Runtime flag state comes from the round
+table, never from the Scenario IR.
 """
 from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from app import store, store_auth
 from app.auth import require_user
+from app.flags import profiles, rounds
+from app.planner.approval import topology_approval_state
 
 router = APIRouter(prefix="/api/instructor", tags=["exercises"])
 student_router = APIRouter(prefix="/api/student", tags=["exercises"])
@@ -27,6 +34,8 @@ class ExerciseBody(BaseModel):
     flag: str | None = None
     seed_from_marker: bool = False
     proof_id: str | None = None
+    # The instructor's explicit choice of the automatic flag of the approved plan, instead of a typed one.
+    use_planted_flag: bool = False
 
 
 class AssignExerciseBody(BaseModel):
@@ -92,9 +101,46 @@ def _require_scenario(scenario_id: str) -> None:
         raise HTTPException(status_code=404, detail="scenario not found")
 
 
+def _plan_flag(scenario_id: str) -> dict[str, Any] | None:
+    """The scoring objective and placement of the scenario's current plan, with whether it is approved."""
+    ir = store.get(scenario_id)
+    view = profiles.instructor_view(ir.get("environment_plan") if isinstance(ir, dict) else None)
+    if view is None:
+        return None
+    return {**view, "approved": topology_approval_state(ir)["deployable"]}
+
+
 @router.get("/exercises")
 def list_exercises(_: dict = Depends(require_user("instructor"))):
-    return {"exercises": store_auth.list_exercises()}
+    return {"exercises": [{**exercise, "plan_flag": _plan_flag(exercise["scenario_id"])}
+                          for exercise in store_auth.list_exercises()]}
+
+
+@router.get("/exercises/{scenario_id}/flag")
+def exercise_flag_state(scenario_id: str, _: dict = Depends(require_user("instructor"))):
+    """Where the flag goes (from the plan) and the state of each lab round's flag. No flag value."""
+    exercise = store_auth.get_exercise(scenario_id)
+    if exercise is None:
+        raise HTTPException(status_code=404, detail="exercise not found")
+    names = {u["id"]: u["username"] for u in store_auth.list_users("student")}
+    return {"scenario_id": scenario_id, "flag_source": exercise["flag_source"], "plan_flag": _plan_flag(scenario_id),
+            "rounds": [{**r, "username": names.get(r["owner_id"])} for r in rounds.scenario_rounds(scenario_id)]}
+
+
+@router.post("/exercises/{scenario_id}/rounds/{round_id}/reveal")
+def reveal_round_flag(scenario_id: str, round_id: str, response: Response,
+                      user: dict = Depends(require_user("instructor"))):
+    """Show an instructor the planted flag of one lab round. The round is chosen from server records; the
+    answer is never cached; the audit entry holds who, which round and the result, not the value."""
+    response.headers["Cache-Control"] = "no-store"
+    row = rounds.get(round_id)
+    if row is None or row["scenario_id"] != scenario_id:
+        raise HTTPException(status_code=404, detail="flag round not found", headers={"Cache-Control": "no-store"})
+    flag = rounds.reveal(round_id, actor_id=user["id"])
+    if flag is None:
+        raise HTTPException(status_code=409, headers={"Cache-Control": "no-store"},
+                            detail={"code": "flag_not_planted", "message": "this round has no verified planted flag"})
+    return {"round_id": round_id, "flag": flag}
 
 
 @router.get("/exercises/{scenario_id}/marker")
@@ -109,14 +155,23 @@ def upsert_exercise(scenario_id: str, body: ExerciseBody, _: dict = Depends(requ
     _require_scenario(scenario_id)
     if body.seed_from_marker and body.flag:
         raise HTTPException(status_code=422, detail="give either a flag value or seed_from_marker, not both")
-    flag, source, proof_id = body.flag, "value", None
+    if body.use_planted_flag and (body.flag or body.seed_from_marker):
+        raise HTTPException(status_code=422, detail="give either the planted flag or a flag of your own, not both")
+    flag, source, proof_id, planted = body.flag, "value", None, None
     if body.seed_from_marker:
         flag, proof_id = _marker_flag(scenario_id, body.proof_id)
         source = "marker"
+    if body.use_planted_flag:
+        plan_flag = _plan_flag(scenario_id)
+        if plan_flag is None or not plan_flag["flag_placement"] or not plan_flag["approved"]:
+            raise HTTPException(status_code=422, detail={
+                "code": "no_placement", "message": "this scenario has no approved flag placement"})
+        planted = {"objective_id": plan_flag["objective_id"],
+                   "placement_digest": profiles.placement_digest(store.get(scenario_id)["environment_plan"])}
     try:
         return store_auth.upsert_exercise(scenario_id, title=body.title, difficulty=body.difficulty,
                                           description=body.description, flag=flag, flag_source=source,
-                                          proof_id=proof_id)
+                                          proof_id=proof_id, planted=planted)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
 
@@ -204,8 +259,19 @@ def my_exercise(user: dict = Depends(require_user("student"))):
         return {"exercise": None}
     ex = mine[-1]
     return {"exercise": {"scenario_id": ex["scenario_id"], "title": ex["title"], "difficulty": ex["difficulty"],
-                         "description": ex["description"],
+                         "description": ex["description"], **_student_objective(ex),
                          **store_auth.exercise_score(user["id"], ex["scenario_id"])}}
+
+
+def _student_objective(exercise: dict[str, Any]) -> dict[str, Any]:
+    """What a student is told to look for: the kind of objective only. No host, path, table or state of
+    anyone else's lab. The page turns the kind into its own wording."""
+    if exercise["flag_source"] != store_auth.PLANTED:
+        return {}
+    ir = store.get(exercise["scenario_id"])
+    objective = profiles.scoring_objective(ir.get("environment_plan") if isinstance(ir, dict) else None) or {}
+    kind = objective.get("student_brief")
+    return {"objective": {"kind": kind if kind in profiles.OBJECTIVE_KINDS else "capture_artifact"}}
 
 
 @student_router.post("/flag")
@@ -218,6 +284,10 @@ def submit_flag(body: FlagSubmitBody, user: dict = Depends(require_user("student
                             detail={"code": "rate_limited", "message": str(e), "retry_after": e.retry_after})
     except ValueError as e:
         raise HTTPException(status_code=422, detail={"code": "bad_value", "message": str(e)})
+    except store_auth.FlagNotReady as e:
+        # Scoring is closed for this lab round; the attempt is not counted and nothing is stored.
+        raise HTTPException(status_code=409, detail={"code": "flag_not_ready", "message": str(e),
+                                                     "flag_state": e.flag_state})
     except KeyError:
         raise HTTPException(status_code=404, detail={"code": "no_exercise", "message": "no exercise is assigned to you"})
     return {"scenario_id": r["scenario_id"], "correct": r["correct"], "solved": r["solved"],
