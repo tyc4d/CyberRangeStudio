@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CyberRange: From threat reports to testable cyber ranges</title>
+<!--
+  CyberRange 5-minute deck. One self-contained file. No external resources.
+  Navigation: Right / Space / PageDown = next. Left / PageUp = previous. Home / End.
+  Per-slide URL: cyberrange-5min.html#3 opens slide 3.
+  Print (Ctrl+P) gives one slide per page.
+  Slide 8 plays demo.mp4 from the same folder as this file.
+  Numbers: see DECK-CHECK.md for the source of each number.
+-->
+<style>
+/* ===========================================
+   THEME (matches artifacts/poster/a1-daybreak/poster-a1.html)
+   =========================================== */
+:root {
+  --ink: #1B1F24;
+  --navy: #0B2545;
+  --teal: #0F7C80;
+  --tealt: #E3F1F1;
+  --grey: #5B6670;
+  --line: #D5DBE1;
+  --orange: #C8641E;
+  --oranget: #FBEFE5;
+  --stage-bg: #ffffff;
+  --slide-bg: #ffffff;
+  --font: "Noto Sans", "Noto Sans CJK TC", "Noto Sans TC", "PingFang TC",
+          "Microsoft JhengHei", "Segoe UI", "Helvetica Neue", "DejaVu Sans", sans-serif;
+  --mono: "Noto Sans Mono", "DejaVu Sans Mono", "Menlo", "Consolas", monospace;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+/* ===========================================
+   FIXED 16:9 STAGE: MANDATORY BASE STYLES (viewport-base.css, in full)
+   =========================================== */
+html,
+body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    background: var(--stage-bg, #000);
+}
+.deck-viewport {
+    position: fixed;
+    inset: 0;
+    overflow: hidden;
+    background: var(--stage-bg, #000);
+}
+.deck-stage {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    transform-origin: 0 0;
+    background: var(--slide-bg, #fff);
+}
+.slide {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    display: block;
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+    background: var(--slide-bg, #fff);
+}
+.slide.active,
+.slide.visible {
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+    z-index: 1;
+}
+img,
+video,
+canvas,
+svg {
+    max-width: 100%;
+    max-height: 100%;
+}
+.deck-controls {
+    position: fixed;
+    left: 50%;
+    bottom: 22px;
+    transform: translateX(-50%);
+    z-index: 1000;
+}
+@media print {
+    html,
+    body {
+        width: 1920px;
+        height: auto;
+        overflow: visible;
+        background: #fff;
+    }
+    .deck-viewport {
+        position: static;
+        overflow: visible;
+        background: #fff;
+    }
+    .deck-stage {
+        position: static;
+        width: auto;
+        height: auto;
+        transform: none !important;
+        background: none;
+    }
+    .slide {
+        position: relative;
+        display: block !important;
+        visibility: visible !important;
+        opacity: 1 !important;
+        pointer-events: auto !important;
+        width: 1920px;
+        height: 1080px;
+        break-after: page;
+        page-break-after: always;
+    }
+    .slide:last-child {
+        break-after: auto;
+        page-break-after: auto;
+    }
+    .deck-controls {
+        display: none !important;
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.2s !important;
+    }
+}
+@page { size: 1920px 1080px; margin: 0; }
+
+/* ===========================================
+   SLIDE FRAME: header, title, footer
+   All sizes are for the 1920x1080 stage.
+   =========================================== */
+body { font-family: var(--font); color: var(--ink); }
+.slide { padding: 84px 120px 0 120px; }
+.kicker {
+  font-size: 26px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
+  color: var(--teal);
+}
+h1 { font-size: 68px; line-height: 1.12; font-weight: 700; color: var(--navy); margin-top: 14px; }
+.rule { width: 120px; height: 8px; background: var(--teal); margin-top: 26px; }
+.body { margin-top: 48px; }
+.foot {
+  position: absolute; left: 120px; right: 120px; bottom: 44px;
+  display: flex; justify-content: space-between;
+  border-top: 2px solid var(--line); padding-top: 16px;
+  font-size: 22px; color: var(--grey);
+}
+.num { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--mono); }
+b, strong { font-weight: 700; }
+
+/* ===========================================
+   SLIDE 1: TITLE
+   =========================================== */
+.s-title { padding-top: 0; }
+.s-title .band { position: absolute; left: 0; top: 0; bottom: 0; width: 56px; background: var(--navy); }
+.s-title .band::after { content: ""; position: absolute; left: 56px; top: 0; bottom: 0; width: 14px; background: var(--teal); }
+.s-title .wrap { position: absolute; left: 190px; right: 120px; top: 210px; }
+.s-title .zh { font-size: 76px; line-height: 1.25; font-weight: 700; color: var(--navy); }
+.s-title .en { font-size: 50px; line-height: 1.25; color: var(--teal); margin-top: 40px; font-weight: 600; }
+.s-title .who { margin-top: 120px; font-size: 38px; line-height: 1.55; color: var(--ink); }
+.s-title .who span { color: var(--grey); }
+
+/* ===========================================
+   SLIDE 2: PROBLEM (three statements)
+   =========================================== */
+.rows { display: flex; flex-direction: column; gap: 30px; }
+.row {
+  display: grid; grid-template-columns: 330px 1fr; align-items: center;
+  border-left: 12px solid var(--teal); background: var(--tealt);
+  padding: 30px 40px; min-height: 170px;
+}
+.row .who { font-size: 30px; font-weight: 700; color: var(--teal); letter-spacing: .04em; text-transform: uppercase; }
+.row .what { font-size: 44px; line-height: 1.25; color: var(--navy); font-weight: 600; }
+.row .what small { display: block; font-size: 27px; font-weight: 400; color: var(--grey); margin-top: 8px; }
+.row.warn { border-left-color: var(--orange); background: var(--oranget); }
+.row.warn .who { color: var(--orange); }
+
+/* ===========================================
+   SLIDE 3: PIPELINE (six boxes)
+   =========================================== */
+.lead { font-size: 46px; line-height: 1.3; color: var(--navy); font-weight: 600; max-width: 1600px; }
+.pipe { display: grid; grid-template-columns: repeat(6, 1fr); gap: 34px; margin-top: 70px; }
+.box {
+  position: relative; border: 3px solid var(--navy); border-radius: 10px;
+  padding: 26px 22px 24px; height: 350px; background: #fff;
+}
+.box .n {
+  width: 56px; height: 56px; border-radius: 50%; background: var(--navy); color: #fff;
+  font-size: 30px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+}
+.box .t { font-size: 33px; line-height: 1.2; font-weight: 700; color: var(--navy); margin-top: 22px; }
+.box .d { font-size: 25px; line-height: 1.3; color: var(--grey); margin-top: 12px; }
+.box:not(:last-child)::after {
+  content: ""; position: absolute; right: -27px; top: 50%; margin-top: -12px;
+  border-left: 16px solid var(--teal); border-top: 12px solid transparent; border-bottom: 12px solid transparent;
+}
+.box.human { border-color: var(--teal); background: var(--tealt); }
+.box.human .n { background: var(--teal); }
+.note { font-size: 28px; color: var(--grey); margin-top: 40px; }
+.note b { color: var(--teal); }
+
+/* ===========================================
+   SLIDE 4: USE CASES (two cards + worked example)
+   =========================================== */
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; }
+.card { border: 3px solid var(--navy); border-radius: 10px; padding: 36px 44px; height: 310px; }
+.card .role { font-size: 30px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--teal); }
+.card .do { font-size: 44px; line-height: 1.25; font-weight: 600; color: var(--navy); margin-top: 20px; }
+.example {
+  margin-top: 44px; background: var(--navy); color: #fff; border-radius: 10px;
+  padding: 30px 44px; display: grid; grid-template-columns: 330px 1fr; align-items: center;
+}
+.example .tag { font-size: 28px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: #9FD8DA; }
+.example .txt { font-size: 38px; line-height: 1.3; }
+.example .txt small { display: block; font-size: 28px; color: #C9D3DF; margin-top: 6px; }
+
+/* ===========================================
+   SLIDE 5: TIME (one big number)
+   =========================================== */
+.time { display: grid; grid-template-columns: 820px 1fr; gap: 70px; align-items: start; }
+.big { font-size: 250px; line-height: 1; font-weight: 700; color: var(--navy); letter-spacing: -.02em; }
+.big span { font-size: 110px; color: var(--teal); margin-left: 12px; letter-spacing: 0; }
+.bigcap { font-size: 40px; line-height: 1.3; color: var(--navy); font-weight: 600; margin-top: 18px; }
+.facts { font-size: 34px; line-height: 1.4; color: var(--ink); margin-top: 26px; }
+.facts li { list-style: none; padding-left: 34px; position: relative; margin-top: 8px; }
+.facts li::before { content: ""; position: absolute; left: 0; top: 19px; width: 16px; height: 6px; background: var(--teal); }
+.side { display: flex; flex-direction: column; gap: 30px; margin-top: 16px; }
+.panel { border-left: 12px solid var(--teal); background: var(--tealt); padding: 28px 36px; }
+.panel.warn { border-left-color: var(--orange); background: var(--oranget); }
+.panel .h { font-size: 27px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--teal); }
+.panel.warn .h { color: var(--orange); }
+.panel p { font-size: 34px; line-height: 1.35; color: var(--navy); margin-top: 10px; }
+
+/* ===========================================
+   SLIDE 6: GUARD ABLATION (table)
+   =========================================== */
+.abl { display: grid; grid-template-columns: 500px repeat(3, 180px) 60px repeat(3, 180px); align-items: center; }
+.abl .gh { grid-column: span 3; font-size: 32px; font-weight: 700; padding: 14px 0; text-align: center; color: #fff; border-radius: 8px 8px 0 0; }
+.abl .gh.off { background: var(--orange); }
+.abl .gh.on { background: var(--teal); }
+.abl .mh { font-size: 23px; color: var(--grey); text-align: center; padding: 12px 0 10px; border-bottom: 2px solid var(--line); }
+.abl .lab { font-size: 33px; line-height: 1.22; font-weight: 600; color: var(--navy); padding: 22px 24px 22px 0; border-bottom: 2px solid var(--line); height: 122px; display: flex; align-items: center; }
+.abl .v { font-size: 37px; font-weight: 700; text-align: center; height: 122px; display: flex; align-items: center; justify-content: center; border-bottom: 2px solid var(--line); font-variant-numeric: tabular-nums; }
+.abl .v.off { color: var(--orange); background: var(--oranget); }
+.abl .v.on { color: var(--teal); background: var(--tealt); }
+.abl .sp { height: 100%; }
+.under { margin-top: 26px; font-size: 27px; line-height: 1.4; color: var(--grey); }
+.under b { color: var(--navy); }
+.four { margin-top: 18px; font-size: 30px; line-height: 1.35; color: var(--navy); border-left: 12px solid var(--navy); padding: 6px 0 6px 28px; }
+.four .mono { font-size: 26px; }
+
+/* ===========================================
+   SLIDE 7: LIMITS (three columns)
+   =========================================== */
+.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px; }
+.col { border-top: 12px solid var(--navy); background: #F5F7F9; padding: 32px 36px; height: 560px; }
+.col .h { font-size: 36px; line-height: 1.2; font-weight: 700; color: var(--navy); min-height: 88px; }
+.col ul { margin-top: 22px; }
+.col li { list-style: none; font-size: 32px; line-height: 1.34; color: var(--ink); padding-left: 32px; position: relative; margin-top: 20px; }
+.col li::before { content: ""; position: absolute; left: 0; top: 18px; width: 16px; height: 6px; background: var(--navy); }
+.col.teal { border-top-color: var(--teal); }
+.col.teal li::before { background: var(--teal); }
+.col.orange { border-top-color: var(--orange); background: var(--oranget); }
+.col.orange .h { color: var(--orange); }
+.col.orange li::before { background: var(--orange); }
+
+/* ===========================================
+   SLIDE 8: DEMO (video placeholder)
+   =========================================== */
+.demo { display: grid; grid-template-columns: 1180px 1fr; gap: 60px; align-items: start; margin-top: 36px; }
+.frame {
+  position: relative; width: 1180px; height: 664px; background: var(--navy);
+  border-radius: 10px; overflow: hidden;
+}
+.frame .fallback {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; color: #fff; text-align: center;
+}
+.frame .fallback .play {
+  width: 0; height: 0; border-left: 70px solid #9FD8DA;
+  border-top: 44px solid transparent; border-bottom: 44px solid transparent; margin-bottom: 36px;
+}
+.frame .fallback .t { font-size: 60px; font-weight: 700; }
+.frame .fallback .f { font-size: 26px; color: #C9D3DF; margin-top: 14px; }
+/* The video stays hidden until demo.mp4 loads. Thus the placeholder text stays visible. */
+.frame video { position: absolute; inset: 0; width: 100%; height: 100%; background: #000; visibility: hidden; }
+.frame.loaded .fallback { display: none; }
+.frame.loaded video { visibility: visible; }
+.order { display: flex; flex-direction: column; gap: 26px; }
+.step { border-left: 12px solid var(--teal); background: var(--tealt); padding: 24px 30px; }
+.step .k { font-size: 26px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--teal); }
+.step .x { font-size: 34px; line-height: 1.3; color: var(--navy); font-weight: 600; margin-top: 6px; }
+.close { font-size: 40px; line-height: 1.3; color: var(--navy); font-weight: 700; margin-top: 22px; }
+.close span { display: block; color: var(--teal); }
+
+/* ===========================================
+   DECK CONTROLS (outside the slide design)
+   =========================================== */
+.deck-controls { display: flex; gap: 8px; opacity: 0; transition: opacity .2s; }
+.deck-viewport:hover ~ .deck-controls, .deck-controls:hover, .deck-controls:focus-within { opacity: 1; }
+.deck-controls button {
+  font: 600 14px var(--font); color: var(--navy); background: #fff; border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 12px; cursor: pointer;
+}
+</style>
+</head>
+<body>
+<div class="deck-viewport">
+<div class="deck-stage" id="stage">
+
+  <!-- ========== SLIDE 1: TITLE ========== -->
+  <section class="slide s-title active" id="s1">
+    <div class="band"></div>
+    <div class="wrap">
+      <div class="zh">基於生成式 AI 的紅隊場景<br>自動建置與驗證系統</div>
+      <div class="en">From threat reports to testable cyber ranges</div>
+      <div class="who">
+        <b>Yu-Chen Tsai</b><br>
+        <span>Advisor:</span> Prof. Chun-Ying Huang<br>
+        <span>NYCU CS</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========== SLIDE 2: PROBLEM ========== -->
+  <section class="slide" id="s2">
+    <div class="kicker">The problem</div>
+    <h1>A hands-on lab is slow to build, and a model alone is not safe to trust</h1>
+    <div class="rule"></div>
+    <div class="body rows">
+      <div class="row">
+        <div class="who">Instructors</div>
+        <div class="what">Instructors build each lab by hand.</div>
+      </div>
+      <div class="row">
+        <div class="who">The literature</div>
+        <div class="what">Manual work takes “weeks of effort per scenario”.
+          <small>Garg et al., 2025, a survey of 107 publications</small></div>
+      </div>
+      <div class="row warn">
+        <div class="who">An unguarded LLM</div>
+        <div class="what">An unguarded LLM presents guesses as facts.</div>
+      </div>
+    </div>
+    <div class="foot"><span>CyberRange · NYCU CS</span><span class="num">2 / 8</span></div>
+  </section>
+
+  <!-- ========== SLIDE 3: WHAT THE SYSTEM DOES ========== -->
+  <section class="slide" id="s3">
+    <div class="kicker">What the system does</div>
+    <h1>One threat report in, one tested lab out</h1>
+    <div class="rule"></div>
+    <div class="body">
+      <div class="lead">CyberRange changes a threat report into an isolated lab that an instructor can review and test.</div>
+      <div class="pipe">
+        <div class="box"><div class="n">1</div><div class="t">Threat report</div><div class="d">Public advisory text</div></div>
+        <div class="box"><div class="n">2</div><div class="t">Attack steps with quotes</div><div class="d">Each step cites the report</div></div>
+        <div class="box human"><div class="n">3</div><div class="t">Gaps and approval</div><div class="d">The instructor decides</div></div>
+        <div class="box"><div class="n">4</div><div class="t">Lab plan</div><div class="d">Hosts, networks, lab files</div></div>
+        <div class="box"><div class="n">5</div><div class="t">Isolated deploy</div><div class="d">No path out of the lab</div></div>
+        <div class="box"><div class="n">6</div><div class="t">Probes and fidelity report</div><div class="d">Real, harmless tests</div></div>
+      </div>
+      <div class="note"><b>Step 3</b> is the human step. The system shows each gap. The instructor approves the plan.</div>
+    </div>
+    <div class="foot"><span>CyberRange · NYCU CS</span><span class="num">3 / 8</span></div>
+  </section>
+
+  <!-- ========== SLIDE 4: USE CASES ========== -->
+  <section class="slide" id="s4">
+    <div class="kicker">Use cases</div>
+    <h1>Two users, one lab</h1>
+    <div class="rule"></div>
+    <div class="body">
+      <div class="two">
+        <div class="card"><div class="role">Instructor</div>
+          <div class="do">The instructor changes one real advisory into a class exercise.</div></div>
+        <div class="card"><div class="role">Student</div>
+          <div class="do">Each student gets a personal isolated lab and submits a flag.</div></div>
+      </div>
+      <div class="example">
+        <div class="tag">Worked example</div>
+        <div class="txt">Equifax / Struts S2-045
+          <small>The probe worked in the lab. The result links to one attack step.</small></div>
+      </div>
+    </div>
+    <div class="foot"><span>CyberRange · NYCU CS</span><span class="num">4 / 8</span></div>
+  </section>
+
+  <!-- ========== SLIDE 5: RESULTS I, TIME ========== -->
+  <section class="slide" id="s5">
+    <div class="kicker">Results 1 of 2 · Time</div>
+    <h1>From report to a reviewable lab plan</h1>
+    <div class="rule"></div>
+    <div class="body time">
+      <div>
+        <div class="big num">77.4<span>s</span></div>
+        <div class="bigcap">Median time, 61 reports</div>
+        <ul class="facts">
+          <li>Longest: <b class="num">178 s</b></li>
+          <li>Model: <span class="mono">gpt-4.1-mini</span></li>
+        </ul>
+      </div>
+      <div class="side">
+        <div class="panel">
+          <div class="h">The literature</div>
+          <p>Manual work: “weeks of effort per scenario” (Garg et al., 2025).</p>
+        </div>
+        <div class="panel warn">
+          <div class="h">Not measured</div>
+          <p>Instructor review, approval and deployment.</p>
+        </div>
+        <div class="panel warn">
+          <div class="h">No speed-up factor</div>
+          <p>We did no manual timing. We give no speed-up factor.</p>
+        </div>
+      </div>
+    </div>
+    <div class="foot"><span>CyberRange · NYCU CS</span><span class="num">5 / 8</span></div>
+  </section>
+
+  <!-- ========== SLIDE 6: RESULTS II, GUARD ABLATION ========== -->
+  <section class="slide" id="s6">
+    <div class="kicker">Results 2 of 2 · Guard ablation</div>
+    <h1>The same LLM, without and with the guards</h1>
+    <div class="rule"></div>
+    <div class="body" style="margin-top:34px">
+      <div class="abl">
+        <div></div><div class="gh off">Without guards</div><div></div><div class="gh on">With guards</div>
+        <div class="mh" style="text-align:left">60 real reports, 3 models</div>
+        <div class="mh">GPT-4.1 mini</div><div class="mh">Haiku 5.5</div><div class="mh">Sonnet 5.6</div>
+        <div class="sp"></div>
+        <div class="mh">GPT-4.1 mini</div><div class="mh">Haiku 5.5</div><div class="mh">Sonnet 5.6</div>
+
+        <div class="lab">Unsupported items shown as fact</div>
+        <div class="v off">216/216</div><div class="v off">76/76</div><div class="v off">88/88</div>
+        <div class="sp"></div>
+        <div class="v on">0/441</div><div class="v on">0/58</div><div class="v on">0/63</div>
+
+        <div class="lab">Lab files that pass the safety check</div>
+        <div class="v off">0/60</div><div class="v off">0/58</div><div class="v off">0/52</div>
+        <div class="sp"></div>
+        <div class="v on">14/14</div><div class="v on">11/11</div><div class="v on">19/19</div>
+
+        <div class="lab">Lab file written where the system refuses</div>
+        <div class="v off">45/45</div><div class="v off">47/49</div><div class="v off">36/41</div>
+        <div class="sp"></div>
+        <div class="v on">0/45</div><div class="v on">0/49</div><div class="v on">0/41</div>
+      </div>
+      <div class="under">The unguarded output has no status field. Thus each unguarded item reads as fact. The safety check is the policy of the product.</div>
+      <div class="four"><b>Four models, two providers:</b> the same guards run unchanged with
+        <span class="mono">gpt-4.1-mini</span>, <span class="mono">gpt-5.6-sol</span>,
+        <span class="mono">claude-haiku-5-5</span> and <span class="mono">claude-sonnet-5-6</span>.</div>
+    </div>
+    <div class="foot"><span>CyberRange · NYCU CS</span><span class="num">6 / 8</span></div>
+  </section>
+
+  <!-- ========== SLIDE 7: LIMITS AND STATUS ========== -->
+  <section class="slide" id="s7">
+    <div class="kicker">Limits and status</div>
+    <h1>What the system does not do, and what is not verified</h1>
+    <div class="rule"></div>
+    <div class="body three">
+      <div class="col">
+        <div class="h">The system refuses</div>
+        <ul>
+          <li>Horizon: not reproducible.</li>
+          <li>Windows / Active Directory: not reproducible.</li>
+          <li>The system writes no lab file when it cannot build the lab safely.</li>
+        </ul>
+      </div>
+      <div class="col teal">
+        <div class="h">The data does not show</div>
+        <ul>
+          <li>We found no invented version numbers or CVE ids, with or without the guards.</li>
+          <li>Word-for-word quoting depends mostly on the model.</li>
+        </ul>
+      </div>
+      <div class="col orange">
+        <div class="h">In progress, not yet verified on the real platform</div>
+        <ul>
+          <li>Windows Server 2019 targets.</li>
+          <li>Automatic flag planting.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="foot"><span>CyberRange · NYCU CS</span><span class="num">7 / 8</span></div>
+  </section>
+
+  <!-- ========== SLIDE 8: DEMO ========== -->
+  <section class="slide" id="s8">
+    <div class="kicker">Demo</div>
+    <h1>Instructor view, then student view</h1>
+    <div class="rule"></div>
+    <div class="demo">
+      <div class="frame" id="frame">
+        <!-- Visible placeholder. It stays until demo.mp4 loads. -->
+        <div class="fallback">
+          <div class="play"></div>
+          <div class="t">Demo video (3 min)</div>
+          <div class="f">File: demo.mp4, in the same folder as this deck</div>
+        </div>
+        <video id="demo" src="demo.mp4" controls preload="metadata">Demo video (3 min)</video>
+      </div>
+      <div class="order">
+        <div class="step"><div class="k">First</div><div class="x">Instructor: report, approval, deploy.</div></div>
+        <div class="step"><div class="k">Then</div><div class="x">Student: personal lab, attack, flag.</div></div>
+        <div class="close">Each claim has a source quote.<span>Each guess has a label.</span></div>
+      </div>
+    </div>
+    <div class="foot"><span>CyberRange · NYCU CS</span><span class="num">8 / 8</span></div>
+  </section>
+
+</div>
+</div>
+
+<div class="deck-controls" aria-label="Slide controls">
+  <button type="button" id="prev" aria-label="Previous slide">Previous</button>
+  <button type="button" id="next" aria-label="Next slide">Next</button>
+</div>
+
+<script>
+/* ===========================================
+   DECK CONTROLLER
+   - Scales the 1920x1080 stage to the window.
+   - Shows one slide. Keeps the slide number in the URL hash.
+   - No animation. No timers.
+   =========================================== */
+(function () {
+  var stage = document.getElementById('stage');
+  var slides = Array.prototype.slice.call(document.querySelectorAll('.slide'));
+  var index = 0;
+
+  /* Scale the whole stage. The slide layout does not change. */
+  function fit() {
+    var s = Math.min(window.innerWidth / 1920, window.innerHeight / 1080);
+    var x = (window.innerWidth - 1920 * s) / 2;
+    var y = (window.innerHeight - 1080 * s) / 2;
+    stage.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + s + ')';
+  }
+
+  /* Show slide i (0-based). */
+  function show(i, fromHash) {
+    index = Math.max(0, Math.min(slides.length - 1, i));
+    slides.forEach(function (el, k) { el.classList.toggle('active', k === index); });
+    if (!fromHash) { history.replaceState(null, '', '#' + (index + 1)); }
+  }
+
+  /* Read the slide number from the URL hash, for example #3. */
+  function fromHash() {
+    var n = parseInt(location.hash.replace('#', ''), 10);
+    show(isNaN(n) ? 0 : n - 1, true);
+  }
+
+  document.addEventListener('keydown', function (e) {
+    if (e.target && e.target.tagName === 'VIDEO') { return; }
+    if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') { e.preventDefault(); show(index + 1); }
+    else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); show(index - 1); }
+    else if (e.key === 'Home') { show(0); }
+    else if (e.key === 'End') { show(slides.length - 1); }
+  });
+  document.getElementById('prev').addEventListener('click', function () { show(index - 1); });
+  document.getElementById('next').addEventListener('click', function () { show(index + 1); });
+
+  /* Touch: swipe left or right. */
+  var x0 = null;
+  document.addEventListener('touchstart', function (e) { x0 = e.touches[0].clientX; }, { passive: true });
+  document.addEventListener('touchend', function (e) {
+    if (x0 === null) { return; }
+    var dx = e.changedTouches[0].clientX - x0; x0 = null;
+    if (Math.abs(dx) > 50) { show(index + (dx < 0 ? 1 : -1)); }
+  }, { passive: true });
+
+  /* Demo video: hide the placeholder only when the file loads. */
+  var video = document.getElementById('demo');
+  video.addEventListener('loadedmetadata', function () {
+    document.getElementById('frame').classList.add('loaded');
+  });
+
+  window.addEventListener('resize', fit);
+  window.addEventListener('hashchange', fromHash);
+  fit();
+  fromHash();
+})();
+</script>
+</body>
+</html>
