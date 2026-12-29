@@ -2,9 +2,10 @@
 from typing import Any
 
 from pydantic import BaseModel
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
 from app import store
+from app.auth import require_user
 from app.deploy import manager
 from app.iac.generator import PlanError, inventory_confirmation_message, inventory_plan_blockers, validate_id
 from app.planner.approval import topology_approval_state
@@ -128,13 +129,30 @@ class WindowsUpRequest(BaseModel):
     test_approved: bool = False
 
 
-@router.post("/{scenario_id}/windows/{host_id}/up")
-def windows_up(scenario_id: str, host_id: str, request: WindowsUpRequest):
-    """Deploy ONE isolated Windows VM host (linked clone of the protected template) from the generated plan."""
+_instructor = require_user("instructor")
+
+
+def _windows_target(scenario_id: str, host_id: str) -> tuple[str, str]:
+    """Validated ids of an existing scenario. Callers are already authenticated as an instructor."""
     scenario_id = _validate(scenario_id)
+    try:
+        host_id = validate_id(host_id)
+    except PlanError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors)
+    if store.get(scenario_id) is None:
+        raise HTTPException(status_code=404, detail="scenario not found")
+    return scenario_id, host_id
+
+
+@router.post("/{scenario_id}/windows/{host_id}/up")
+def windows_up(scenario_id: str, host_id: str, request: WindowsUpRequest, user: dict = Depends(_instructor)):
+    """Instructor only. Deploy ONE isolated Windows VM host (linked clone of the protected template) that the
+    generated plan of this scenario names. Needs explicit test approval and a current topology approval."""
+    scenario_id, host_id = _windows_target(scenario_id, host_id)
     if request.test_approved is not True:
         manager.record(scenario_id, "up", "rejected",
-                       {"reason": "explicit deployment test approval required", "deploy_mode": "windows-target"})
+                       {"reason": "explicit deployment test approval required", "deploy_mode": "windows-target",
+                        "host_id": host_id, "requested_by": user["username"]})
         raise HTTPException(status_code=400, detail="explicit deployment test approval required: send test_approved=true")
     _require_topology_approval(scenario_id)
     try:
@@ -147,8 +165,10 @@ def windows_up(scenario_id: str, host_id: str, request: WindowsUpRequest):
 
 
 @router.post("/{scenario_id}/windows/{host_id}/down")
-def windows_down(scenario_id: str, host_id: str):
-    scenario_id = _validate(scenario_id)
+def windows_down(scenario_id: str, host_id: str, _: dict = Depends(_instructor)):
+    """Instructor only. Remove the Windows VM of this scenario host. A host that is not a windows-target VM of
+    this scenario is refused (400) and nothing is touched."""
+    scenario_id, host_id = _windows_target(scenario_id, host_id)
     try:
         result = manager.do_down_windows_target(scenario_id, host_id)
     except PlanError as exc:
@@ -159,9 +179,12 @@ def windows_down(scenario_id: str, host_id: str):
 
 
 @router.get("/{scenario_id}/windows/{host_id}/health")
-def windows_health(scenario_id: str, host_id: str):
-    """Read-only QGA health of a Windows VM host: OS readiness only, never exploit/AD/Horizon success."""
-    scenario_id = _validate(scenario_id)
+def windows_health(scenario_id: str, host_id: str, _: dict = Depends(_instructor)):
+    """Instructor only. Read-only QGA health of a Windows VM host: OS readiness only, never exploit/AD/Horizon
+    success."""
+    scenario_id, host_id = _windows_target(scenario_id, host_id)
+    if not manager.is_windows_vm_host(scenario_id, host_id):
+        raise HTTPException(status_code=404, detail="this host is not a windows-target VM of this scenario")
     return manager.windows_vm_health(scenario_id, host_id)
 
 

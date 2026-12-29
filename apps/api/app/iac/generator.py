@@ -552,13 +552,22 @@ def inspect_plan(plan: Any, scenario_id: str) -> tuple[dict[str, Any], dict[str,
             # A Windows host backed by an approved Proxmox template (e.g. 80000) is deployed by the
             # proxmox-windows-target backend, which linked-clones the template rather than pulling an image.
             # The template VMID is the immutable image handle, so image_ref/image_digest are not required.
-            proxmox_windows = (guest.get("os_family") == "windows"
-                               and isinstance(template_vmid, int) and not isinstance(template_vmid, bool)
-                               and template_vmid > 0)
+            # The backend deploys exactly ONE guest (template, OS release, CPU, memory, disk). A plan that names
+            # anything else is refused here: it must never be reported deployable and then silently replaced.
+            from app.deploy.backends import pve_access
+            claims_template = guest.get("os_family") == "windows" and template_vmid is not None
             vm_errors = []
+            proxmox_windows = False
+            if claims_template:
+                spec_errors = pve_access.windows_guest_spec_errors({**guest, "template_vmid": template_vmid})
+                if not (catalogue_entry and catalogue_entry.get("deployable") is True
+                        and catalogue_entry.get("template_vmid") == pve_access.WIN_TEMPLATE_VMID):
+                    spec_errors.append("host does not name the deployable Windows catalogue entry")
+                vm_errors.extend(spec_errors)
+                proxmox_windows = not spec_errors
             if guest.get("os_family") not in {"windows", "linux", "bsd", "other"}:
                 vm_errors.append("guest.os_family must be an explicit supported family")
-            required_refs = ("os_release",) if proxmox_windows else ("os_release", "image_ref", "image_digest")
+            required_refs = ("os_release",) if claims_template else ("os_release", "image_ref", "image_digest")
             for key in required_refs:
                 if not isinstance(guest.get(key), str) or not guest.get(key).strip():
                     vm_errors.append(f"guest.{key} is required and must be validated")
@@ -584,9 +593,14 @@ def inspect_plan(plan: Any, scenario_id: str) -> tuple[dict[str, Any], dict[str,
                           f"clone of the approved template {template_vmid}, one e1000 NIC on the isolated lab "
                           "bridge, guest agent enabled; AD/Horizon and any exploit step are out of scope.")
             else:
-                reason = ("; ".join(vm_errors) + "; " if vm_errors else "") + (
+                only = (f"Only Windows Server {pve_access.WIN_OS_RELEASE} (template "
+                        f"{pve_access.WIN_TEMPLATE_VMID}, {pve_access.WIN_VCPUS} vCPU / "
+                        f"{pve_access.WIN_MEMORY_MIB} MiB / {pve_access.WIN_DISK_GIB} GiB) is available in this "
+                        "lab; no other Windows release, template or size is deployed or substituted. "
+                        if guest.get("os_family") == "windows" else "")
+                reason = ("; ".join(vm_errors) + "; " if vm_errors else "") + only + (
                     "VM hosts are not part of the generated Compose deployment, and no approved VM backend "
-                    "(e.g. a Proxmox template) is configured for this guest, so it cannot be deployed.")
+                    "is configured for this guest, so it cannot be deployed.")
             vm_definitions.append({
                 "host_id": host_id, "runtime": "vm",
                 "guest": {"os_family": guest.get("os_family"), "os_release": guest.get("os_release"),

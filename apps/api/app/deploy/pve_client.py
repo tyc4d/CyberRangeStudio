@@ -257,11 +257,15 @@ class PveClient:
         access = _training_access(self)
         if access is not None and _guard_training_write(self, access, method, path, data):
             return
-        kali = _kali_access(self)
-        if kali is not None and _guard_kali_write(self, kali, method, path, data):
-            return
+        # The windows check claims only the exact {net0, agent} write and needs its own identity proof, so it
+        # runs first: one backend may hold kali-lab and windows-target settings at the same time, and the kali
+        # check would otherwise judge the Windows NIC write by the kali NIC rule. A kali NIC write ({net0}
+        # alone) is not claimed here and still goes to the unchanged kali check.
         windows = _windows_access(self)
         if windows is not None and _guard_windows_write(self, windows, method, path, data):
+            return
+        kali = _kali_access(self)
+        if kali is not None and _guard_kali_write(self, kali, method, path, data):
             return
         # The protected Windows template 80000 may be cloned FROM (never written to) only in windows-target mode.
         win_clone = re.fullmatch(rf"/api2/json/nodes/pve4-bbf/qemu/{WIN_TEMPLATE_VMID}/clone", path)
@@ -546,20 +550,27 @@ class PveClient:
 
     def configure_windows_nic(self, vmid: int, *, scenario_id: str, host_id: str,
                               backend_instance: str) -> Any:
-        """Attach the single isolated e1000 NIC and enable the guest agent on an owned windows-target VM that
-        has no NIC yet (never an analysis/training/kali worker)."""
+        """Give an owned, STOPPED windows-target clone its single isolated NIC and enable the guest agent.
+
+        A linked clone inherits the template's net0 (on vmbr0). That inherited net0 is REPLACED here, on the
+        clone only and only while it is stopped, so the clone never runs with it. Any other NIC is refused.
+        The template itself is never written (the guard rejects every write to a protected VMID)."""
         from app.deploy.backends import pve_access
         windows = _windows_access(self)
         if windows is None:
             raise PveError("windows NIC requires enabled windows-target settings")
         config = self._verify_windows_vm(vmid, scenario_id, host_id, backend_instance)
-        if any(re.fullmatch(r"net\d+", str(key)) and value for key, value in config.items()):
-            raise PveError("windows VM already has a NIC")
+        status = _response_data(self.request("GET", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/status/current"))
+        if not isinstance(status, Mapping) or status.get("status") != "stopped":
+            raise PveError("windows NIC may only be set while the owned clone is stopped")
+        nics = {str(key) for key, value in config.items() if re.fullmatch(r"net\d+", str(key)) and value}
+        if nics - {"net0"}:
+            raise PveError("windows clone has a NIC other than the inherited net0; refusing to wire it")
         self._win_nic_proof = vmid
         try:
             return self.request("PUT", f"/api2/json/nodes/pve4-bbf/qemu/{vmid}/config",
                                 data={"net0": pve_access.windows_net0_value(windows), "agent": "1"},
-                                purpose="attach single isolated windows NIC and enable the guest agent")
+                                purpose="replace inherited NIC with the single isolated windows NIC; enable agent")
         finally:
             self._win_nic_proof = None
 

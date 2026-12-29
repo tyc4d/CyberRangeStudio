@@ -514,7 +514,9 @@ def build_environment_plan(ir: dict[str, Any]) -> dict[str, Any]:
                     env_host["deployable"] = False
                     env_host["not_deployed_reason"] = (
                         f"{component.get('name', component['id'])} 需要尚未備妥的 VM 映像"
-                        f"（{component.get('fidelity') or '沒有驗證過的映像'}）；這台主機不會被部署。")
+                        f"（{component.get('fidelity') or '沒有驗證過的映像'}）；這台主機不會被部署。"
+                        + ("本實驗環境目前只提供 Windows Server 2019，不會以它頂替其他 Windows 版本。"
+                           if component.get("os_family") == "windows" else ""))
                     notes.append(f"Host {hid} needs {component.get('name', component['id'])} as a VM, which is not "
                                  f"deployable yet ({component.get('fidelity') or 'no validated image'}).")
                 else:

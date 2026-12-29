@@ -487,6 +487,37 @@ def _vm_guest_readonly(scenario_id: str, host_id: str) -> dict[str, Any]:
     return result
 
 
+def _windows_check(health: dict[str, Any], check_id: str) -> dict[str, Any]:
+    return next((c for c in health.get("checks", []) if c.get("id") == check_id), {})
+
+
+def windows_service_up(health: dict[str, Any]) -> tuple[str, str]:
+    """service_up for a windows-target VM: the hypervisor state only. Whether the guest agent answered is
+    reported from its own check, never inferred from "running"."""
+    running = _windows_check(health, "vm-running")
+    if running.get("status") == "PASS":
+        agent = _windows_check(health, "qga-reachable").get("status")
+        agent_text = ("guest agent answered" if agent == "PASS" and health.get("qga_reachable") is True
+                      else "guest agent did NOT answer" if agent == "FAIL"
+                      else "guest agent not checked")
+        return "PASS", f"hypervisor reports VM running; {agent_text}"
+    if health.get("error"):
+        return "NOT_TESTED", f"windows VM status unavailable: {health['error']}"
+    return "FAIL", f"VM state={running.get('observed', 'unknown')}"
+
+
+def windows_os_identity(health: dict[str, Any]) -> tuple[str, str]:
+    """os_identity PASS needs the agent AND both read-only answers (version and hostname)."""
+    evidence = health.get("evidence", {})
+    if (health.get("qga_reachable") is True
+            and _windows_check(health, "qga-reachable").get("status") == "PASS"
+            and _windows_check(health, "os-version").get("status") == "PASS"
+            and _windows_check(health, "hostname").get("status") == "PASS"
+            and evidence.get("os-version") and evidence.get("hostname")):
+        return "PASS", f"version={evidence['os-version']}; hostname={evidence['hostname']}"
+    return "NOT_TESTED", (health.get("error") or "Windows guest did not return version and hostname via QGA")
+
+
 def run(scenario_id: str) -> dict[str, Any]:
     scenario_id = validate_id(scenario_id)
     ir = store.get(scenario_id)
@@ -553,9 +584,6 @@ def run(scenario_id: str) -> dict[str, Any]:
             if guest.get("os_family") == "windows":
                 windows_health_by_host[host["id"]] = manager.windows_vm_health(scenario_id, host["id"])
 
-    def _windows_check(health: dict[str, Any], check_id: str) -> dict[str, Any]:
-        return next((c for c in health.get("checks", []) if c.get("id") == check_id), {})
-
     service_checks: list[dict[str, Any]] = []
     checks: list[dict[str, Any]] = []
     for host in hosts:
@@ -563,14 +591,7 @@ def run(scenario_id: str) -> dict[str, Any]:
         if host.get("runtime") == "vm":
             if selected_backend == "proxmox" and host_id in windows_health_by_host:
                 health = windows_health_by_host[host_id]
-                running_check = _windows_check(health, "vm-running")
-                if running_check.get("status") == "PASS":
-                    status, observed = "PASS", "hypervisor reports VM running; guest agent reachable"
-                elif health.get("error"):
-                    status, observed = "NOT_TESTED", f"windows VM status unavailable: {health['error']}"
-                else:
-                    status = "FAIL"
-                    observed = f"VM state={running_check.get('observed', 'unknown')}"
+                status, observed = windows_service_up(health)
                 check = _check(f"service-up-{host_id}", f"{host_id} Windows VM 執行狀態", "service_up", status,
                                "hypervisor reports VM running", observed)
                 check["evidence"] = evidence_path
@@ -627,16 +648,7 @@ def run(scenario_id: str) -> dict[str, Any]:
         if host.get("runtime") == "vm":
             if selected_backend == "proxmox":
                 health = windows_health_by_host.get(host_id, {})
-                os_check = _windows_check(health, "os-version")
-                evidence = health.get("evidence", {})
-                if health.get("qga_reachable") and os_check.get("status") == "PASS":
-                    status = "PASS"
-                    observed = (f"version={evidence.get('os-version', '')}; "
-                                f"hostname={evidence.get('hostname', '')}")
-                else:
-                    status = "NOT_TESTED"
-                    observed = (health.get("error")
-                                or "Windows guest did not return version/hostname via QGA")
+                status, observed = windows_os_identity(health)
                 check = _check(f"os-{host_id}", f"{host_id} Windows 版本與主機名稱", "os_identity", status,
                                "read-only Windows version and hostname (QGA; not exploit/AD/Horizon success)",
                                observed)

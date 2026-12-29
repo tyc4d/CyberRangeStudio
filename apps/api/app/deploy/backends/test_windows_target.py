@@ -36,6 +36,12 @@ class WinFarm(PveClient):
         self.external: dict[str, dict[int, dict]] = {"qemu": {501: {"net0": "virtio=A,bridge=vmbr0"}}, "lxc": {}}
         self.permissions = {"/vms": {"VM.Audit": 1}}
         self.fail_clone = False
+        # Fault injection: what GET /config?current=1 (the APPLIED config) returns for a VM, when it differs
+        # from the pending config; a NIC write PVE accepts but does not apply; the readiness exit code.
+        self.applied: dict[int, dict] = {}
+        self.ignore_nic_write = False
+        self.inherit_extra_nic = False
+        self.readiness_exit = 0
         self.fail_delete: set[int] = set()
         # The approved Linux worker template (preflight requires it owned and in the pool).
         self.vms[900000] = {"config": {
@@ -47,7 +53,7 @@ class WinFarm(PveClient):
         # The protected Windows template. Never a cr-range member; cloned FROM, never written to.
         self.vms[TEMPLATE] = {"config": {
             "name": "WindowsServer2019", "template": 1, "memory": 4096, "cores": 4, "ostype": "win10",
-            "scsi0": "local-lvm:base-80000-disk-0,size=32G", "net0": "e1000,bridge=vmbr0",
+            "scsi0": "local-lvm:base-80000-disk-0,size=32G", "net0": "e1000=BC:24:11:80:00:00,bridge=vmbr0",
             "tags": TEMPLATE_TAGS, "description": TEMPLATE_DESC}, "status": "stopped"}
 
     # ---- transport (the real guard still runs)
@@ -101,7 +107,14 @@ class WinFarm(PveClient):
             if self.fail_clone:
                 record["http_status"] = 500
                 raise PveError("HTTP 500: refused")
-            config = {k: v for k, v in self.vms[vmid]["config"].items() if k not in ("template", "net0")}
+            # Like real PVE: a clone INHERITS every device of its template, including net0 on vmbr0 (with
+            # a fresh MAC). Only the template flag is dropped.
+            config = {k: v for k, v in self.vms[vmid]["config"].items() if k != "template"}
+            if "net0" in config:
+                config["net0"] = re.sub(r"=[0-9A-F:]{17}", f"=BC:24:11:FF:00:{data['newid'] % 100:02X}",
+                                        config["net0"])
+            if self.inherit_extra_nic:
+                config["net1"] = "e1000=BC:24:11:FF:01:01,bridge=vmbr0"
             self.vms[data["newid"]] = {"config": {**config, "name": data["name"]}, "status": "stopped"}
             return self.task("qmclone", vmid)
         vm = self.vms[vmid]
@@ -112,11 +125,15 @@ class WinFarm(PveClient):
             return self.task("qmdestroy", vmid)
         if suffix == "config":
             if method == "PUT":
+                if "net0" in data and self.ignore_nic_write:
+                    data = {k: v for k, v in data.items() if k != "net0"}
                 if "net0" in data and "=" not in data["net0"].split(",")[0]:
                     model = data["net0"].split(",")[0]
                     data["net0"] = data["net0"].replace(model, f"{model}=BC:24:11:00:00:{vmid % 100:02X}", 1)
                 vm["config"].update(data)
                 return None
+            if params.get("current") == 1 and vmid in self.applied:
+                return dict(self.applied[vmid])
             return dict(vm["config"])
         if suffix == "status/current":
             return {"status": vm["status"]}
@@ -137,7 +154,7 @@ class WinFarm(PveClient):
     def guest(self, vmid, vm, command):
         assert vm["status"] == "running"
         if command == ["cmd.exe", "/c", "exit", "0"]:
-            return 0, ""
+            return self.readiness_exit, ""
         if command == ["cmd.exe", "/c", "ver"]:
             return 0, "\r\nMicrosoft Windows [Version 10.0.17763.6414]\r\n"
         if command == ["cmd.exe", "/c", "hostname"]:
@@ -163,9 +180,14 @@ def workers(farm):
     return sorted(v for v in farm.vms if 900100 <= v <= 900999)
 
 
+def starts(farm):
+    return [r for r in farm.records if r["path"].endswith("/status/start")]
+
+
 def template_untouched(farm):
     """The protected Windows template was only ever cloned FROM: never written to or deleted."""
     assert TEMPLATE in farm.vms
+    assert farm.vms[TEMPLATE]["config"]["net0"] == "e1000=BC:24:11:80:00:00,bridge=vmbr0"
     for r in farm.records:
         if r["method"] == "GET":
             continue
@@ -347,3 +369,164 @@ def test_health_requires_active_reservation(win):
     # No deploy: no reservation.
     health = backend.windows_health(SCN, vmid=900100, host_id=HOST)
     assert not health.get("qga_reachable") and "active durable reservation" in health["error"]
+
+
+# ----------------------------------------------------------------------------- M1: the inherited vmbr0 NIC
+
+def test_inherited_vmbr0_nic_is_replaced_on_the_stopped_clone_before_any_start(win):
+    backend, farm = win
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    assert result["ok"], result
+    vmid = result["vmid"]
+    paths = [(r["method"], r["path"]) for r in farm.records]
+    clone = paths.index(("POST", f"{Q}/{TEMPLATE}/clone"))
+    nic = next(i for i, r in enumerate(farm.records) if r["method"] == "PUT" and r["path"] == f"{Q}/{vmid}/config"
+               and "net0" in r.get("metadata", {}))
+    start = paths.index(("POST", f"{Q}/{vmid}/status/start"))
+    assert clone < nic < start and len(starts(farm)) == 1
+    # between the NIC write and the start, the applied config was read back
+    assert any(r["method"] == "GET" and r["path"] == f"{Q}/{vmid}/config" and r.get("params") == {"current": 1}
+               for r in farm.records[nic:start])
+    assert farm.records[nic]["metadata"] == {"net0": "e1000,bridge=vmbr991,firewall=1", "agent": "1"}
+    assert re.fullmatch(r"e1000=[0-9A-F:]{17},bridge=vmbr991,firewall=1", farm.vms[vmid]["config"]["net0"])
+    template_untouched(farm)
+
+
+def test_wrong_nic_read_back_means_zero_start_calls(win):
+    backend, farm = win
+    farm.ignore_nic_write = True                 # PVE answers OK, but the clone keeps its inherited vmbr0 NIC
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    assert not result["ok"] and "read-back failed" in result["error"] and "vmbr0" in result["error"]
+    assert starts(farm) == []
+    assert result["cleanup"]["ok"] and workers(farm) == [] and durable(backend) == []
+    template_untouched(farm)
+
+
+def test_applied_nic_that_differs_from_pending_before_start_means_zero_start_calls(win):
+    backend, farm = win
+    original = backend._create_windows_vm
+
+    def create(reservation_db, windows, **kwargs):
+        farm.applied[kwargs["vmid"]] = {"net0": "e1000=BC:24:11:00:00:01,bridge=vmbr0"}
+        return original(reservation_db, windows, **kwargs)
+
+    backend._create_windows_vm = create
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    assert not result["ok"] and starts(farm) == []
+
+
+def test_a_clone_with_any_nic_besides_the_inherited_net0_is_never_wired_or_started(win):
+    backend, farm = win
+    farm.inherit_extra_nic = True
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    assert not result["ok"] and "other than the inherited net0" in result["error"]
+    assert starts(farm) == [] and workers(farm) == [] and durable(backend) == []
+
+
+def test_nic_is_not_rewritten_on_a_running_vm(win):
+    backend, farm = win
+    vmid = backend.up_windows_target(SCN, host_id=HOST)["vmid"]
+    with pytest.raises(PveError, match="stopped"):
+        farm.configure_windows_nic(vmid, scenario_id=SCN, host_id=HOST, backend_instance=proxmox._BACKEND_INSTANCE)
+
+
+# ----------------------------------------------------------------------------- H1: applied vs pending NIC
+
+def test_isolation_uses_the_applied_nic_not_only_the_pending_config(win):
+    backend, farm = win
+    vmid = backend.up_windows_target(SCN, host_id=HOST)["vmid"]
+    assert "vmbr991" in farm.vms[vmid]["config"]["net0"]
+    # The VM RUNS with a vmbr0 NIC while its pending config already shows the isolated NIC.
+    farm.applied[vmid] = {**farm.vms[vmid]["config"], "net0": "e1000=BC:24:11:00:00:01,bridge=vmbr0"}
+    report = backend.isolation_report(SCN, vmid=vmid, host_id=HOST)
+    assert report["checked"] and not report["isolated"]
+    assert any("applied config" in d and "vmbr0" in d for d in report["details"])
+    assert any("pending and applied" in d for d in report["details"])
+    before = len(farm.execs)
+    health = backend.windows_health(SCN, vmid=vmid, host_id=HOST)
+    assert not health["qga_reachable"] and "isolation" in health["error"]
+    assert len(farm.execs) == before                         # no guest command without proven isolation
+
+
+@pytest.mark.parametrize("applied", [
+    {},                                                                        # unreadable
+    {"net0": "e1000=BC:24:11:00:00:09,bridge=vmbr991,firewall=1"},             # another MAC than pending
+    {"net0": "e1000=BC:24:11:00:00:01,bridge=vmbr991,firewall=1",
+     "net1": "e1000=BC:24:11:00:00:02,bridge=vmbr0"}])                         # a second applied NIC
+def test_isolation_rejects_unreadable_or_disagreeing_applied_config(win, applied):
+    backend, farm = win
+    vmid = backend.up_windows_target(SCN, host_id=HOST)["vmid"]
+    farm.applied[vmid] = applied
+    report = backend.isolation_report(SCN, vmid=vmid, host_id=HOST)
+    assert not report["isolated"]
+    del farm.applied[vmid]
+    assert backend.isolation_report(SCN, vmid=vmid, host_id=HOST)["isolated"]
+
+
+# ----------------------------------------------------------------------------- L1: readiness exit code
+
+def test_non_zero_readiness_exit_code_blocks_up(win):
+    backend, farm = win
+    farm.readiness_exit = 1
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    assert not result["ok"] and result["state"] == "failed" and "did not exit 0" in result["error"]
+    assert result["cleanup"]["ok"] and workers(farm) == [] and durable(backend) == []
+
+
+def test_identity_answers_must_be_non_empty_to_pass(win, monkeypatch):
+    backend, farm = win
+    vmid = backend.up_windows_target(SCN, host_id=HOST)["vmid"]
+    monkeypatch.setattr(farm, "guest", lambda v, vm, command: (0, ""))
+    health = backend.windows_health(SCN, vmid=vmid, host_id=HOST)
+    ids = {c["id"]: c["status"] for c in health["checks"]}
+    assert ids["os-version"] == "NOT_TESTED" and ids["hostname"] == "NOT_TESTED"
+
+
+# ----------------------------------------------------------------------------- M2: one guest only
+
+@pytest.mark.parametrize("change", [{"template_vmid": 80001}, {"os_release": "11"}, {"cpu": 1},
+                                     {"memory_mib": 1024}, {"disk_gib": 1}, {"os_family": "linux"},
+                                     {"cpu": True}])
+def test_up_refuses_a_planned_guest_that_is_not_the_one_deployed(win, change):
+    backend, farm = win
+    with pytest.raises(ProxmoxBackendError, match="not the guest this backend deploys"):
+        backend.up_windows_target(SCN, host_id=HOST, guest={**pve_access.WIN_GUEST_SPEC, **change})
+    assert farm.records == [] and workers(farm) == [] and durable(backend) == []
+
+
+def test_up_accepts_exactly_the_deployed_guest_spec(win):
+    backend, farm = win
+    result = backend.up_windows_target(SCN, host_id=HOST, guest=dict(pve_access.WIN_GUEST_SPEC))
+    assert result["ok"], result
+    config = farm.vms[result["vmid"]]["config"]
+    assert (config["cores"], config["memory"]) == (pve_access.WIN_GUEST_SPEC["cpu"],
+                                                   pve_access.WIN_GUEST_SPEC["memory_mib"])
+    assert WIN.template_vmid == pve_access.WIN_GUEST_SPEC["template_vmid"]
+
+
+# ----------------------------------------------------------------------------- H2: windows identity boundary
+
+def test_down_refuses_a_reservation_that_windows_mode_did_not_create(win):
+    backend, farm = win
+    vmid = backend.up_windows_target(SCN, host_id=HOST)["vmid"]
+    with _placement_lock(backend.settings.reservation_db) as db:        # same row, but a 900000-sourced worker
+        row = db.execute("SELECT source_metadata_json FROM pve_worker_reservations WHERE vmid=?", (vmid,)).fetchone()
+        source = {**json.loads(row[0]), "template_vmid": 900000}
+        db.execute("UPDATE pve_worker_reservations SET source_metadata_json=? WHERE vmid=?",
+                   (json.dumps(source), vmid))
+        db.commit()
+        db.execute("BEGIN EXCLUSIVE")
+    before = len(farm.records)
+    result = backend.down_windows_target(SCN, host_id=HOST)
+    assert not result["ok"] and result["state"] == "refused"
+    assert vmid in farm.vms and farm.vms[vmid]["status"] == "running"
+    assert not [r for r in farm.records[before:] if r["method"] != "GET"]
+
+
+def test_windows_vm_is_still_removed_after_the_mode_is_switched_off(win):
+    backend, farm = win
+    vmid = backend.up_windows_target(SCN, host_id=HOST)["vmid"]
+    off = ProxmoxBackend(backend.settings, client=farm, windows=WindowsTargetSettings(enabled=False))
+    farm.windows = None
+    result = off.down_windows_target(SCN, host_id=HOST)
+    assert result["ok"] and vmid not in farm.vms and durable(off) == []

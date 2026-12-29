@@ -12,6 +12,15 @@ _VERSION = re.compile(r"\b(?:windows server|windows|log4j|horizon)\s*(?:version\
 
 _EXPLOIT_TECHNIQUES = ("T1190", "T1203", "T1210", "T1068", "T1212", "T1211")
 _EXPLOIT_WORDS = re.compile(r"\b(?:exploit\w*|vulnerab\w*|zero-day|injection)\b", re.I)
+# Wording that marks a step as attack behaviour (used only to REFUSE "reproducible" for Windows steps).
+_ATTACK_WORDS = re.compile(
+    r"cve-\d{4}-\d+|\b(?:rce|dump\w*|credential\w*|password\w*|hash\w*|lsass|privilege\w*|escalat\w*|lateral\w*|"
+    r"persist\w*|payload\w*|shell\w*|inject\w*|bypass\w*|exfiltrat\w*|ransom\w*|malware|backdoor\w*|"
+    r"brute\w*|phish\w*|attack\w*|compromis\w*|execut\w*)\b|漏洞|利用|權限|攻擊|竊取|橫向|提權|入侵|執行|後門|惡意", re.I)
+# The only Windows behaviour the validator maps to a check: OS readiness and identity.
+_WIN_READINESS = re.compile(
+    r"\b(?:os|operating system|windows(?: server)?) (?:version|release|build|readiness)\b|\bhostname\b|"
+    r"\bcomputer name\b|\bguest agent\b|\bboot(?:s|ed|ing)?\b|作業系統版本|系統版本|主機名稱|開機", re.I)
 
 
 def _all_text(action: dict[str, Any]) -> str:
@@ -44,23 +53,35 @@ def classify_action(action: dict[str, Any], ir: dict[str, Any]) -> tuple[str, st
         return "needs_vm", "A pinned isolated vulnerable application fixture and harmless validator are not present in the catalogue/runtime."
     if _WINDOWS.search(combined):
         from app.planner.catalogue import component_by_id as _component_by_id
-        win_vm = next((s for s in services
-                       if ((_component_by_id(s.get("catalogue_component")) or {}).get("runtime") == "vm"
-                           and (_component_by_id(s.get("catalogue_component")) or {}).get("os_family") == "windows"
-                           and (_component_by_id(s.get("catalogue_component")) or {}).get("deployable") is True
-                           and (_component_by_id(s.get("catalogue_component")) or {}).get("template_vmid"))), None)
-        win_exploit = (str(action.get("attack_technique") or "").upper().startswith(_EXPLOIT_TECHNIQUES)
-                       or bool(_EXPLOIT_WORDS.search(text)))
-        if win_vm and not win_exploit:
-            # A real Windows Server VM is deployable (isolated Proxmox template clone, guest agent). An OS-level
-            # step can be verified read-only. This proves OS behavior ONLY, never an exploit/AD/Horizon step.
+
+        def deployable_windows(service: dict[str, Any]) -> bool:
+            component = _component_by_id(service.get("catalogue_component")) or {}
+            return (component.get("runtime") == "vm" and component.get("os_family") == "windows"
+                    and component.get("deployable") is True and bool(component.get("template_vmid"))
+                    and service.get("lab_enabled") is not False and service.get("placement") != "conflict")
+
+        win_vm = any(deployable_windows(service) for service in services)
+        # Positive list only. The one thing the validator can check on the Windows VM is OS readiness and
+        # identity (boot, guest agent, OS version, hostname). Anything that is an attack step - it carries an
+        # ATT&CK technique or tactic, or attack wording - is never "reproducible" because a VM exists.
+        described = " ".join(str(action.get(key) or "") for key in ("name", "description"))
+        attack_step = bool(str(action.get("attack_technique") or "").strip()
+                           or str(action.get("attack_tactic") or "").strip()
+                           or _EXPLOIT_WORDS.search(described) or _ATTACK_WORDS.search(described))
+        if win_vm and not attack_step and _WIN_READINESS.search(described):
             return "reproducible", ("A deployable Windows Server VM (isolated Proxmox template clone with the "
                                     "guest agent) lets a read-only OS readiness/identity check run for this "
                                     "step. This verifies OS-level Windows behavior only, not any exploit, "
                                     "Active Directory, Horizon, or vulnerability step.")
+        if win_vm:
+            return "needs_vm", ("A Windows Server VM can be deployed, but only its OS readiness and identity are "
+                                "checked. This step is attack behaviour (or is not a readiness check) and has no "
+                                "harmless validated fixture on Windows, so it is not reproduced.")
         if not versions and not target.get("os_version"):
-            return "needs_vm", "Requires Windows VM; Windows release and validated image are missing. Supply the release and lawful image reference; no version is assumed."
-        return "needs_vm", "Requires Windows VM and native readiness/behavior checks; a Windows exploit step has no harmless validated fixture, or the target host is not backed by the deployable Windows template."
+            return "needs_vm", ("Requires Windows VM; the Windows release is not stated. Only Windows Server 2019 is "
+                                "available in this lab; supply the release - no version is assumed.")
+        return "needs_vm", ("Requires a Windows VM that this lab does not provide: only Windows Server 2019 is "
+                            "available here, and it is not used in place of another Windows release.")
 
     # A deployable image makes the environment buildable. It makes an action reproducible only
     # when the action is about that software: using it, or exploiting a weakness it carries.

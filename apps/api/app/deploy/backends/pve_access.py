@@ -1046,6 +1046,48 @@ WIN_BRIDGE = KALI_BRIDGE            # vmbr991: the isolated lab bridge with no u
 WIN_VCPUS = 4
 WIN_MEMORY_MIB = 4096
 WIN_NIC_MODEL = "e1000"             # the live-proven Windows template boots with an e1000 adapter, not virtio
+WIN_OS_RELEASE = "2019"
+WIN_DISK_GIB = 32                   # the template's actual disk; a linked clone is not resized here
+# The ONE guest this backend deploys. A plan that names any other template, OS, release or size is refused at
+# generation and again at up: nothing is silently replaced by this spec.
+WIN_GUEST_SPEC: dict[str, Any] = {"os_family": "windows", "os_release": WIN_OS_RELEASE,
+                                  "template_vmid": WIN_TEMPLATE_VMID, "cpu": WIN_VCPUS,
+                                  "memory_mib": WIN_MEMORY_MIB, "disk_gib": WIN_DISK_GIB}
+
+
+def windows_guest_spec_errors(guest: Any) -> list[str]:
+    """Why a planned guest is not exactly the guest the windows-target backend deploys ([] = identical)."""
+    if not isinstance(guest, Mapping):
+        return ["guest spec is missing"]
+    errors = []
+    for key, expected in WIN_GUEST_SPEC.items():
+        value = guest.get(key)
+        if isinstance(value, bool) or type(value) is not type(expected) or value != expected:
+            errors.append(f"guest.{key} must be {expected!r} for the windows-target backend, not {value!r}")
+    return errors
+
+
+def windows_identity_errors(description: Mapping[str, Any]) -> list[str]:
+    """Why an owned VM's description is not a windows-target guest ([] = it is one)."""
+    expected = {"deploy_mode": WIN_TARGET_MODE, "lab_role": WIN_ROLE, "template": WIN_TEMPLATE_VMID}
+    return [f"{key} is {description.get(key)!r}, not {value!r}" for key, value in expected.items()
+            if description.get(key) != value]
+
+
+def windows_reservation_errors(held: Mapping[str, Any]) -> list[str]:
+    """Why a durable reservation was not created by windows-target mode ([] = it was).
+
+    The source metadata and recovery identity are written before the clone request, so they exist for every
+    lifecycle state, including an interrupted clone that has no CyberRange description yet."""
+    errors = []
+    for column in ("source_metadata_json", "recovery_identity_json"):
+        try:
+            value = json.loads(held.get(column) or "")
+        except (TypeError, ValueError):
+            value = None
+        if not isinstance(value, dict) or value.get("template_vmid") != WIN_TEMPLATE_VMID:
+            errors.append(f"reservation {column} does not name the Windows template {WIN_TEMPLATE_VMID}")
+    return errors
 
 
 @dataclass(frozen=True)

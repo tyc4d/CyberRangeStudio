@@ -60,7 +60,7 @@ WINDOWS_PLAN = {
         {"id": "dc01", "role": "windows server", "image_hint": "os-windows-server-2019-eval",
          "runtime": "vm", "component_mode": "real",
          "guest": {"os_family": "windows", "os_release": "2019", "image_ref": None, "image_digest": None,
-                   "template_vmid": 80000, "cpu": 4, "memory_mib": 4096, "disk_gib": 50},
+                   "template_vmid": 80000, "cpu": 4, "memory_mib": 4096, "disk_gib": 32},
          "services": [{"name": "smb", "port": 445, "protocol": "tcp"}], "networks": ["inside"]},
         {"id": "attacker", "role": "attacker", "image_hint": "oss-attacker", "component_mode": "real",
          "networks": ["inside"]},

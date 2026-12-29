@@ -1199,6 +1199,17 @@ def _windows_vm_hosts(scenario_id: str) -> dict[str, dict[str, Any]]:
             if isinstance(vm, dict) and vm.get("deployable") and vm.get("deploy_backend") == "proxmox-windows-target"}
 
 
+def is_windows_vm_host(scenario_id: str, host_id: str) -> bool:
+    """True when this host is a windows-target VM of this scenario: named by the generated plan, or by a
+    windows-target lifecycle record (so a VM can still be removed after the plan changed). The backend applies
+    its own, stronger boundary from the durable reservation and the VM's identity."""
+    if host_id in _windows_vm_hosts(scenario_id):
+        return True
+    return any((entry.get("details") or {}).get("deploy_mode") == "windows-target"
+               and (entry.get("details") or {}).get("host_id") == host_id
+               for entry in _lifecycle_records(scenario_id))
+
+
 def do_up_windows_target(scenario_id: str, host_id: str) -> dict[str, Any]:
     """Explicit, Proxmox-only deploy of ONE isolated Windows VM host from the generated plan's vms manifest.
 
@@ -1209,9 +1220,17 @@ def do_up_windows_target(scenario_id: str, host_id: str) -> dict[str, Any]:
     vm_hosts = _windows_vm_hosts(scenario_id)
     if host_id not in vm_hosts:
         raise PlanError([f"host {host_id!r} is not a deployable windows-target VM in the generated plan"])
+    # What was approved must be what is deployed: the backend clones one fixed guest, so a plan that names
+    # another template, OS, release or size is refused here (and again inside the backend).
+    from app.deploy.backends import pve_access
+    guest = vm_hosts[host_id].get("guest")
+    mismatch = pve_access.windows_guest_spec_errors(guest)
+    if mismatch:
+        raise PlanError([f"host {host_id!r} does not match the Windows guest this backend deploys: "
+                         + "; ".join(mismatch)])
     backend = _proxmox_backend()
     try:
-        outcome = backend.up_windows_target(scenario_id, host_id=host_id)
+        outcome = backend.up_windows_target(scenario_id, host_id=host_id, guest=guest)
     except Exception as exc:
         outcome = {"ok": False, "state": "failed", "error": f"Windows VM deployment failed: {type(exc).__name__}"}
     success = outcome.get("ok") is True and outcome.get("state") == "running"
@@ -1230,6 +1249,8 @@ def do_down_windows_target(scenario_id: str, host_id: str) -> dict[str, Any]:
     scenario_id = validate_id(scenario_id)
     if deploy_backend() != "proxmox":
         raise PlanError(["windows-target teardown requires the Proxmox backend"])
+    if not is_windows_vm_host(scenario_id, host_id):
+        raise PlanError([f"host {host_id!r} is not a windows-target VM of this scenario; nothing was touched"])
     backend = _proxmox_backend()
     try:
         outcome = backend.down_windows_target(scenario_id, host_id=host_id)
@@ -1251,6 +1272,9 @@ def windows_vm_health(scenario_id: str, host_id: str) -> dict[str, Any]:
         return {"qga_reachable": False, "checks": [],
                 "error": "windows-target health requires the Proxmox backend"}
     try:
+        if not is_windows_vm_host(scenario_id, host_id):
+            return {"qga_reachable": False, "checks": [],
+                    "error": "this host is not a windows-target VM of this scenario"}
         backend = _proxmox_backend()
         return backend.windows_health_by_host(scenario_id, host_id=host_id)
     except Exception as exc:

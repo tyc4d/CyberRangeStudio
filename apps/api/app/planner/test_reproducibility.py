@@ -41,3 +41,39 @@ def test_horizon_step_is_not_reproducible():
         {"id": "a4", "name": "Provision a VMware Horizon desktop pool", "target_host_ref": "dc01"}, _ir())
     assert status == "not_reproducible"
     assert "Horizon" in reason
+
+
+# ---- review M3: only OS readiness/identity is reproducible; every attack step stays needs_vm
+
+import pytest
+
+
+@pytest.mark.parametrize("action", [
+    {"name": "在 Windows 利用漏洞取得系統權限"},
+    {"name": "Dump Windows LSASS credentials", "attack_technique": "T1003.001"},
+    {"name": "Windows CVE-2024-0001 RCE"},
+    {"name": "Read Windows OS version", "attack_technique": "T1082"},          # discovery is still an attack step
+    {"name": "Read Windows OS version", "attack_tactic": "discovery"},
+    {"name": "Run a PowerShell payload on the Windows server"},
+    {"name": "Move laterally to the Windows server over SMB"},
+    {"name": "Use the Windows server"},                                         # not a readiness check
+])
+def test_windows_attack_or_non_readiness_steps_are_never_reproducible(action):
+    status, reason = classify_action({"id": "a", "target_host_ref": "dc01", **action}, _ir())
+    assert status == "needs_vm", (action, status)
+    assert "not reproduced" in reason
+
+
+@pytest.mark.parametrize("service_change", [{"lab_enabled": False}, {"placement": "conflict"}])
+def test_readiness_step_is_not_reproducible_when_the_windows_service_is_disabled_or_in_conflict(service_change):
+    ir = _ir()
+    ir["services"][0].update(service_change)
+    status, _ = classify_action({"id": "a", "name": "Read Windows OS version", "target_host_ref": "dc01"}, ir)
+    assert status != "reproducible"
+
+
+@pytest.mark.parametrize("name", ["Read the Windows OS version", "Check the hostname of the Windows server",
+                                  "Windows Server boots and the guest agent answers", "確認 Windows 主機名稱"])
+def test_only_os_readiness_and_identity_steps_are_reproducible(name):
+    status, reason = classify_action({"id": "a", "name": name, "target_host_ref": "dc01"}, _ir())
+    assert status == "reproducible" and "OS-level Windows behavior only" in reason
