@@ -496,8 +496,18 @@ def list_live() -> list[dict[str, Any]]:
              "scenario_id": r["scenario_id"], "state": r["state"], "stop_requested": bool(r["stop_requested"]),
              "stop_reason": r["stop_reason"], "vmid": r["vmid"], "generation_id": r["generation_id"],
              "queue_position": positions[r["lab_id"]], "created_at": r["created_at"], "ready_at": r["ready_at"],
-             "expires_at": r["expires_at"], "error": r["error"], "cleanup_attempts": r["cleanup_attempts"]}
+             "expires_at": r["expires_at"], "error": r["error"], "cleanup_attempts": r["cleanup_attempts"],
+             "flag": _flag_summary(r["lab_id"])}
             for r in rows]
+
+
+def _flag_summary(lab_id: str) -> dict[str, Any] | None:
+    """State of the lab's flag round for the instructor view. No flag value exists in it."""
+    try:
+        from app.flags import planter, rounds
+        return planter.summary(rounds.for_lab(lab_id))
+    except Exception:
+        return None
 
 
 def capacity() -> dict[str, Any]:
@@ -708,6 +718,11 @@ def _provision(lab_id: str) -> None:
                         outcome.update(ok=False, state="failed", isolation_failed=True,
                                        error=isolation.get("error") or "lab isolation was not confirmed")
                         break
+            # The planter's Target identity; never stored, also not when the lab failed.
+            lab_nonce = outcome.pop("lab_nonce", None)
+            if success:
+                # Still under the backend lock, after isolation is proven and before the lab is handed out.
+                outcome["flag"] = _plant_flag(row, outcome, backend, lab_nonce)
     except _StoppedEarly:
         _finish(lab_id, "stopped")              # stopped before anything was created
         _promote_queue()
@@ -764,6 +779,34 @@ def _provision(lab_id: str) -> None:
     _promote_queue()
 
 
+def _plant_flag(row: dict[str, Any], outcome: dict[str, Any], backend: Any, lab_nonce: Any) -> dict[str, Any] | None:
+    """Plant the approved flag in THIS student's lab, addressed by what this ``up`` returned.
+
+    A kali-lab plants in the Target VM's container (its own VMID, reservation generation and lab nonce); the
+    student's terminal still reaches only Kali. The lab is handed out whatever the result: a lab can run with
+    a flag that is failed, unsupported or unknown, and scoring then stays closed for it. State only is returned.
+    """
+    try:
+        from app.flags import planter
+        common = {"backend": "proxmox", "scenario_id": row["scenario_id"], "lab_id": row["lab_id"],
+                  "owner_kind": "student", "owner_id": int(row["student_id"]), "deploy_mode": row["deploy_mode"],
+                  "transport": backend}
+        if row["deploy_mode"] == KALI_LAB:
+            from app.deploy.backends.pve_access import ROLE_TARGET, kali_vm_host_ids
+            context = planter.LabContext(
+                **common, role="target", vmid=outcome.get("target_vmid"),
+                host_id=kali_vm_host_ids(row["host_id"])[ROLE_TARGET],
+                generation_id=outcome.get("target_generation_id"), lab_host_id=row["host_id"],
+                lab_nonce=lab_nonce if isinstance(lab_nonce, str) else None)
+        else:
+            context = planter.LabContext(**common, role="worker", vmid=outcome.get("vmid"), host_id=row["host_id"],
+                                         generation_id=outcome.get("generation_id"))
+        return planter.summary(planter.plant_lab(context))
+    except Exception as exc:
+        log.warning("lab %s flag planting failed: %s", row["lab_id"], type(exc).__name__)
+        return {"round_id": None, "state": "unknown", "placement_verified": False, "error_code": "state_not_recorded"}
+
+
 def _held_reservation(backend: Any, scenario_id: str, host_id: str) -> dict[str, Any] | None:
     """This lab's durable backend reservation, read under the backend's own placement lock."""
     from app.deploy.backends.proxmox import _placement_lock, _reservations
@@ -816,6 +859,11 @@ def _cleanup(scenario_id: str, host_id: str, backend: Any = None, *, deploy_mode
 def _finish(lab_id: str, state: str) -> None:
     with _EXEC_LOCKS_GUARD:
         _EXEC_LOCKS.pop(lab_id, None)
+    try:
+        from app.flags import rounds
+        rounds.end_lab(lab_id)          # the lab is gone: its flag round stops being a live lab's round
+    except Exception:
+        log.warning("could not close the flag round of lab %s", lab_id)
     _update(lab_id, state=state, ended_at=time.time())
 
 

@@ -1788,7 +1788,10 @@ class ProxmoxBackend:
                                      vmid=vmid, state="active")
             pve_access.set_kali_lab_state(reservation_db, scenario_id, host_id, "active")
             result.update(ok=True, state="running", compose_sha256=digest,
-                          generation_id=_reservation(reservation_db, kali_vmid)["generation_id"])
+                          generation_id=_reservation(reservation_db, kali_vmid)["generation_id"],
+                          # For the flag planter's explicit Target context. Callers must not persist the nonce.
+                          target_generation_id=_reservation(reservation_db, target_vmid)["generation_id"],
+                          lab_nonce=lab["lab_nonce"])
             return result
         except (PveError, ProxmoxBackendError, AccessError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
             # The lab was never handed out: remove whatever exists, keep the /30 unless both VMs are proven gone.
@@ -2701,6 +2704,46 @@ class ProxmoxBackend:
                     raise ProxmoxBackendError("guest command requires verified worker isolation")
             return self._guest_exec(vmid, command, scenario_id=scenario_id,
                                     host_id=host_id, timeout=timeout)
+
+    @contextmanager
+    def fenced_guest_session(self, scenario_id: str, *, vmid: int, host_id: str, generation_id: str,
+                             lab_host_id: str | None = None, lab_nonce: str | None = None):
+        """One placement lock for a whole write + read-back inside one service container.
+
+        Before anything runs this proves, for exactly the VM the caller pinned: the matching active durable
+        reservation and its generation, no probe operation in flight, live ownership, verified isolation and,
+        for a kali-lab, the active lab record, its nonce and that the VM is the lab's Target (never Kali).
+        The lock is held until the block ends, so a stop, reset or redeploy cannot run in between.
+        Yields ``run(service_id, argv, timeout)``, which only ever runs ``docker compose exec -T``.
+        """
+        scenario_id, host_id = _safe_id(scenario_id, "scenario id"), _safe_id(host_id, "host id")
+        with _placement_lock(self.settings.reservation_db) as reservation_db:
+            held = _reservation(reservation_db, vmid)
+            if (held is None or held["scenario_id"] != scenario_id or held["host_id"] != host_id
+                    or held["vmid"] != vmid or held["state"] != "active"
+                    or not isinstance(generation_id, str) or not generation_id
+                    or not secrets.compare_digest(str(held["generation_id"] or ""), generation_id)):
+                raise ProxmoxBackendError("fenced guest session requires its matching active reservation generation")
+            if _active_probe_for_worker(reservation_db, vmid):
+                raise ProxmoxBackendError("fenced guest session is blocked by a probe operation on this worker")
+            config = self._assert_owned(vmid, scenario_id, host_id)
+            kali = _description(config.get("description", "")).get("deploy_mode") == pve_access.KALI_LAB_MODE
+            if kali or lab_host_id is not None or lab_nonce is not None:
+                lab = pve_access.kali_lab(reservation_db, scenario_id, _safe_id(lab_host_id or "", "host id"))
+                if (not kali or lab is None or lab["state"] != "active" or lab["target_vmid"] != vmid
+                        or not isinstance(lab_nonce, str) or not lab_nonce
+                        or not secrets.compare_digest(str(lab["lab_nonce"]), lab_nonce)):
+                    raise ProxmoxBackendError("fenced guest session requires the lab's own Target VM and nonce")
+                self._lab_vm_owned(reservation_db, lab, vmid, host_id)
+            isolation = self.isolation_report(scenario_id, vmid=vmid, host_id=host_id, reservation_db=reservation_db)
+            if not isolation.get("checked") or not isolation.get("isolated"):
+                raise ProxmoxBackendError("fenced guest session requires verified isolation")
+
+            def run(service_id: str, argv: list[str], timeout: int = 60) -> dict[str, Any]:
+                return self._guest_exec(vmid, _compose_command(scenario_id, "exec", "-T",
+                                                               _safe_id(service_id, "service id"), *argv),
+                                        scenario_id=scenario_id, host_id=host_id, timeout=timeout)
+            yield run
 
     @staticmethod
     def _probe_operation_id(operation_id: str) -> str:

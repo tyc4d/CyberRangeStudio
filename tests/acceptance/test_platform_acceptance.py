@@ -21,7 +21,8 @@ from app.cti import analysis
 from app.deploy.backends import proxmox, pve_access
 from app.deploy.backends.proxmox import ProxmoxBackend, _placement_lock, _reservations
 from app.deploy.backends.pve_access import KaliLabSettings
-from app.deploy.backends.test_kali_lab import Farm
+from app.flags import rounds
+from app.flags.test_deploy_paths import FlagFarm as Farm
 from app.deploy.pve_client import PveSettings
 from app.iac import generator
 from app.main import app
@@ -226,6 +227,94 @@ def test_brief_describes_only_the_callers_own_lab(platform):
     assert theirs["targets"][0]["ip"] != mine["targets"][0]["ip"]
     assert ok(alice.get("/api/student/lab/brief")) == mine
     assert platform.as_user("teach").get("/api/student/lab/brief").status_code == 403
+
+
+# ---------- automatic flag ----------
+
+def planted_flag(farm, vmid):
+    (flag,) = farm.guests[vmid].planted
+    return flag
+
+
+def test_flag_is_planted_in_each_students_target_and_scored_per_round(platform, tmp_path):
+    sid, _ = prepare(platform.api)
+    teach, alice, bob = (platform.as_user(n) for n in ("teach", "alice", "bob"))
+    # The approved plan created the exercise; it is assigned before anyone has deployed.
+    (exercise,) = ok(teach.get("/api/instructor/exercises"))["exercises"]
+    assert exercise["flag_source"] == "planted" and exercise["plan_flag"]["flag_placement"]["host"] == DB
+    ok(teach.post(f"/api/instructor/exercises/{sid}/assign", json={"usernames": ["alice", "bob"]}))
+    assert ok(alice.get("/api/student/exercise"))["exercise"]["flag_state"] == "planned"
+
+    start_lab(alice)
+    farm, vms = platform.farm, lab_vms(platform.farm)
+    assert list(farm.guests) == [vms["target"]]               # the Target VM, never Kali, never another lab
+    alices = planted_flag(farm, vms["target"])
+    assert list(farm.guests[vms["target"]].rows) == [(DB, "customer_records")]
+    mine = ok(alice.get("/api/student/exercise"))["exercise"]
+    assert mine["flag_state"] == "planted" and mine["objective"] == {"kind": "exfiltration"}
+    assert DB not in json.dumps(mine) and "customer_records" not in json.dumps(mine)
+
+    assert bob.post("/api/student/flag", json={"value": alices}).status_code == 409    # bob has no lab yet
+    start_lab(bob)
+    bob_target = next(v for v in farm.guests if v != vms["target"])
+    bobs = planted_flag(farm, bob_target)
+    assert bobs != alices
+    assert ok(bob.post("/api/student/flag", json={"value": alices}))["correct"] is False
+    assert ok(bob.post("/api/student/flag", json={"value": bobs}))["solved"] is True
+    assert ok(alice.post("/api/student/flag", json={"value": alices}))["solved"] is True
+
+    # The student's terminal still reaches only Kali; the Target was written by the platform alone.
+    assert ok(alice.post("/api/student/lab/exec", json={"command": "id"}))["exitcode"] == 0
+    assert [vmid for vmid, command in farm.execs if command[-1] == "id"] == [vms["attacker"]]
+
+    state = ok(teach.get(f"/api/instructor/exercises/{sid}/flag"))
+    assert {(r["username"], r["state"], r["reset_supported"]) for r in state["rounds"]} == {
+        ("alice", "planted", False), ("bob", "planted", False)}        # kali-lab reset is not supported
+    assert {lab["flag"]["state"] for lab in ok(teach.get("/api/instructor/labs"))["labs"]} == {"planted"}
+
+    # A new lab is a new round: the old flag stops scoring and the exercise is unsolved again.
+    ok(alice.post("/api/student/lab/stop"))
+    assert provisioning.wait_idle(20)
+    farm.guests.pop(vms["target"])
+    start_lab(alice)
+    renewed = planted_flag(farm, next(v for v in farm.guests if v != bob_target))
+    assert renewed not in (alices, bobs)
+    assert ok(alice.get("/api/student/exercise"))["exercise"]["solved"] is False
+    assert ok(alice.post("/api/student/flag", json={"value": alices}))["correct"] is False
+    assert ok(alice.post("/api/student/flag", json={"value": renewed}))["solved"] is True
+
+    # No flag and no key in the IR, the generated Compose and env, the guests' files, the PVE request
+    # journal, the lab / deployment / auth records, or any API answer above.
+    key = next(iter(json.loads((tmp_path / "flag-keys.json").read_text())["keys"].values()))
+    disk = b"\n".join(p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and p.name != "flag-keys.json")
+    guest_files = json.dumps([vm.get("files", {}) for vm in farm.vms.values()])
+    kept = json.dumps([store.get(sid), farm.records, provisioning.list_live(), rounds.scenario_rounds(sid, include_superseded=True),
+                       state, ok(teach.get(f"/api/deploy/{sid}/records"))]) + guest_files
+    for secret in (alices, bobs, renewed, key):
+        assert secret.encode() not in disk and secret not in kept
+
+
+def test_lab_runs_with_a_failed_flag_and_scoring_stays_closed(platform):
+    sid, _ = prepare(platform.api)
+    teach, alice = platform.as_user("teach"), platform.as_user("alice")
+    ok(teach.post(f"/api/instructor/exercises/{sid}/assign", json={"usernames": ["alice"]}))
+    real = Farm.guest
+
+    def read_only(self, vmid, vm, command):                  # the database refuses the write
+        if "exec" in command and "psql" in command and "BEGIN" in command[-1]:
+            return 1, ""
+        return real(self, vmid, vm, command)
+
+    Farm.guest = read_only
+    try:
+        start_lab(alice)
+    finally:
+        Farm.guest = real
+    assert ok(alice.get("/api/student/lab"))["state"] == "ready"
+    (lab,) = ok(teach.get("/api/instructor/labs"))["labs"]
+    assert (lab["flag"]["state"], lab["flag"]["error_code"]) == ("failed", "write_failed")
+    refused = alice.post("/api/student/flag", json={"value": "CR{" + "0" * 32 + "}"})
+    assert refused.status_code == 409 and refused.json()["detail"]["flag_state"] == "failed"
 
 
 # ---------- instructor controls ----------

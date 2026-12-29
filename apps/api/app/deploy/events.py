@@ -25,10 +25,12 @@ log = logging.getLogger(__name__)
 
 # The stages each path can reach, in order. "cleanup" is not listed: it only happens after a failure.
 STAGES: dict[tuple[str, str], list[str]] = {
-    ("proxmox", "up"): ["preflight", "vm_clone", "vm_start", "files", "compose_up", "isolation", "ready"],
-    ("proxmox", "reset"): ["preflight", "vm_stop", "rollback", "vm_start", "isolation", "compose_up", "ready"],
-    ("local-docker", "up"): ["preflight", "compose_up", "isolation"],
+    ("proxmox", "up"): ["preflight", "vm_clone", "vm_start", "files", "compose_up", "isolation", "ready", "flag"],
+    ("proxmox", "reset"): ["preflight", "vm_stop", "rollback", "vm_start", "isolation", "compose_up", "ready", "flag"],
+    ("local-docker", "up"): ["preflight", "compose_up", "isolation", "flag"],
 }
+# "flag" is the automatic flag planting: it starts only when the scenario has a planted exercise, and it
+# ends "ok" only after the flag was read back from the lab. A lab without one never reaches the stage.
 _MAX_SCENARIOS = 200
 _MAX_DETAIL = 500
 

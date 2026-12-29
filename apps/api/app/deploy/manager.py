@@ -878,6 +878,54 @@ def _training_access_response(access: Any, outcome: dict[str, Any]) -> dict[str,
     return response
 
 
+def _flag_lab_id(scenario_id: str, backend: str) -> str | None:
+    """The lab id the active instructor deployment's flag round is filed under, from its own up record."""
+    for entry in _lifecycle_records(scenario_id):
+        details = entry.get("details") or {}
+        if (details.get("backend") or "local-docker") != backend:
+            continue
+        if entry.get("action") == "down" and entry.get("state") in {"stopped", "removed"}:
+            return None
+        if entry.get("action") == "up" and entry.get("state") == "running" and details.get("flag_lab_id"):
+            return str(details["flag_lab_id"])
+    return None
+
+
+def _plant_flag(scenario_id: str, *, backend: str, lab_id: str, deploy_mode: str = "analysis",
+                transport: Any = None, vmid: Any = None, generation_id: Any = None) -> dict[str, Any] | None:
+    """Plant the approved flag in the instructor lab that is up now, as the real ``flag`` stage.
+
+    The worker is the one this deployment itself pinned (VMID and reservation generation); the planter
+    proves it again under the backend's lock before it writes. The outcome never changes whether the
+    deployment succeeded: a running lab can have a flag that is failed, unsupported or unknown.
+    Returns state only (no flag, no guest output), or None when this scenario plants no flag.
+    """
+    from app.flags import planter
+    proxmox = backend == "proxmox"
+    context = planter.LabContext(
+        backend=backend, scenario_id=scenario_id, lab_id=lab_id, owner_kind="instructor", owner_id=None,
+        deploy_mode=deploy_mode, role="worker", transport=transport,
+        vmid=vmid if isinstance(vmid, int) and not isinstance(vmid, bool) else None,
+        host_id="worker" if proxmox else None,
+        generation_id=generation_id if isinstance(generation_id, str) else None)
+    result = planter.plant_lab(context, on_start=lambda: events.stage("flag"))
+    if result is None:
+        return None
+    planted = result.get("state") == "planted"
+    events.close(planted, None if planted else f"{result.get('state')}: {result.get('error_code')}")
+    return planter.summary(result)
+
+
+def _end_flag_round(lab_id: str | None) -> None:
+    if not lab_id:
+        return
+    try:
+        from app.flags import rounds
+        rounds.end_lab(lab_id)
+    except Exception:
+        pass        # bookkeeping only; teardown already happened
+
+
 def do_up(scenario_id: str, expose: str = "internal", lan_host: str | None = None,
           deploy_mode: str = "analysis") -> dict[str, Any]:
     """Deploy one scenario (see ``_do_up``) and publish the stages it reaches to live viewers."""
@@ -927,9 +975,15 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
             live = live_containers(scenario_id)
             if (live["state"] == "running" and
                     existing["details"].get("compose_source_sha256") == source_digest):
+                # The same lab keeps its flag round; planting again is idempotent and re-proves the read-back.
+                lab_id = existing["details"].get("flag_lab_id") or f"inst-{existing.get('generation_id')}"
+                flag = _plant_flag(scenario_id, backend="proxmox", lab_id=lab_id, transport=_proxmox_backend(),
+                                   vmid=existing["vmid"], generation_id=existing.get("generation_id"),
+                                   deploy_mode=str(existing["details"].get("deploy_mode") or "analysis"))
                 audit = record(scenario_id, "up", "running", {**existing["details"], "already_running": True,
-                                                                 "isolation": existing_isolation})
-                return {**live, "ok": True, "already_running": True, "backend": "proxmox",
+                                                                 "isolation": existing_isolation,
+                                                                 "flag_lab_id": lab_id, "flag": flag})
+                return {**live, "ok": True, "already_running": True, "backend": "proxmox", "flag": flag,
                         "deployment_record": audit, "host_isolation": existing_isolation,
                         "command_result": {"returncode": 0, "stdout": "", "stderr": "already running"}}
             return {"scenario_id": scenario_id, "project_name": project_name(scenario_id), "backend": "proxmox",
@@ -969,9 +1023,17 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
                     outcome["recoverable_orphan"] = {"vmid": outcome["vmid"], "scenario_id": scenario_id,
                                                      "host_id": "worker", "state": "isolation_unconfirmed"}
                 events.close("recoverable_orphan" not in outcome)
+        flag, flag_lab_id = None, None
+        if success:
+            # After the worker is up, owned and proven isolated; before the deployment is reported ready.
+            flag_lab_id = f"inst-{outcome.get('generation_id')}"
+            flag = _plant_flag(scenario_id, backend="proxmox", lab_id=flag_lab_id, transport=backend,
+                               vmid=outcome.get("vmid"), generation_id=outcome.get("generation_id"),
+                               deploy_mode=deploy_mode)
         state = "running" if success else str(outcome.get("state") or "failed")
         details = {"backend": "proxmox", "vmid": outcome.get("vmid"), "host_id": "worker",
-                   "generation_id": outcome.get("generation_id"),
+                   "generation_id": outcome.get("generation_id"), "deploy_mode": deploy_mode,
+                   "flag_lab_id": flag_lab_id, "flag": flag,
                    "compose_sha256": source_digest, "compose_source_sha256": source_digest,
                    "proxmox_compose_sha256": outcome.get("compose_sha256"),
                    "isolation": isolation or outcome.get("isolation"),
@@ -992,6 +1054,7 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
                 "command_result": {"returncode": 0 if outcome.get("ok") else 2,
                                    "stdout": "", "stderr": "" if outcome.get("ok") else str(outcome.get("error", state))},
                 "deployment_record": audit, "preflight": outcome.get("preflight"), "host_isolation": isolation,
+                "flag": flag,
                 **({"deploy_mode": "training", "access": _training_access_response(student_access, outcome)}
                    if deploy_mode == "training" else {})}
     if expose not in {"internal", "lan"}:
@@ -1028,9 +1091,12 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
         if healthy:
             # Same generated environment is already up and healthy: starting it again must
             # not recreate the database or move published ports.
+            lab_id = _flag_lab_id(scenario_id, "local-docker") or f"local-{secrets.token_hex(8)}"
+            flag = _plant_flag(scenario_id, backend="local-docker", lab_id=lab_id)
             audit = record(scenario_id, "up", "running", {"already_running": True, "compose_sha256": fingerprint,
-                                                          "published_ports": before["published_ports"]})
-            return {**before, "ok": True, "already_running": True,
+                                                          "published_ports": before["published_ports"],
+                                                          "flag_lab_id": lab_id, "flag": flag})
+            return {**before, "ok": True, "already_running": True, "flag": flag,
                     "message": "環境已在執行且與目前的 IaC 相同；沒有重建任何容器，連接埠維持不變。",
                     "command_result": {"returncode": 0, "stdout": "", "stderr": "already running; nothing changed"},
                     "deployment_record": audit, "expose": expose, "lan_host": resolved_host, "attempts": [],
@@ -1109,10 +1175,14 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
                                   "host_ip": bind_ip, "host_port": assigned})
         except (FileNotFoundError, PlanError):
             published = []
+    flag, flag_lab_id = None, None
+    if success:
+        flag_lab_id = f"local-{secrets.token_hex(8)}"        # a new local environment is a new lab
+        flag = _plant_flag(scenario_id, backend="local-docker", lab_id=flag_lab_id)
     if not success:
         live = {**live, "state": "error", "error": result["stderr"] or live.get("error")}
     details = {"exit_code": result["returncode"], "stdout": result["stdout"], "stderr": result["stderr"],
-               "backend": "local-docker",
+               "backend": "local-docker", "flag_lab_id": flag_lab_id, "flag": flag,
                "expose": expose, "password_set": password is not None, "attempts": attempts,
                "host_isolation": isolation, "compose_sha256": fingerprint if success else None,
                "replaced_existing_environment": replacing, **live, "published_ports": published}
@@ -1124,7 +1194,7 @@ def _do_up(scenario_id: str, expose: str, lan_host: str | None, deploy_mode: str
     response = {**live, "ok": success, "command_result": result, "deployment_record": audit,
                 "expose": expose, "lan_host": resolved_host, "attempts": attempts,
                 "published_ports": published, "isolation_preflight": preflight, "capacity": capacity,
-                "already_running": False, "replaced_existing_environment": replacing}
+                "already_running": False, "replaced_existing_environment": replacing, "flag": flag}
     if success and replacing:
         response["message"] = ("部署前已有這個情境的容器，且 IaC 與上次部署不同（或環境不完整）；"
                                "已依目前的 IaC 重建，資料庫等服務的資料已重設，對外連接埠可能改變。")
@@ -1338,6 +1408,7 @@ def do_down(scenario_id: str) -> dict[str, Any]:
                 "command_result": {"returncode": 2, "stdout": "", "stderr": conflict}}
     if selected == "proxmox":
         existing = _active_proxmox_deployment(scenario_id)
+        flag_lab_id = _flag_lab_id(scenario_id, "proxmox")
         orphan_record = existing is not None and existing.get("orphan") is True
         host_id = existing.get("host_id", "worker") if existing is not None else "worker"
         try:
@@ -1357,6 +1428,8 @@ def do_down(scenario_id: str) -> dict[str, Any]:
                         "vmid": existing.get("vmid"),
                         "error": "deployment record has no matching durable PVE reservation; manual reconciliation required"}
         recovered = recovery.get("ok") is True and recovery.get("found") is True
+        if recovered:
+            _end_flag_round(flag_lab_id)
         audit = record(scenario_id, "down", "stopped" if recovered else "failed",
                        {"backend": "proxmox", "vmid": recovery.get("vmid") or (existing or {}).get("vmid"),
                         "host_id": host_id, "recovered_reservation": True,
@@ -1367,8 +1440,11 @@ def do_down(scenario_id: str) -> dict[str, Any]:
                 "state": "stopped" if recovered else "failed", "ok": recovered,
                 "command_result": {"returncode": 0 if recovered else 2, "stdout": "", "stderr": error},
                 "deployment_record": audit}
+    flag_lab_id = _flag_lab_id(scenario_id, "local-docker")
     result = _compose_command(scenario_id, "down", ["-v", "--remove-orphans"], timeout=180)
     state = "stopped" if result["returncode"] == 0 else "failed"
+    if state == "stopped":
+        _end_flag_round(flag_lab_id)
     removed_images = _remove_local_images(scenario_id) if result["returncode"] == 0 else []
     details = {"exit_code": result["returncode"], "stdout": result["stdout"], "stderr": result["stderr"],
                "backend": "local-docker", "removed_local_images": removed_images}
@@ -1406,10 +1482,17 @@ def _do_reset(scenario_id: str) -> dict[str, Any]:
     except Exception as exc:
         outcome = {"ok": False, "state": "failed", "error": f"Proxmox reset failed: {type(exc).__name__}"}
     success = outcome.get("ok") is True
+    flag = None
+    if success:
+        # The rollback removed the planted flag (it is not in the snapshot): same lab, same round, plant again.
+        lab_id = _flag_lab_id(scenario_id, "proxmox") or f"inst-{existing.get('generation_id')}"
+        flag = _plant_flag(scenario_id, backend="proxmox", lab_id=lab_id, transport=_proxmox_backend(),
+                           vmid=existing["vmid"], generation_id=existing.get("generation_id"),
+                           deploy_mode=str((existing.get("details") or {}).get("deploy_mode") or "analysis"))
     audit = record(scenario_id, "reset", "running" if success else "failed",
                    {"backend": "proxmox", "vmid": existing["vmid"], "host_id": existing["host_id"],
-                    "result": outcome})
+                    "result": outcome, "flag": flag})
     return {"scenario_id": scenario_id, "project_name": project_name(scenario_id), "backend": selected,
-            "state": "running" if success else "failed", "ok": success, "result": outcome,
+            "state": "running" if success else "failed", "ok": success, "result": outcome, "flag": flag,
             "deployment_record": audit}
 

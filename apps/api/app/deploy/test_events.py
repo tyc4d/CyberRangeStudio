@@ -75,7 +75,8 @@ def pve(monkeypatch, tmp_path):
 
 def test_proxmox_up_emits_every_stage_in_order(pve):
     assert manager.do_up(SCENARIO)["ok"] is True
-    assert stages() == done(*events.STAGES[("proxmox", "up")])
+    # This scenario has no planted exercise, so the planned "flag" stage is never reached.
+    assert stages() == done(*events.STAGES[("proxmox", "up")][:-1]) and events.STAGES[("proxmox", "up")][-1] == "flag"
     first, last = history()[0], history()[-1]
     assert (first["type"], first["stages"]) == ("run_started", events.STAGES[("proxmox", "up")])
     assert (last["type"], last["ok"], last["state"]) == ("run_finished", True, "running")
@@ -147,7 +148,8 @@ def test_reset_emits_its_own_stages(pve, monkeypatch):
     monkeypatch.setattr(proxmox, "_reservation", lambda *_: held)
     monkeypatch.setattr(proxmox, "_active_probe_for_worker", lambda *_: None)
     assert manager.do_reset(SCENARIO)["ok"] is True
-    assert stages() == done(*events.STAGES[("proxmox", "reset")])
+    # This scenario has no planted exercise, so the planned "flag" stage is never reached.
+    assert stages() == done(*events.STAGES[("proxmox", "reset")][:-1]) and events.STAGES[("proxmox", "reset")][-1] == "flag"
     pve._get.return_value = {"status": "stopped"}   # nothing to stop: the stage must not be claimed
     manager.do_reset(SCENARIO)
     assert "vm_stop" not in dict(stages())
@@ -186,7 +188,8 @@ def local(monkeypatch):
 
 def test_local_up_emits_only_stages_that_exist_there(local):
     assert manager.do_up(SCENARIO)["ok"] is True
-    assert stages() == done(*events.STAGES[("local-docker", "up")])
+    # This scenario has no planted exercise, so the planned "flag" stage is never reached.
+    assert stages() == done(*events.STAGES[("local-docker", "up")][:-1]) and events.STAGES[("local-docker", "up")][-1] == "flag"
 
 
 def test_already_running_environment_claims_no_start(local):
