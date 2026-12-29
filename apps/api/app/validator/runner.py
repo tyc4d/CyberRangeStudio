@@ -529,6 +529,11 @@ def _build_substitutes(components: list[dict[str, Any]]) -> list[dict[str, Any]]
             # Only a recorded original is named. An unknown one stays unknown: the stand-in's own
             # id is not "the software in the source".
             entry["real"] = real
+        if component.get("substitute_basis") or component.get("substitute_origin"):
+            # Who chose this substitute, as its own field so a reader can word it in its language
+            # and show it whether or not the difference sentence is a stock one.
+            entry["chosen_by"] = ("machine" if component.get("substitute_origin") == "machine"
+                                  else str(component["substitute_basis"]))
         if component.get("substitute_basis"):
             picked = "；由系統自動補齊，未經人員逐項確認" if component.get("substitute_origin") == "machine" else ""
             entry["difference"] = f"{difference}（依據：{component['substitute_basis']}{picked}）"

@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 
 from app import store
-from app.auth import SOCKET_PROTOCOL, STAFF_ONLY, require_instructor_socket
+from app.auth import SOCKET_PROTOCOL, STAFF_ONLY, instructor_session, require_instructor_socket
 from app.deploy import events, manager
 from app.iac.generator import PlanError, inventory_confirmation_message, inventory_plan_blockers, validate_id
 from app.planner.approval import topology_approval_state
@@ -138,12 +138,16 @@ def deployment_records(scenario_id: str, limit: int = 100):
 
 
 @socket_router.websocket("/{scenario_id}/events")
-async def deployment_events(websocket: WebSocket, scenario_id: str):
+async def deployment_events(websocket: WebSocket, scenario_id: str,
+                            user: dict = Depends(require_instructor_socket)):
     """Stage events of the current or last deployment, then live ones. Read-only.
 
     Access is the same as for the REST routes here: the source-address rule (applied to
-    WebSockets by ``app.net_guard.WebSocketGuard``) and an instructor session.
+    WebSockets by ``app.net_guard.WebSocketGuard``) and an instructor session. The session
+    is checked when the socket opens AND before every event it sends: after a logout, or
+    once the session expires, the socket is closed and gets nothing more.
     """
+    session = user.get("session")  # absent only when a test replaced the role check
     try:
         scenario_id = validate_id(scenario_id)
     except PlanError:
@@ -152,19 +156,28 @@ async def deployment_events(websocket: WebSocket, scenario_id: str):
     # A browser that offered the session subprotocol must get that subprotocol back.
     offered = websocket.headers.get("sec-websocket-protocol", "")
     await websocket.accept(subprotocol=SOCKET_PROTOCOL if offered.split(",")[0].strip() == SOCKET_PROTOCOL else None)
-    queue, replay = events.subscribe(scenario_id)
+    queue, replay = events.subscribe(scenario_id, session)
 
-    async def send() -> None:
+    def live() -> bool:
+        return session is None or instructor_session(session) is not None
+
+    async def send(scope: anyio.CancelScope) -> None:
         try:
             await websocket.send_json({"type": "replay", "events": replay})
             while True:
-                await websocket.send_json(await queue.get())
+                event = await queue.get()
+                if event is events.REVOKED or not live():
+                    # The session ended. This event and every later one stay unsent.
+                    await websocket.close(code=1008, reason="session ended")
+                    scope.cancel()
+                    return
+                await websocket.send_json(event)
         except (WebSocketDisconnect, RuntimeError):
             pass  # the client has gone; the receive loop below ends for the same reason
 
     try:
         async with anyio.create_task_group() as tasks:
-            tasks.start_soon(send)
+            tasks.start_soon(send, tasks.cancel_scope)
             while (await websocket.receive())["type"] != "websocket.disconnect":
                 pass  # nothing is accepted from the client
             tasks.cancel_scope.cancel()

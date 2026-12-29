@@ -417,6 +417,18 @@ class ValidationRunnerTests(unittest.TestCase):
         self.assertEqual(by_ref["web"]["substitute"], "nginx")
         self.assertIn("Microsoft IIS", by_ref["web"]["difference"])
         # Plain substitute with no original falls back to its component/image hint.
+        # Who chose a substitute is its own field, also when the difference is a stock sentence (fifth review).
+        self.assertEqual((by_ref["web"]["chosen_by"], by_ref["web"].get("difference_default")),
+                         ("catalogue_substitute", True))
+        chosen = runner._build_substitutes([
+            {"host_id": "a", "component": "nginx", "substitute_for": "IIS", "substitute_basis": "user_chosen"},
+            {"host_id": "b", "component": "nginx", "substitute_for": "IIS", "substitute_basis": "user_chosen",
+             "substitute_origin": "machine"},
+            {"host_id": "c", "component": "nginx", "substitute_for": "IIS", "substitute_basis": "user_chosen",
+             "fidelity_difference": "TLS 1.0 is not offered"}])
+        self.assertEqual([s["chosen_by"] for s in chosen], ["user_chosen", "machine", "user_chosen"])
+        self.assertEqual([s.get("difference_default") for s in chosen], [True, True, None])
+        self.assertIn("TLS 1.0 is not offered", chosen[2]["difference"])
         # No original is recorded for the plain demo host: it stays unknown, never "demo-api".
         self.assertNotIn("real", by_ref["h1"])
 

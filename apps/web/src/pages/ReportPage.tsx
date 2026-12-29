@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { joinList, live, t, type MsgKey } from "../i18n";
 import { Link } from "react-router-dom";
 import type { CheckStatus, ScenarioIR, ValidationCheck, ValidationReport } from "@contracts";
-import { substituteRows, VersionBasisCard } from "../components/VersionBasis";
+import { SUBSTITUTE_BASIS, substituteRows, VersionBasisCard } from "../components/VersionBasis";
 import { AttackReplay } from "../components/AttackReplay";
 import { api } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
@@ -74,6 +74,24 @@ function Bi({ text, rules, max }: { text?: string | null; rules: Rule[]; max?: n
   const s = localized(text, rules);
   if (s === null) return <span className="muted">—</span>;
   return <span style={{ overflowWrap: "anywhere" }}>{max && s.length > max ? `${s.slice(0, max)}…` : s}</span>;
+}
+
+/* A substitute as the report recorded it. The stored "difference" may be a stock sentence (it only restates the
+ * names in the row and the limit under the table) and may end with who chose the substitute. Reports made before
+ * these were separate fields carry both inside the text, so they are recognised by content. */
+type UsedSubstitute = NonNullable<NonNullable<ValidationReport["fidelity"]>["substitutes_used"]>[number];
+const STOCK_DIFFERENCE = [
+  /^以 .+ 頂替 .+；不會重現原始軟體或其弱點$/, /^deployed as .+ in place of .+; does not reproduce that software or its vulnerabilities$/, // i18n-ignore: matches text the validator stored, not UI text
+  /^harmless (Python|local) demo behavior; (it )?does not reproduce .+ vulnerabilit(y|ies)$/, /^無害的.+示範行為；不會重現.+弱點$/, // i18n-ignore: matches text the validator stored, not UI text
+];
+const BASIS_TAIL = /（依據：([a-z_]+)(；由系統自動補齊，未經人員逐項確認)?）$/; // i18n-ignore: matches text the validator stored, not UI text
+function substituteInfo(x: UsedSubstitute): { own?: string; chosen?: string } {
+  const raw = x.difference ?? "";
+  const tail = raw.match(BASIS_TAIL);
+  const sentence = (tail ? raw.slice(0, tail.index) : raw).trim();
+  const chosen = x.chosen_by ?? (tail ? (tail[2] ? "machine" : tail[1]) : undefined);
+  const stock = x.difference_default ?? STOCK_DIFFERENCE.some((r) => r.test(sentence));
+  return { own: stock || !sentence ? undefined : sentence, chosen };
 }
 
 const isReport = (x: any): x is ValidationReport => !!x && typeof x === "object" && !!x.levels && Array.isArray(x.checks);
@@ -254,8 +272,8 @@ function Body({ ir }: { ir: ScenarioIR }) {
   // also when the report listed none.
   // Differences as this report recorded them. One written for several substitutes is shown once.
   const diffCount = new Map<string, number>();
-  // A stock difference only restates the names in the row and the common limit under the table: it is not shown.
-  const ownDiff = (x: { difference?: string; difference_default?: boolean }) => (x.difference && !x.difference_default ? x.difference : undefined);
+  const ownDiff = (x: UsedSubstitute) => substituteInfo(x).own;
+  const chosenBy = [...new Set((f?.substitutes_used ?? []).map((x) => substituteInfo(x).chosen).filter((c): c is string => !!c))];
   (f?.substitutes_used ?? []).forEach((x) => { const d = ownDiff(x); if (d) diffCount.set(d, (diffCount.get(d) ?? 0) + 1); });
   const sharedDiff = new Set([...diffCount].filter(([, n]) => n > 1).map(([d]) => d));
   const subsNow = substituteRows(ir).filter((r) => r.original).map((r) => `${r.hostId}|${r.image ?? ""}|${r.original}`).sort().join(";");
@@ -317,7 +335,6 @@ function Body({ ir }: { ir: ScenarioIR }) {
                   <div className="mono muted">
                     {basis.length === 0 ? t("rp.noLevelChecks") : t("rp.counts", { p: count(basis, "PASS"), pa: count(basis, "PARTIAL"), f: count(basis, "FAIL"), n: count(basis, "NOT_TESTED") })}
                   </div>
-                  {chain && legacy && <div className="status-PARTIAL">{t("rp.legacy.chain")}</div>}
                   {chain && report.full_chain_capped && <div className="status-PARTIAL" data-testid="chain-capped">{t("rp.chain.capped")}</div>}
                   {chain && report.chain_validation?.checked && report.chain_validation.passes && (
                     <div className="muted">{t("rp.chain.checkedAt", { time: fmtTime(report.chain_validation.checked_at) })}</div>
@@ -355,7 +372,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
                     <h3 style={{ marginBottom: 8 }}>{t("rp.subs")}</h3>
                     <div style={{ overflowX: "auto" }}>
                       <table className="tbl tbl-stack">
-                        <thead><tr><th>{t("tr.host")}</th><th>{t("rp.col.real")}</th><th>{t("rp.col.sub")}</th></tr></thead>
+                        <thead><tr><th>{t("tr.host")}</th><th>{t("rp.col.real")}</th><th>{t("rp.col.sub")}</th><th>{t("sub.who")}</th></tr></thead>
                         <tbody>
                           {f.substitutes_used.map((s, i) => (
                             <tr key={i}>
@@ -366,6 +383,8 @@ function Body({ ir }: { ir: ScenarioIR }) {
                                 {/* A difference recorded for this substitute alone stays with its row. */}
                                 {ownDiff(s) && !sharedDiff.has(ownDiff(s)!) && <div className="muted" style={{ fontSize: 13, marginTop: 2 }} data-testid="sub-difference">{ownDiff(s)}</div>}
                               </td>
+                              {/* Who chose it, as this report recorded. The automatic fill is never shown as a person's choice. */}
+                              <td data-label={t("sub.who")} data-testid="sub-chosen">{(() => { const c = substituteInfo(s).chosen; return c ? SUBSTITUTE_BASIS[c]?.label ?? c : <span className="muted">—</span>; })()}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -373,6 +392,8 @@ function Body({ ir }: { ir: ScenarioIR }) {
                     </div>
                     {/* A difference several substitutes share is said once for the table, as recorded; then the common limit. */}
                     {[...sharedDiff].map((d) => <div key={d} className="muted" style={{ fontSize: 13, marginTop: 6 }} data-testid="sub-difference-shared">{d}</div>)}
+                    {/* What each kind of choice means, once per kind that occurs in this report. */}
+                    {chosenBy.filter((c) => SUBSTITUTE_BASIS[c]).map((c) => <div key={c} className="muted" style={{ fontSize: 13, marginTop: 6 }}><strong>{SUBSTITUTE_BASIS[c].label}</strong> {SUBSTITUTE_BASIS[c].explain}</div>)}
                     <div className="muted" style={{ fontSize: 13, marginTop: 6 }}>{t("sub.noteReport")}</div>
                   </div>
                 ) : null}

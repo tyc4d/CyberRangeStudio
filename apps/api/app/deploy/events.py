@@ -145,17 +145,51 @@ def run(scenario_id: str, action: str, backend: str) -> Iterator[Callable[[dict[
         _current.reset(token)
 
 
-def subscribe(scenario_id: str) -> tuple[asyncio.Queue, list[dict[str, Any]]]:
-    """Register the calling event loop and return its queue with the events so far. No event is lost or doubled."""
+# Put on a subscriber's queue to tell its socket to close: the session it was opened with is gone.
+REVOKED: dict[str, Any] = {"type": "session_revoked"}
+_sessions: dict[int, str] = {}   # id(queue) -> the session token the socket was opened with
+
+
+def subscribe(scenario_id: str, session: str | None = None) -> tuple[asyncio.Queue, list[dict[str, Any]]]:
+    """Register the calling event loop and return its queue with the events so far. No event is lost or doubled.
+
+    ``session`` is the session token the socket was opened with, so the socket can be closed when
+    that session is revoked.
+    """
     queue: asyncio.Queue = asyncio.Queue()
     with _lock:
         _subscribers.setdefault(scenario_id, set()).add((asyncio.get_running_loop(), queue))
+        if session:
+            _sessions[id(queue)] = session
         replay = [event for item in _runs.get(scenario_id, []) for event in item.events]
     return queue, sorted(replay, key=lambda event: event["seq"])
 
 
+def revoke_session(session: str) -> int:
+    """Tell every socket opened with this session to close. Returns how many were told.
+
+    Called when a session ends (logout). Thread-safe; never raises. A socket also checks its
+    session before each event it sends, which covers a session that expires or is deleted
+    without this call.
+    """
+    told = 0
+    if not session:
+        return told
+    with _lock:
+        targets = [(loop, queue) for entries in _subscribers.values() for loop, queue in entries
+                   if _sessions.get(id(queue)) == session]
+    for loop, queue in targets:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, REVOKED)
+            told += 1
+        except RuntimeError:  # that client's event loop is closed
+            pass
+    return told
+
+
 def unsubscribe(scenario_id: str, queue: asyncio.Queue) -> None:
     with _lock:
+        _sessions.pop(id(queue), None)
         left = {entry for entry in _subscribers.get(scenario_id, set()) if entry[1] is not queue}
         if left:
             _subscribers[scenario_id] = left

@@ -619,6 +619,56 @@ class AccessTests(TraceFixture):
             self.assertEqual(socket.accepted_subprotocol, "cr-session")
             self.assertEqual(socket.receive_json()["type"], "replay")
 
+    def _publish(self):
+        from app.deploy import events
+
+        with events.run("s1", "up", "local-docker") as finish:
+            finish({"ok": True, "state": "running"})
+
+    def test_logout_closes_the_event_socket_and_no_later_event_is_sent(self):
+        """Fifth review P1: a socket must not outlive the session it was opened with."""
+        from starlette.websockets import WebSocketDisconnect
+        from app.deploy import events
+
+        headers = self.login("teach", "teach-pass")
+        token = headers["Authorization"].split()[1]
+        with self.client.websocket_connect("/api/deploy/s1/events", subprotocols=["cr-session", token]) as socket:
+            self.assertEqual(socket.receive_json()["type"], "replay")
+            self._publish()                                   # while the session stands, events arrive
+            self.assertEqual(socket.receive_json()["type"], "run_started")
+            while socket.receive_json()["type"] != "run_finished":
+                pass
+            self.assertEqual(self.client.post("/api/auth/logout", headers=headers).status_code, 200)
+            self.assertEqual(self.client.get("/api/deploy/s1/records", headers=headers).status_code, 401)
+            self._publish()                                   # a new run after the logout
+            with self.assertRaises(WebSocketDisconnect) as closed:
+                socket.receive_json()                         # the next thing the socket gets is the close
+            self.assertEqual(closed.exception.code, 1008)
+        self.assertEqual(events._subscribers, {})
+        self.assertEqual(events._sessions, {})
+
+    def test_a_session_that_ends_without_a_logout_also_stops_the_event_socket(self):
+        """Expiry or deletion has no hook: the socket checks its session before each event it sends."""
+        from starlette.websockets import WebSocketDisconnect
+
+        token = self.login("teach", "teach-pass")["Authorization"].split()[1]
+        with self.client.websocket_connect("/api/deploy/s1/events", headers={"Authorization": f"Bearer {token}"}) as socket:
+            self.assertEqual(socket.receive_json()["type"], "replay")
+            store_auth.delete_session(token)                  # no logout route, no revoke call
+            self._publish()
+            with self.assertRaises(WebSocketDisconnect) as closed:
+                socket.receive_json()                         # run_started is NOT delivered
+            self.assertEqual(closed.exception.code, 1008)
+
+    def test_one_logout_leaves_another_instructors_socket_open(self):
+        store_auth.create_user("teach2", "teach2-pass", "instructor")
+        first, second = self.login("teach", "teach-pass"), self.login("teach2", "teach2-pass")
+        with self.client.websocket_connect("/api/deploy/s1/events", headers=second) as socket:
+            socket.receive_json()
+            self.assertEqual(self.client.post("/api/auth/logout", headers=first).status_code, 200)
+            self._publish()
+            self.assertEqual(socket.receive_json()["type"], "run_started")
+
     def test_the_student_lab_routes_do_not_go_through_the_instructor_routes(self):
         """The student flow is /api/student (provisioning). A student session works there and nowhere above."""
         student = self.login("alice", "alice-pass")

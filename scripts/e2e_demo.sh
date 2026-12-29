@@ -9,6 +9,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPORT="${REPORT:-$ROOT/fixtures/sample-scenarios/demo-intrusion.md}"
 OUT="${OUT:-$ROOT/docs/e2e-evidence}"
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"   # absolute, so it means the same directory wherever a step runs
+export OUT
 jqp() { python3 -c "import sys,json;d=json.load(sys.stdin);print($1)"; }
 
 say() { printf '\n=== %s ===\n' "$1"; }
@@ -36,7 +38,7 @@ TOKEN="$TOKEN" python3 - "$ID" "$API" <<'PY' || { echo "could not confirm the de
 import json,os,sys,urllib.request
 sid,api=sys.argv[1],sys.argv[2]
 failed=False
-ir=json.load(open(f"{__import__('os').environ.get('OUT','.')}/_ir.json")) if False else json.load(open("docs/e2e-evidence/_ir.json"))
+ir=json.load(open(os.path.join(os.environ["OUT"],"_ir.json")))  # the scenario this run just wrote, in this run's OUT
 for r in ir.get("relations",[]):
     if r.get("kind")=="dependency":
         body=json.dumps({"confirmed":True}).encode()
@@ -64,7 +66,7 @@ curl -s -X POST "$API/api/planning/$ID/topology/approve" -H 'Content-Type: appli
 
 say "5. IaC generate"
 curl -s -X POST "$API/api/iac/$ID/generate" | tee "$OUT/05-iac.json" >/dev/null
-curl -s "$API/api/iac/$ID" | python3 -c "import sys,json,re;d=json.load(sys.stdin);c=d.get('compose','') or d.get('compose_yaml','');open('docs/e2e-evidence/05-docker-compose.yml','w').write(c);print('images:',sorted(set(re.findall(r'image:\s*(\S+)',c))))"
+curl -s "$API/api/iac/$ID" | python3 -c "import sys,json,re;d=json.load(sys.stdin);c=d.get('compose','') or d.get('compose_yaml','');open(__import__('os').path.join(__import__('os').environ['OUT'],'05-docker-compose.yml'),'w').write(c);print('images:',sorted(set(re.findall(r'image:\s*(\S+)',c))))"
 
 say "6. deploy up (requires images present locally)"
 curl -s -X POST "$API/api/deploy/$ID/up" -H 'Content-Type: application/json' -d '{"test_approved":true}' \

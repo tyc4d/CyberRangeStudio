@@ -77,7 +77,14 @@ def require_instructor_socket(websocket: WebSocket) -> dict[str, Any]:
         offered = [part.strip() for part in websocket.headers.get("sec-websocket-protocol", "").split(",")]
         if len(offered) == 2 and offered[0] == SOCKET_PROTOCOL and offered[1]:
             token = offered[1]
-    user = store_auth.get_session_user(token) if token else None
-    if user is None or user["role"] != "instructor":
+    user = instructor_session(token)
+    if user is None:
         raise WebSocketException(code=1008, reason="instructor session required")
-    return user
+    # The socket keeps the token so it can check, before each thing it sends, that the session still stands.
+    return {**user, "session": token}
+
+
+def instructor_session(token: str | None) -> dict[str, Any] | None:
+    """The instructor behind a session token that is live right now, else None."""
+    user = store_auth.get_session_user(token) if token else None
+    return user if user is not None and user["role"] == "instructor" else None

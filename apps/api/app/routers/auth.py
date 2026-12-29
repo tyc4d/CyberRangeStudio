@@ -59,7 +59,14 @@ def me(user: dict = Depends(require_user())):
 
 @router.post("/logout")
 def logout(authorization: str | None = Header(default=None), user: dict = Depends(require_user())):
-    store_auth.delete_session(bearer_token(authorization) or "")
+    token = bearer_token(authorization) or ""
+    store_auth.delete_session(token)
+    try:
+        # A socket opened with this session must not outlive it.
+        from app.deploy import events
+        events.revoke_session(token)
+    except Exception:
+        pass   # logout must never fail; each socket also checks its session before every event
     if user["role"] == "student" and not store_auth.has_live_session(user["id"]):
         # Logging out of the last session ends the student's lab (Phase 4 lifecycle).
         try:

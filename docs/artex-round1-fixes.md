@@ -177,3 +177,16 @@ for a substitute is shown.
 
 Not run: the Playwright specs. They are not serverless: their config starts the API and the Vite server and
 creates an account in the API's data store.
+
+---
+
+# Fifth review (on fcf3ea7) — fixes
+
+Review section: "複審 fcf3ea7" in `docs/artex-round1-review.md`.
+
+| Sev | Finding | Fix | Test |
+|---|---|---|---|
+| P1 | After a logout, an open deploy-events WebSocket still got new events | Two things. Logout tells every socket opened with that session to close (`events.revoke_session`). Each socket also checks its session before every event it sends, which covers a session that expires or is deleted with no logout. In both cases the socket is closed with 1008 and the event is not sent. Another instructor's socket is not touched. | `test_logout_closes_the_event_socket_and_no_later_event_is_sent`, `test_a_session_that_ends_without_a_logout_also_stops_the_event_socket`, `test_one_logout_leaves_another_instructors_socket_open` |
+| P2 | The Report hid who chose each substitute | The validator records `chosen_by` as its own field. The substitutes table shows it per row in the UI language, and explains each kind once under the table. A stock difference sentence stays hidden; a difference written for one substitute stays in its row. | `test_substitutes_name_the_original_software` (extended); browser check |
+| P2 | `scripts/e2e_demo.sh` with a custom `OUT` read the wrong scenario | `OUT` is made absolute, exported, and used by every embedded Python step. No fixed path is left. | `test_the_demo_script_reads_the_scenario_from_its_own_output_directory`, `test_the_relation_step_confirms_what_this_run_wrote` (runs only that step against a local stub with a custom `OUT`) |
+| P3 | Repeated text for old reports | Reports stored before the fields were separate are read by content: a stock sentence is shown once (the common limit), and the chooser is taken from the stored text. The earlier-rules warning is the one notice at the top; the level keeps only its tag. | browser check |

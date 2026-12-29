@@ -26,3 +26,53 @@ def test_every_call_in_the_demo_script_carries_the_session():
     assert 'TOKEN="$TOKEN" python3 -' in text
     # A failed confirmation stops the script instead of going on with an unconfirmed topology.
     assert "sys.exit(1 if failed else 0)" in text and "|| { echo" in text
+
+
+def test_the_demo_script_reads_the_scenario_from_its_own_output_directory():
+    """Fifth review: with a custom OUT, the relation step must open the file this run wrote, not a fixed path."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "docs/e2e-evidence/" not in text.split('OUT="${OUT:-$ROOT/docs/e2e-evidence}"', 1)[1]
+    assert 'OUT="$(cd "$OUT" && pwd)"' in text and "export OUT" in text
+    assert 'os.path.join(os.environ["OUT"],"_ir.json")' in text
+    assert "if False" not in text
+
+
+def test_the_relation_step_confirms_what_this_run_wrote(tmp_path):
+    """Run only the embedded relation step against a local stub: it reads OUT/_ir.json and sends the session."""
+    import http.server
+    import json
+    import os
+    import threading
+
+    text = SCRIPT.read_text(encoding="utf-8")
+    block = text[text.index("<<'PY' ||"):]
+    code = block[block.index("\n") + 1:block.index("\nPY\n")]
+    seen = []
+
+    class Stub(http.server.BaseHTTPRequestHandler):
+        def do_PATCH(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            ok = self.headers.get("Authorization") == "Bearer qa-token"
+            self.send_response(200 if ok else 401)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Stub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        out = tmp_path / "custom out"
+        out.mkdir()
+        (out / "_ir.json").write_text(json.dumps({"relations": [
+            {"id": "r1", "kind": "dependency"}, {"id": "r2", "kind": "temporal"}]}))
+        api = f"http://127.0.0.1:{server.server_address[1]}"
+        run = lambda token: subprocess.run(
+            ["python3", "-c", code, "s1", api], cwd=tmp_path,
+            env={**os.environ, "OUT": str(out), "TOKEN": token}, capture_output=True, text=True)
+        good = run("qa-token")
+        assert good.returncode == 0, good.stderr
+        assert seen == [("/api/scenario/s1/relations/r1", "Bearer qa-token")]   # only the dependency relation
+        assert run("wrong").returncode == 1                                     # a refused confirmation stops the script
+    finally:
+        server.shutdown()
