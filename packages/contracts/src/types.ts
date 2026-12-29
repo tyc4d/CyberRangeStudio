@@ -326,7 +326,8 @@ export interface ValidationReport {
     partial?: string[];
     not_reproduced?: string[];
     not_tested?: string[];
-    substitutes_used?: { service_ref?: string; real?: string; substitute?: string; difference?: string }[];
+    /** difference_default: the difference is the stock sentence, not one written for this substitute. */
+    substitutes_used?: { service_ref?: string; real?: string; substitute?: string; difference?: string; difference_default?: boolean }[];
     summary?: string;
   };
 }

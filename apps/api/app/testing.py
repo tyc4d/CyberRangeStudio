@@ -9,17 +9,17 @@ def allow_instructor() -> None:
     written to any auth store. The repository's conftest.py applies it to every test that is
     not marked ``real_access``, and pairs it with ``restore_instructor``.
     """
-    from app.auth import require_instructor, require_signed_in
+    from app.auth import require_instructor, require_instructor_socket, require_signed_in
     from app.main import app
 
     staff = {"id": 0, "username": "test", "role": "instructor"}
-    app.dependency_overrides[require_instructor] = lambda: staff
-    app.dependency_overrides[require_signed_in] = lambda: staff
+    for dependency in (require_instructor, require_signed_in, require_instructor_socket):
+        app.dependency_overrides[dependency] = lambda: staff
 
 
 def restore_instructor() -> None:
-    from app.auth import require_instructor, require_signed_in
+    from app.auth import require_instructor, require_instructor_socket, require_signed_in
     from app.main import app
 
-    app.dependency_overrides.pop(require_instructor, None)
-    app.dependency_overrides.pop(require_signed_in, None)
+    for dependency in (require_instructor, require_signed_in, require_instructor_socket):
+        app.dependency_overrides.pop(dependency, None)

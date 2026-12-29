@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from fastapi import Depends, Header, HTTPException, Response
+from fastapi import Depends, Header, HTTPException, Response, WebSocket, WebSocketException
 
 from app import store_auth
 
@@ -59,3 +59,25 @@ def no_store(response: Response) -> None:
 
 
 STAFF_ONLY = [Depends(require_instructor), Depends(no_store)]
+
+# A browser cannot set an Authorization header on a WebSocket. It offers the session as a
+# subprotocol instead: ["cr-session", "<token>"]. The token is not put in the URL, so it is
+# not written to access logs.
+SOCKET_PROTOCOL = "cr-session"
+
+
+def require_instructor_socket(websocket: WebSocket) -> dict[str, Any]:
+    """The instructor behind a WebSocket, or the socket is refused before it is accepted.
+
+    The session comes from an Authorization header (non-browser clients) or from the
+    ``cr-session`` subprotocol offer. Same sessions and same role rule as the HTTP routes.
+    """
+    token = bearer_token(websocket.headers.get("authorization"))
+    if token is None:
+        offered = [part.strip() for part in websocket.headers.get("sec-websocket-protocol", "").split(",")]
+        if len(offered) == 2 and offered[0] == SOCKET_PROTOCOL and offered[1]:
+            token = offered[1]
+    user = store_auth.get_session_user(token) if token else None
+    if user is None or user["role"] != "instructor":
+        raise WebSocketException(code=1008, reason="instructor session required")
+    return user

@@ -158,3 +158,22 @@ Callers changed because of the access rule:
   `tools/infra-validation` call `app.testing.allow_instructor()`. These three were not run here (they need
   Docker).
 - `/api/deploy` is not changed in this round. Its answers carry no quotes or evidence.
+
+---
+
+# Fourth review (on 681fa8f) — fixes
+
+Review section: "複審 681fa8f" in `docs/artex-round1-review.md`.
+
+| Sev | Finding | Fix | Test |
+|---|---|---|---|
+| P0 | `/api/deploy` had no role check; the events WebSocket accepted anyone | Every `/api/deploy` HTTP route uses the shared instructor rule (`STAFF_ONLY`). The events WebSocket has the same rule (`require_instructor_socket`), checked before the socket is accepted. A browser cannot set a header on a WebSocket, so the page offers the session as the `cr-session` subprotocol; the token is not in the URL. `test_approved` and the topology approval are unchanged and apply after the role check. The student lab flow uses `/api/student` (provisioning) and is not touched. | `/api/deploy/` is in the app-derived route matrix (anonymous, bad token, unassigned and assigned student; the lifecycle functions must not be reached). `test_deploy_routes_keep_their_own_gates_for_an_instructor`, `test_deploy_events_socket_needs_an_instructor_session` (header and subprotocol), `test_the_student_lab_routes_do_not_go_through_the_instructor_routes` |
+| P1 | `scripts/e2e_demo.sh` sent its PATCH without the session | The embedded Python gets the token and sends it. If a relation cannot be confirmed the script stops. | `tests/unit/test_demo_script_session.py` (static: every call carries the session; `bash -n`). The script was not run: it needs Docker. |
+
+Delete and merge items of this review: the plan table has no "expected evidence" column (a config check's own
+reason is under its method; the rule per method is under the table). A stock difference sentence is marked
+`difference_default` by the validator and is not repeated in the substitutes table; only a difference written
+for a substitute is shown.
+
+Not run: the Playwright specs. They are not serverless: their config starts the API and the Vite server and
+creates an account in the API's data store.

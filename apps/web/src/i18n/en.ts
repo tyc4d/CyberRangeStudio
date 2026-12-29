@@ -1506,7 +1506,6 @@ const en: Messages = {
   "poc.col.cve": "CVE",
   "poc.col.target": "Planned target",
   "poc.col.strategy": "Strategy",
-  "poc.col.evidence": "Expected evidence",
   // 1. PoC discovery
   "poc.s.discovery": "PoC discovery",
   "poc.s.discovery.desc": "Build the validation plan first, then search for candidate PoCs. This step only reads external data. It never runs a PoC.",

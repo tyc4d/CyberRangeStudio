@@ -32,17 +32,21 @@ curl -s "$API/api/scenario/$ID" | jqp "'actions=%d relations=%s'%(len(d['actions
 say "2. confirm dependency relations (analyst step, module 3)"
 # Confirm each dependency relation so topology may open the lateral path (temporal never opens one).
 curl -s "$API/api/scenario/$ID" > "$OUT/_ir.json"
-python3 - "$ID" "$API" <<'PY'
-import json,sys,urllib.request
+TOKEN="$TOKEN" python3 - "$ID" "$API" <<'PY' || { echo "could not confirm the dependency relations; stopping" >&2; exit 1; }
+import json,os,sys,urllib.request
 sid,api=sys.argv[1],sys.argv[2]
+failed=False
 ir=json.load(open(f"{__import__('os').environ.get('OUT','.')}/_ir.json")) if False else json.load(open("docs/e2e-evidence/_ir.json"))
 for r in ir.get("relations",[]):
     if r.get("kind")=="dependency":
         body=json.dumps({"confirmed":True}).encode()
         req=urllib.request.Request(f"{api}/api/scenario/{sid}/relations/{r['id']}",data=body,method="PATCH",
-                                   headers={"Content-Type":"application/json"})
+                                   headers={"Content-Type":"application/json",
+                                            "Authorization":"Bearer "+os.environ["TOKEN"]})
         try: urllib.request.urlopen(req); print("confirmed",r['id'])
-        except Exception as e: print("confirm failed",r['id'],e)
+        except Exception as e: print("confirm failed",r['id'],e); failed=True
+# A relation that is not confirmed changes the topology that follows. Do not go on.
+sys.exit(1 if failed else 0)
 PY
 
 say "3. dependencies"

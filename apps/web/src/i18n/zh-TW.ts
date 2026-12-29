@@ -1505,7 +1505,6 @@ const zhTW = {
   "poc.col.cve": "CVE",
   "poc.col.target": "規劃的靶標",
   "poc.col.strategy": "方式",
-  "poc.col.evidence": "預期佐證",
   // 1. PoC 探索
   "poc.s.discovery": "PoC 探索",
   "poc.s.discovery.desc": "先產生驗證計畫，再搜尋候選 PoC。此步驟只讀取外部資料，不執行任何 PoC。",

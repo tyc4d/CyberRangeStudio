@@ -82,6 +82,7 @@ ROUTER_STATUS = {
     "planning": _safe_include("app.routers.planning"),   # module 4-5  (scenario)
     "iac": _safe_include("app.routers.iac"),             # module 6    (infra)
     "deploy": _safe_include("app.routers.deploy"),       # module 7    (infra)
+    "deploy_events": _safe_include("app.routers.deploy", "socket_router"),  # deployment events WebSocket
     "validate": _safe_include("app.routers.validate"),   # module 8    (infra)
     "attackflow": _safe_include("app.routers.attackflow"), # module 1-3 (Attack Flow STIX)
     "poc": _safe_include("app.routers.poc"),             # module 9    (poc discovery/validation/export)

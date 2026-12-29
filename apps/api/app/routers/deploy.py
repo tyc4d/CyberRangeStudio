@@ -3,14 +3,20 @@ from typing import Any
 
 import anyio
 from pydantic import BaseModel
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 
 from app import store
+from app.auth import SOCKET_PROTOCOL, STAFF_ONLY, require_instructor_socket
 from app.deploy import events, manager
 from app.iac.generator import PlanError, inventory_confirmation_message, inventory_plan_blockers, validate_id
 from app.planner.approval import topology_approval_state
 
-router = APIRouter(prefix="/api/deploy", tags=["deploy"])
+# Instructor only. Who may call is decided here; test_approved and the topology approval are
+# conditions on the operation itself and do not replace it. (Students start and stop their own
+# labs through /api/student, which goes through provisioning, not through these routes.)
+router = APIRouter(prefix="/api/deploy", tags=["deploy"], dependencies=STAFF_ONLY)
+# The events WebSocket: the same instructor rule, checked before the socket is accepted.
+socket_router = APIRouter(prefix="/api/deploy", tags=["deploy"], dependencies=[Depends(require_instructor_socket)])
 
 
 class UpRequest(BaseModel):
@@ -131,19 +137,21 @@ def deployment_records(scenario_id: str, limit: int = 100):
     return {"scenario_id": scenario_id, "records": manager.records(scenario_id, limit)}
 
 
-@router.websocket("/{scenario_id}/events")
+@socket_router.websocket("/{scenario_id}/events")
 async def deployment_events(websocket: WebSocket, scenario_id: str):
     """Stage events of the current or last deployment, then live ones. Read-only.
 
-    Access is the same as for the REST routes here: the source-address rule, applied to
-    WebSockets by ``app.net_guard.WebSocketGuard``.
+    Access is the same as for the REST routes here: the source-address rule (applied to
+    WebSockets by ``app.net_guard.WebSocketGuard``) and an instructor session.
     """
     try:
         scenario_id = validate_id(scenario_id)
     except PlanError:
         await websocket.close(code=1008)
         return
-    await websocket.accept()
+    # A browser that offered the session subprotocol must get that subprotocol back.
+    offered = websocket.headers.get("sec-websocket-protocol", "")
+    await websocket.accept(subprotocol=SOCKET_PROTOCOL if offered.split(",")[0].strip() == SOCKET_PROTOCOL else None)
     queue, replay = events.subscribe(scenario_id)
 
     async def send() -> None:

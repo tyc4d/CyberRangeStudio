@@ -532,7 +532,8 @@ class AccessTests(TraceFixture):
             self.assertNotIn("QA-A", response.text)
             self.assertNotIn(self.proof["expected_marker"], response.text)
 
-    PREFIXES = ("/api/poc/", "/api/validate/", "/api/scenario/", "/api/planning/", "/api/ingest/", "/api/iac/")
+    PREFIXES = ("/api/poc/", "/api/validate/", "/api/scenario/", "/api/planning/", "/api/ingest/", "/api/iac/",
+                "/api/deploy/")
     # The one route a student may call, and only for an assigned scenario.
     STUDENT_READ = ("GET", "/api/scenario/{scenario_id}")
 
@@ -556,7 +557,11 @@ class AccessTests(TraceFixture):
         student = self.login("alice", "alice-pass")
         secrets = ("QA-A", self.proof["expected_marker"], "poc-runs/", "validation-runs/", "evidence", "flag_placement")
         must_not_run = AssertionError("a refused caller must not reach the route body")
-        with patch("app.poc.service.plan", side_effect=must_not_run), \
+        with patch("app.deploy.manager.do_up", side_effect=must_not_run), \
+                patch("app.deploy.manager.do_down", side_effect=must_not_run), \
+                patch("app.deploy.manager.do_reset", side_effect=must_not_run, create=True), \
+                patch("app.deploy.manager.records", side_effect=must_not_run), \
+                patch("app.poc.service.plan", side_effect=must_not_run), \
                 patch("app.poc.service.execute", side_effect=must_not_run), \
                 patch("app.validator.runner.run", side_effect=must_not_run), \
                 patch("app.store.update", side_effect=must_not_run), \
@@ -575,6 +580,51 @@ class AccessTests(TraceFixture):
                 expected = 200 if (method, template) == self.STUDENT_READ else 403
                 self.assertEqual(response.status_code, expected, f"assigned student {method} {template}")
                 self.assertFalse([w for w in secrets if w in response.text], f"assigned student {method} {template}")
+
+    def test_deploy_routes_keep_their_own_gates_for_an_instructor(self):
+        """Fourth review P0: the role is checked first; test_approved and topology approval still apply after it."""
+        headers = self.login("teach", "teach-pass")
+        with patch("app.deploy.manager.do_down", return_value={"ok": True, "state": "stopped"}) as down, \
+                patch("app.deploy.manager.do_up", side_effect=AssertionError("up must wait for the approval gates")):
+            self.assertEqual(self.client.post("/api/deploy/s1/down").status_code, 401)
+            self.assertEqual(self.client.post("/api/deploy/s1/down", headers=self.login("alice", "alice-pass")).status_code, 403)
+            down.assert_not_called()
+            self.assertEqual(self.client.post("/api/deploy/s1/down", headers=headers).status_code, 200)
+            down.assert_called_once()
+            # An instructor without an approved topology is still refused by the operation's own gate.
+            refused = self.client.post("/api/deploy/s1/up", headers=headers, json={"test_approved": False})
+            self.assertIn(refused.status_code, (400, 403, 409, 422))
+
+    def test_deploy_events_socket_needs_an_instructor_session(self):
+        """Fourth review P0: the WebSocket has the same role rule, by header or by the subprotocol offer."""
+        from starlette.websockets import WebSocketDisconnect
+
+        url = "/api/deploy/s1/events"
+        teacher = self.login("teach", "teach-pass")["Authorization"].split()[1]
+        student = self.login("alice", "alice-pass")["Authorization"].split()[1]
+        with patch("app.store.get", side_effect=lambda sid: self.irs.get(sid)):
+            store_auth.assign(self.student_id, "s1")
+        for name, kwargs in (("anonymous", {}), ("bad token", {"headers": {"Authorization": "Bearer nope"}}),
+                             ("student header", {"headers": {"Authorization": f"Bearer {student}"}}),
+                             ("student subprotocol", {"subprotocols": ["cr-session", student]}),
+                             ("wrong subprotocol", {"subprotocols": ["other", teacher]})):
+            with self.assertRaises(WebSocketDisconnect, msg=name) as refused:
+                with self.client.websocket_connect(url, **kwargs):
+                    pass
+            self.assertEqual(refused.exception.code, 1008, name)
+        with self.client.websocket_connect(url, headers={"Authorization": f"Bearer {teacher}"}) as socket:
+            self.assertEqual(socket.receive_json()["type"], "replay")
+        # A browser offers the session as a subprotocol and must get that subprotocol back.
+        with self.client.websocket_connect(url, subprotocols=["cr-session", teacher]) as socket:
+            self.assertEqual(socket.accepted_subprotocol, "cr-session")
+            self.assertEqual(socket.receive_json()["type"], "replay")
+
+    def test_the_student_lab_routes_do_not_go_through_the_instructor_routes(self):
+        """The student flow is /api/student (provisioning). A student session works there and nowhere above."""
+        student = self.login("alice", "alice-pass")
+        self.assertEqual(self.client.get("/api/student/lab", headers=student).status_code, 200)
+        self.assertEqual(self.client.get("/api/student/lab").status_code, 401)
+        self.assertEqual(self.client.get("/api/student/lab", headers=self.login("teach", "teach-pass")).status_code, 403)
 
     def test_scenario_read_is_filtered_by_role(self):
         """Third review P0: the full scenario, with its quotes, is the instructor's."""

@@ -1,5 +1,6 @@
 // Live deployment stages over WebSocket. The server sends what really happened; nothing here estimates progress.
 import { useEffect, useRef, useState } from "react";
+import { getAuthToken } from "./api";
 
 export type StageStatus = "started" | "ok" | "failed";
 interface Base { seq: number; run_id: string; action: "up" | "reset"; backend: string; ts: string }
@@ -25,7 +26,10 @@ export function useDeployEvents(scenarioId: string, onEvent: (e: DeployEvent) =>
       if (stopped) return;
       const scheme = location.protocol === "https:" ? "wss" : "ws";
       try {
-        socket = new WebSocket(`${scheme}://${location.host}/api/deploy/${encodeURIComponent(scenarioId)}/events`);
+        // The server takes the session from the subprotocol offer (a browser cannot set a header on a socket),
+        // so the token is never in the URL.
+        const token = getAuthToken();
+        socket = new WebSocket(`${scheme}://${location.host}/api/deploy/${encodeURIComponent(scenarioId)}/events`, token ? ["cr-session", token] : undefined);
       } catch { return; } // sockets are not available here: the page keeps polling
       socket.onmessage = (m) => {
         if (stopped) return;

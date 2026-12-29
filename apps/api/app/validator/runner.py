@@ -513,6 +513,18 @@ def _build_substitutes(components: list[dict[str, Any]]) -> list[dict[str, Any]]
             "substitute": component["component"],
             "difference": difference,
         }
+        # The generator writes one of two stock sentences when nobody gave this substitute a
+        # difference of its own. They add nothing to "X stands in for Y" and the common limit,
+        # so a reader may show them once for the whole list instead of in every row.
+        stock = {
+            f"deployed as {component['component']} in place of {component.get('substitute_for')}; "
+            "does not reproduce that software or its vulnerabilities",
+            "harmless Python demo behavior; does not reproduce the named component or its vulnerabilities",
+            f"以 {component['component']} 頂替 {real}；不會重現原始軟體或其弱點",
+            "harmless local demo behavior; it does not reproduce the original software or any vulnerability",
+        }
+        if difference in stock:
+            entry["difference_default"] = True
         if component.get("substitute_for"):
             # Only a recorded original is named. An unknown one stays unknown: the stand-in's own
             # id is not "the software in the source".

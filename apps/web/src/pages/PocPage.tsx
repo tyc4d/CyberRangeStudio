@@ -112,7 +112,7 @@ function PlanTable({ plan, actionName, steps, onTrace, selected, onToggle, onAll
         <thead><tr>
           <th style={{ width: 36 }}><span className="sr-only">{t("poc.exec.selectCol")}</span></th>
           <th>{t("poc.col.action")}</th><th>{t("poc.col.strategy")}</th><th>{t("poc.col.cve")}</th>
-          <th>{t("poc.col.target")}</th><th>{t("poc.col.evidence")}</th><th><span className="sr-only">{t("tr.open")}</span></th>
+          <th>{t("poc.col.target")}</th><th><span className="sr-only">{t("tr.open")}</span></th>
         </tr></thead>
         <tbody>
           {plan.items.map((it) => {
@@ -123,11 +123,12 @@ function PlanTable({ plan, actionName, steps, onTrace, selected, onToggle, onAll
                 <td data-label={t("poc.col.action")}>{name}</td>
                 <td data-label={t("poc.col.strategy")}>
                   <span className={it.strategy === "not_executable" ? "status-FAIL" : undefined}>{t(STRATEGY[it.strategy])}</span>
+                  {/* What is particular to this step: why it cannot run, or the planner's reason for a config check. */}
                   {it.strategy === "not_executable" && it.not_executable_reason && <div className="muted" style={{ fontSize: 14 }}>{it.not_executable_reason}</div>}
+                  {ownReason(it) && <div className="muted" style={{ fontSize: 14 }}>{ownReason(it)}</div>}
                 </td>
                 <td className="mono" data-label={t("poc.col.cve")}>{it.cve ?? "—"}</td>
                 <td data-label={t("poc.col.target")}><PlannedTarget step={steps.get(it.action_id)} item={it} /></td>
-                <td style={{ fontSize: 14 }} data-label={t("poc.col.evidence")}>{ownReason(it) ?? ""}</td>
                 <td>{steps.has(it.action_id) && <TraceButton name={name} onClick={() => onTrace(it.action_id)} />}</td>
               </tr>
             );

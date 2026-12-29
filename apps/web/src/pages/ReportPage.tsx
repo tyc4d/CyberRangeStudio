@@ -254,7 +254,9 @@ function Body({ ir }: { ir: ScenarioIR }) {
   // also when the report listed none.
   // Differences as this report recorded them. One written for several substitutes is shown once.
   const diffCount = new Map<string, number>();
-  (f?.substitutes_used ?? []).forEach((x) => { if (x.difference) diffCount.set(x.difference, (diffCount.get(x.difference) ?? 0) + 1); });
+  // A stock difference only restates the names in the row and the common limit under the table: it is not shown.
+  const ownDiff = (x: { difference?: string; difference_default?: boolean }) => (x.difference && !x.difference_default ? x.difference : undefined);
+  (f?.substitutes_used ?? []).forEach((x) => { const d = ownDiff(x); if (d) diffCount.set(d, (diffCount.get(d) ?? 0) + 1); });
   const sharedDiff = new Set([...diffCount].filter(([, n]) => n > 1).map(([d]) => d));
   const subsNow = substituteRows(ir).filter((r) => r.original).map((r) => `${r.hostId}|${r.image ?? ""}|${r.original}`).sort().join(";");
   const subsThen = (f?.substitutes_used ?? []).filter((s) => s.real).map((s) => `${s.service_ref ?? ""}|${s.substitute ?? ""}|${s.real}`).sort().join(";");
@@ -362,7 +364,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
                               <td data-label={t("rp.col.sub")}>
                                 <span className="tag sub">{s.substitute ?? "—"}</span>
                                 {/* A difference recorded for this substitute alone stays with its row. */}
-                                {s.difference && !sharedDiff.has(s.difference) && <div className="muted" style={{ fontSize: 13, marginTop: 2 }} data-testid="sub-difference">{s.difference}</div>}
+                                {ownDiff(s) && !sharedDiff.has(ownDiff(s)!) && <div className="muted" style={{ fontSize: 13, marginTop: 2 }} data-testid="sub-difference">{ownDiff(s)}</div>}
                               </td>
                             </tr>
                           ))}
