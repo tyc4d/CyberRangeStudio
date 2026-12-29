@@ -208,7 +208,7 @@ export function PlacementPanel({
             <svg className="placement-edges" aria-hidden="true">
               <defs>
                 <marker id="pm-arrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-                  <path d="M0,0 L10,5 L0,10 z" style={{ fill: "var(--edge)" }} />
+                  <path d="M0,0 L10,5 L0,10 z" />
                 </marker>
               </defs>
               {edges.map((e) => (

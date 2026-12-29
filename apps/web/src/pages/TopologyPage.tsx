@@ -9,7 +9,7 @@ import { Crosshair, Database, Globe, Lock, Monitor, Server, Shield } from "lucid
 import type { EnvHost, EnvNetwork, ScenarioIR } from "@contracts";
 import { api } from "../lib/api";
 import { useAction } from "../lib/hooks";
-import { TOPO_BARRIER, TOPO_CANVAS, TOPO_GRID, TOPO_LINK, TOPO_WIRE } from "../lib/palette";
+import { BARRIER, EDGE, GRID, ROUTE } from "../lib/palette";
 import type { PlanX } from "../lib/plan";
 import { layeredLayout } from "../lib/layout";
 import { useScenario } from "../lib/scenario";
@@ -125,7 +125,7 @@ function PlannedEdge({ id, sourceX, sourceY, targetX, targetY, sourcePosition, t
 }
 const edgeTypes = { planned: PlannedEdge };
 
-const CARD_W = 270, COL_W = 330, CARD_GAP = 22, ZONE_PAD = 24, ZONE_HEAD = 46, ZONE_GAP = 60, ZONE_X = 560;
+const CARD_W = 270, COL_W = 380, CARD_GAP = 22, ZONE_PAD = 24, ZONE_HEAD = 46, ZONE_GAP = 60, ZONE_X = 560;
 /** Rough rendered height of a host card, so stacked cards never overlap. Over-estimating only adds space. */
 function cardHeight(h: EnvHost): number {
   const hx = h as HostX;
@@ -175,7 +175,7 @@ function buildGraph(plan: PlanX, drawOnce: boolean): { nodes: Node[]; edges: Edg
   if (hasOutside) nodes.push({ id: "outside", type: "outside", data: {}, position: { x: 30, y: midY } });
   nodes.push(...children); // parents must precede their children
 
-  const wire = { stroke: TOPO_WIRE, strokeWidth: 1.4 };
+  const wire = { stroke: EDGE, strokeWidth: 1.4 };
   const edges: Edge[] = [];
   if (hasOutside) edges.push({ id: "o:gw", source: "outside", sourceHandle: "r", target: "gw", targetHandle: "l", type: "planned", style: wire });
   zones.forEach((z) => z.net && edges.push({
@@ -197,8 +197,8 @@ function buildGraph(plan: PlanX, drawOnce: boolean): { nodes: Node[]; edges: Edg
       label: c.port ? `${c.protocol ?? "tcp"}/${c.port}` : undefined,
       // Drawn once, right after the plan is produced, then static. It shows a planned rule, never traffic.
       type: "planned", data: { draw: drawOnce, tone: "link" }, className: drawOnce ? "fresh" : undefined, zIndex: 1,
-      style: { stroke: TOPO_LINK, strokeWidth: 1.6 },
-      markerEnd: { type: MarkerType.ArrowClosed, color: TOPO_LINK, width: 16, height: 16 },
+      style: { stroke: ROUTE, strokeWidth: 1.6 },
+      markerEnd: { type: MarkerType.ArrowClosed, color: ROUTE, width: 16, height: 16 },
     });
   });
   // Paths that must stay shut are drawn too, so the picture shows what is refused as well as what is opened.
@@ -208,7 +208,7 @@ function buildGraph(plan: PlanX, drawOnce: boolean): { nodes: Node[]; edges: Edg
       id: `b:${i}`, source: `host:${b.from_host}`, sourceHandle: "r", target: `host:${b.to_host}`, targetHandle: "l",
       label: `${t("tp.blocked")}${b.port ? ` ${b.protocol ?? "tcp"}/${b.port}` : ""}`,
       type: "planned", data: { tone: "barrier" }, zIndex: 1,
-      style: { stroke: TOPO_BARRIER, strokeWidth: 1.5, strokeDasharray: "3 5" },
+      style: { stroke: BARRIER, strokeWidth: 1.5, strokeDasharray: "3 5" },
     });
   });
   return { nodes, edges };
@@ -289,9 +289,9 @@ function Body({ ir }: { ir: ScenarioIR }) {
       ) : (
         <>
           <div className="legend">
-            <span><span className="line" style={{ borderTopColor: TOPO_LINK }} />{t("tp.lg.conn")}</span>
-            <span><span className="line" style={{ borderTop: `2px dashed ${TOPO_BARRIER}` }} />{t("tp.lg.blocked")}</span>
-            <span><span className="line" style={{ borderTop: `1px solid ${TOPO_WIRE}` }} />{t("tp.lg.member")}</span>
+            <span><span className="line" style={{ borderTopColor: ROUTE }} />{t("tp.lg.conn")}</span>
+            <span><span className="line" style={{ borderTop: `2px dashed ${BARRIER}` }} />{t("tp.lg.blocked")}</span>
+            <span><span className="line" style={{ borderTop: `1px solid ${EDGE}` }} />{t("tp.lg.member")}</span>
             <span><span className="tdot ok legend-dot" />{t("tp.lg.status")}</span>
             <span>{t("tp.lg.border")}</span>
             <button className="small" style={{ marginLeft: "auto" }} onClick={() => setStamp((s) => s + 1)}>{t("tp.resetLayout")}</button>
@@ -308,7 +308,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
                 fitView fitViewOptions={{ padding: 0.12, maxZoom: 1.1 }} minZoom={0.15}
                 proOptions={{ hideAttribution: true }}
               >
-                <Background variant={BackgroundVariant.Dots} color={TOPO_GRID} gap={22} size={1.4} style={{ background: TOPO_CANVAS }} />
+                <Background variant={BackgroundVariant.Dots} color={GRID} gap={22} size={1.4} style={{ background: "var(--bg-elev)" }} />
                 <Controls showInteractive={false} />
               </ReactFlow>
             )}
