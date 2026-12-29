@@ -1,5 +1,12 @@
 # Automatic flag planting — implementation notes
 
+> **Superseded in part.** After the independent review (`auto-flag-impl-review.md`) the lab identity,
+> timeout handling, approval, scoring eligibility, secrecy and role rules changed. What changed, per
+> finding, and what is still unverified is in `auto-flag-impl-review-response.md`; where the two files
+> differ, that one is right. In particular: `plant_lab` now takes what `planter.prepare()` returned before
+> `up`; the flag travels on stdin; only an instructor session's approval plants anything; a stopped lab no
+> longer scores; plan, IaC, record and export routes of a planted exercise need an instructor session.
+
 Branch `agent/auto-flag`, 2026-12-30. Spec: `auto-flag-planting-design.md` section 5 and
 `auto-flag-planting-review.md` sections 2–8. Everything below was tested with fakes only.
 **No live Docker or PVE operation was run and no server was started.** The UI was type-checked and
