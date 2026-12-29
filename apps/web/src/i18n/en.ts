@@ -1682,7 +1682,7 @@ const en: Messages = {
   "rp.prerequisites": "Checks that only show the path is open",
   "rp.legacy.title": "This report was recorded under earlier rules",
   "rp.legacy.body": "At that time, the whole-chain level did not need the PoC chain validation. The environment and behavior records are still valid. The whole-chain record is not a current result. Run the validation again to confirm it.",
-  "rp.legacy.recorded": "Earlier-rules record: {status}",
+  "rp.legacy.recorded": "Recorded then: {status} (not a current result)",
   "rp.chain.checkedAt": "The whole chain uses the PoC chain validation of {time}. Later PoC runs do not update this report.",
   "rp.ar.note": "Hosts and connections are from the current plan. Each host's state is from the steps and hosts this report recorded.",
   "vb.todayOnly": "This table is from the current scenario. This report did not record how each version was chosen.",

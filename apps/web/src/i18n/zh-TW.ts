@@ -1681,7 +1681,7 @@ const zhTW = {
   "rp.prerequisites": "只證明路徑可通的檢查",
   "rp.legacy.title": "這份報告依舊判準記錄",
   "rp.legacy.body": "當時的「整鏈」不需要 PoC 攻擊鏈驗證。環境與行為兩層的紀錄仍然有效；整鏈的紀錄不是目前的判定。請重新執行驗證來確認。",
-  "rp.legacy.recorded": "舊判準紀錄：{status}",
+  "rp.legacy.recorded": "當時紀錄：{status}（非目前判定）",
   "rp.chain.checkedAt": "整鏈依 {time} 的 PoC 攻擊鏈驗證判定。之後的 PoC 執行不會自動更新這份報告。",
   "rp.ar.note": "主機與連線取自目前的計畫。各主機的狀態取自這份報告當時記錄的步驟與主機。",
   "vb.todayOnly": "此表取自目前的情境。這份報告沒有記錄當時各版本的依據。",

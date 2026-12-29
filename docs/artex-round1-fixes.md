@@ -190,3 +190,15 @@ Review section: "複審 fcf3ea7" in `docs/artex-round1-review.md`.
 | P2 | The Report hid who chose each substitute | The validator records `chosen_by` as its own field. The substitutes table shows it per row in the UI language, and explains each kind once under the table. A stock difference sentence stays hidden; a difference written for one substitute stays in its row. | `test_substitutes_name_the_original_software` (extended); browser check |
 | P2 | `scripts/e2e_demo.sh` with a custom `OUT` read the wrong scenario | `OUT` is made absolute, exported, and used by every embedded Python step. No fixed path is left. | `test_the_demo_script_reads_the_scenario_from_its_own_output_directory`, `test_the_relation_step_confirms_what_this_run_wrote` (runs only that step against a local stub with a custom `OUT`) |
 | P3 | Repeated text for old reports | Reports stored before the fields were separate are read by content: a stock sentence is shown once (the common limit), and the chooser is taken from the stored text. The earlier-rules warning is the one notice at the top; the level keeps only its tag. | browser check |
+
+---
+
+# Sixth review (on ce77c85) — socket fixes
+
+| Item | Fix | Test |
+|---|---|---|
+| A — a session that ended after the handshake still got the replay; an event that passed the check could go out after a logout | The session is checked again before the replay. Check and send are one step under a per-socket gate; a revoke takes the same gate, marks the socket revoked and only then returns. So after a logout has returned, that socket sends nothing: not an event queued before the revoke, and not one that was being checked. | `test_a_session_that_ends_before_the_replay_gets_no_replay`, `test_an_event_queued_before_a_revoke_is_not_sent_after_it` |
+| B — an idle socket stayed subscribed after its session expired | The socket checks its session every `events.SESSION_CHECK_SECONDS` (15 s) while idle and closes itself when the session is gone. | `test_an_idle_socket_is_closed_when_its_session_expires` |
+
+Also: the old-report tag now reads "Recorded then: PASS (not a current result)"; the earlier-rules wording is
+only in the notice at the top.

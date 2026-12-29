@@ -5,6 +5,8 @@ import copy
 import json
 import re
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -659,6 +661,66 @@ class AccessTests(TraceFixture):
             with self.assertRaises(WebSocketDisconnect) as closed:
                 socket.receive_json()                         # run_started is NOT delivered
             self.assertEqual(closed.exception.code, 1008)
+
+    def test_a_session_that_ends_before_the_replay_gets_no_replay(self):
+        """Sixth review A: the handshake passed, the session ended, and the stored events must not be replayed."""
+        from starlette.websockets import WebSocketDisconnect
+        from app.deploy import events
+
+        self._publish()                                       # four events are waiting to be replayed
+        token = self.login("teach", "teach-pass")["Authorization"].split()[1]
+        real = events.subscribe
+
+        def session_ends_after_the_handshake(scenario_id, session=None):
+            subscribed = real(scenario_id, session)
+            store_auth.delete_session(token)
+            return subscribed
+
+        with patch("app.deploy.events.subscribe", side_effect=session_ends_after_the_handshake):
+            with self.client.websocket_connect("/api/deploy/s1/events", subprotocols=["cr-session", token]) as socket:
+                with self.assertRaises(WebSocketDisconnect) as closed:
+                    socket.receive_json()                     # not the replay: the close
+                self.assertEqual(closed.exception.code, 1008)
+        self.assertEqual((events._subscribers, events._sessions, events._gates), ({}, {}, {}))
+
+    def test_an_event_queued_before_a_revoke_is_not_sent_after_it(self):
+        """Sixth review A: check and send are one step under the gate that a revoke takes."""
+        from starlette.websockets import WebSocketDisconnect
+        from app.deploy import events
+
+        headers = self.login("teach", "teach-pass")
+        token = headers["Authorization"].split()[1]
+        with self.client.websocket_connect("/api/deploy/s1/events", subprotocols=["cr-session", token]) as socket:
+            socket.receive_json()
+            (loop, queue), = events._subscribers["s1"]
+            with events.gate(queue):                          # the socket cannot check or send for now
+                self._publish()                               # events are queued for it BEFORE the revoke ...
+                store_auth.delete_session(token)
+                revoking = threading.Thread(target=events.revoke_session, args=(token,))
+                revoking.start()                              # ... and the revoke waits for the gate
+                time.sleep(0.05)
+                self.assertTrue(revoking.is_alive())
+            revoking.join(5)
+            self.assertFalse(revoking.is_alive())
+            with self.assertRaises(WebSocketDisconnect) as closed:
+                socket.receive_json()                         # none of the queued events: the close
+            self.assertEqual(closed.exception.code, 1008)
+
+    def test_an_idle_socket_is_closed_when_its_session_expires(self):
+        """Sixth review B: no event is needed for an expired session to lose its socket."""
+        from starlette.websockets import WebSocketDisconnect
+        from app.deploy import events
+
+        token = self.login("teach", "teach-pass")["Authorization"].split()[1]
+        with patch.object(events, "SESSION_CHECK_SECONDS", 0.05):
+            with self.client.websocket_connect("/api/deploy/s1/events", headers={"Authorization": f"Bearer {token}"}) as socket:
+                socket.receive_json()
+                with store_auth._LOCK, store_auth._conn() as c:   # the session expires; nobody logs out
+                    c.execute("UPDATE sessions SET expires_at=? WHERE token=?", (time.time() - 1, token))
+                with self.assertRaises(WebSocketDisconnect) as closed:
+                    socket.receive_json()                     # no event was published
+                self.assertEqual(closed.exception.code, 1008)
+        self.assertEqual((events._subscribers, events._sessions), ({}, {}))
 
     def test_one_logout_leaves_another_instructors_socket_open(self):
         store_auth.create_user("teach2", "teach2-pass", "instructor")

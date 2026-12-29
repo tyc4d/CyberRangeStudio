@@ -2891,3 +2891,422 @@ PY
 ```
 
 </details>
+
+## 複審 ce77c85
+
+**結論：fix first（先修正，再進 Round 2）。** 本節審查 fcf3ea7..ce77c85，行號對應 ce77c85。只讀原始碼；僅追加本報告。測試使用暫存資料、假 Docker／假 Farm、回環 API 與 Chromium；未連真 Docker／PVE，未啟動其他 Agent。
+
+### 1　系統是否仍能運作
+
+| 檢查 | 結果 |
+|---|---|
+| 完整 pytest，假 Docker，排除兩項真 Docker 整合測試 | **1,470 passed、8 skipped、2 deselected、163 subtests passed、0 failed、2 warnings，134.50 秒**。7 項 Docker、1 項 PVE E2E 因環境自動跳過。 |
+| 接受測試（與完整 pytest 重疊） | **10 passed、2 warnings，11.84 秒**。 |
+| scripts/e2e_demo.sh 的獨立單元測試（與完整 pytest 重疊） | **3 passed、2 warnings，1.06 秒**；含自訂 OUT、含空白路徑、關係 PATCH 使用當次檔案和 Bearer，以及拒絕後退出。整份腳本需真 Docker，未執行。 |
+| apps/web typecheck、i18n:check、暫存 Vite build | **3/3 成功**；1,808 雙語鍵、46 來源檔、0 硬編碼檢出；3 個既有 ia.scope.*.hint 無字面引用。Vite 2,184 模組、2.33 秒，主 JS 895.19 kB 體積警告。 |
+| 五份可離線 Playwright 規格 | **37 passed、7 skipped，47.0 秒**。7 個跳過是既有停用 InstructorAccess 面板案例；排除 qa-fixes 中需 Docker 的一例，full-flow.spec.ts 需真 Docker，未執行。 |
+| 回環 API＋Chromium 假 Farm／假探針 | 額外 **9 passed，約 4 秒**（與上列重疊）。講師十二頁 12/12 載入、**0 筆 401/403**、0 JS 例外；Deploy 即時 WebSocket 在頁面上顯示合成 up 進度，URL 無 token。學生 zh-TW／390 px 登入、lab 啟動、終端 echo、flag 提交、lab 停止均成功，**14 筆 API 全 200**，沒有呼叫講師限定路由。Equifax Struts a1 仍在 portal 採 poc_exec，環境／行為 PASS、full_chain PARTIAL。 |
+| 雙語報告回放 | zh-TW／en 各在 390 px 顯示當次 user_chosen 與 machine 的逐列選擇者；自訂差異保留，預設差異只用表下共通句。舊格式缺 difference_default／chosen_by 時仍能從儲存文字還原選擇者；舊判準報告有 **1 個警示 Notice** 與歷史狀態 tag。兩個自製回放初次用了與手機欄位前綴不相容的相等斷言，修正為比對尾端後各雙語通過；產品頁未出錯。 |
+| 身分與來源 | App-derived 部署 HTTP **7 路**：匿名 7×401、壞權杖 7×401、學生 7×403；六種無效 WebSocket 握手均 1008，講師 header／subprotocol 均可連。git diff --check fcf3ea7..ce77c85 通過。ARTEX 指定提交靜態比對本次 apps/、packages/ **1,956 個相異 32-token 視窗**，0 命中；未見複製 AGPL 程式。 |
+
+### 2　前次四項複核與安全反例
+
+**一般情況已修正。** apps/api/app/routers/auth.py:60–69 在登出後呼叫 revoke_session；apps/api/app/deploy/events.py:148–197 只通知使用同一權杖的 socket；apps/api/app/routers/deploy.py:168–174 在送每個新事件前檢查 session。實測：已到期的講師 socket 收到下一筆事件時改以 **1008** 關閉、無事件；另一位講師仍收到 run_started；登出另一位後其 socket 關閉。新建置、手機及講師頁均能連即時進度。
+
+**P1，仍有可重現的驗證與傳送競態。** apps/api/app/routers/deploy.py:159–174 在 `events.subscribe` 後直接傳 replay，沒有重新驗證 session；新事件則先 `live()` 再 `send_json`，兩者之間沒有與撤銷動作同步。兩個獨立、無 Docker 的 TestClient 反例：
+
+1. 在講師握手通過後、subscribe 回傳前刪掉同一 session，socket 首包仍收到 **replay 及 4 筆歷史事件**，當時 `get_session_user` 已是 None；下一包才 1008。此時間窗也適用於同時登出或到期。
+2. 讓 run_started 通過 `live()` 後在 `send_json` 入口暫停，再完成 HTTP logout（200、session 已刪），放行傳送後 socket 仍收到 **run_started**，下一包才 1008。一般登出測試沒有覆蓋此排程；網路背壓可造成相同延遲。這違反本輪「登出／到期／刪除後不送事件」的要求。應讓 replay 與每次傳送及撤銷共享一致的同步邊界，補兩個競態測試；不能只在送前增加另一個無鎖檢查。
+
+**P2，閒置 socket 到期後仍維持訂閱直到下一筆事件。** apps/api/app/routers/deploy.py:168–174 只在 `queue.get()` 返回時查到期；apps/api/app/deploy/events.py:168–187 的 revoke hook 只由 logout 呼叫。實測 0.2 秒 TTL、等待 0.4 秒後 session 已無效，但 events._sessions 仍有 **1** 筆；發布下一事件才 1008 並清為 0。沒有到期後資料外送，但「到期即關閉」尚未成立。可設有界的到期計時或週期重驗。
+
+**其餘前次項目已關閉。** apps/api/app/validator/runner.py:532–539 把 chosen_by 與 stock difference 分開；apps/web/src/pages/ReportPage.tsx:83–95,375–397 逐列顯示選擇者，對舊存字串回推，並只顯示逐項特有差異。zh-TW／en 的 machine 均明示自動補齊；不會把它當成人員選擇。scripts/e2e_demo.sh:10–13,36–41,69 將 OUT 正規化、匯出，所有嵌入 Python 都讀寫當次 OUT；沒有固定相對路徑。舊報告的共通差異句不再逐列重複，只有一處舊判準警示；歷史整鏈 PASS 仍只以紀錄 tag 顯示，沒有當作目前 PASS。
+
+PoC 的計畫主機／實測主機、來源引文、執行雜湊、附件歸屬、前置條件與 hand-over，以及 module 8 的 full_chain 限幅邏輯本輪未修改；完整 pytest、接受測試與 Equifax 回放未見回歸。論文海報對 probe 的技術觀測說法也未與整鏈判定衝突。
+
+### 3　PoC、Report、Trace 的剩餘冗餘
+
+前次 20 項刪併清單已保持；PoC 計畫表沒有空白預期證據欄，Trace 的計畫／實測資訊各有用途。Report 的預設替代警語在新舊報告均只用一次；逐列選擇者與表下各類選擇的解釋用途不同。**低優先 P3：** apps/web/src/pages/ReportPage.tsx:311,329 與 i18n/zh-TW.ts:1682–1684、en.ts:1683–1685 在舊報告的頂部警示和整鏈 tag 都寫「舊判準／earlier rules」。若保留頂部警示，可把 tag 簡為「當時紀錄：PASS／Recorded: PASS」，但要保留其非當前判定的語意；這不是本輪阻擋項。PoC 與新 Trace 未發現可安全再刪的重複面板或標籤。
+
+### 4　重現指令
+
+以下均從本 worktree 根目錄執行，所有新資料／建置在暫存目錄。完整 pytest、接受、腳本單元、前端、Playwright 及關鍵競態的逐字命令附後；重複測試數不累加。與上一節相同的 9 項回環瀏覽器命令及兩語 Report 回放基底，見前一節「重現指令與計數」，本節只修改回放斷言與舊報告欄位。
+
+<details>
+<summary>完整 pytest（1,470 passed、8 skipped、2 deselected）</summary>
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONDONTWRITEBYTECODE=1 python - <<'PY'
+import os, subprocess, tempfile, pytest
+tmp = tempfile.TemporaryDirectory()
+os.environ.update(HOME=tmp.name, TMPDIR=tmp.name, CR_DATA_DIR=tmp.name+'/data')
+real = subprocess.run
+def offline(argv, *a, **kw):
+    if isinstance(argv, (list,tuple)) and os.path.basename(argv[0]) == 'docker':
+        return subprocess.CompletedProcess(argv, 127, '', 'Docker disabled for review')
+    return real(argv, *a, **kw)
+subprocess.run = offline
+f = 'apps/api/app/deploy/test_local_compose_integration.py::'
+raise SystemExit(pytest.main(['-q','-rs','-p','no:cacheprovider',
+    '--deselect='+f+'LocalComposeIntegrationTests::test_two_container_up_status_validate_down',
+    '--deselect='+f+'HostIsolationIntegrationTests::test_container_on_generated_lab_network_cannot_reach_a_host_service']))
+PY
+```
+
+</details>
+
+<details>
+<summary>接受測試（10 passed）</summary>
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONDONTWRITEBYTECODE=1 python - <<'PY'
+import os, subprocess, tempfile, pytest
+tmp=tempfile.TemporaryDirectory()
+os.environ.update(HOME=tmp.name,TMPDIR=tmp.name,CR_DATA_DIR=tmp.name+'/data')
+real=subprocess.run
+def offline(argv,*a,**kw):
+    if isinstance(argv,(list,tuple)) and os.path.basename(argv[0])=='docker':
+        return subprocess.CompletedProcess(argv,127,'','Docker disabled for review')
+    return real(argv,*a,**kw)
+subprocess.run=offline
+raise SystemExit(pytest.main(['-q','-rs','-p','no:cacheprovider','tests/acceptance']))
+PY
+```
+
+</details>
+
+<details>
+<summary>示範腳本單元測試（3 passed）</summary>
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONDONTWRITEBYTECODE=1 python - <<'PY'
+import os,tempfile,pytest
+with tempfile.TemporaryDirectory() as d:
+ os.environ.update(HOME=d,TMPDIR=d,CR_DATA_DIR=d+'/data')
+ raise SystemExit(pytest.main(['-q','-p','no:cacheprovider','tests/unit/test_demo_script_session.py']))
+PY
+```
+
+</details>
+
+<details>
+<summary>前端三項檢查（3/3）</summary>
+
+```bash
+cd apps/web
+export PATH="$HOME/.nvm/versions/node/v22.23.3/bin:$PATH"
+python3 - <<'PY'
+import os, subprocess, tempfile
+with tempfile.TemporaryDirectory() as d:
+    os.environ.update(npm_config_cache=d+'/npm',CR_VITE_CACHE_DIR=d+'/cache')
+    for cmd in ['npm run typecheck','npm run i18n:check','node_modules/.bin/vite build --outDir '+d+'/dist']:
+        print(cmd, flush=True)
+        print('exit',subprocess.call(cmd.split()), flush=True)
+PY
+```
+
+</details>
+
+<details>
+<summary>五份離線 Playwright（37 passed、7 skipped）</summary>
+
+```bash
+python3 -B - <<'PY'
+import os, subprocess, tempfile, socket
+from pathlib import Path
+with tempfile.TemporaryDirectory(prefix='artex-r1d-') as d:
+    root=Path(d)
+    (root/'empty.env').write_text('')
+    def port():
+        with socket.socket() as s:
+            s.bind(('127.0.0.1',0))
+            return s.getsockname()[1]
+    api=port(); web=port(); llm=port()
+    env=os.environ.copy()
+    env.update(CR_ADMIN_PASS='temporary',CR_VENV=str(Path.home()/'cr-project/.venv'),CR_ENV_FILE=str(root/'empty.env'),
+        CR_DATA_DIR=str(root/'data'),CR_E2E_LLM='fixed',CR_E2E_API_PORT=str(api),
+        CR_E2E_WEB_PORT=str(web),CR_E2E_LLM_PORT=str(llm),
+        CR_VITE_CACHE_DIR=str(root/'vite'),CR_E2E_ARTIFACTS=str(root/'artifacts'),
+        PLAYWRIGHT_BROWSERS_PATH=str(Path.home()/'.cache/ms-playwright'),
+        PATH=str(Path.home()/'.nvm/versions/node/v22.23.3/bin')+':'+env['PATH'])
+    cmd=['node_modules/.bin/playwright','test','e2e/auth.spec.ts','e2e/inventory-panel.spec.ts',
+         'e2e/mobile-rwd.spec.ts','e2e/motion.spec.ts','e2e/qa-fixes.spec.ts',
+         '--grep-invert','版本依據與平台閘道','--reporter=list','--output='+str(root/'output')]
+    print('CMD', ' '.join(cmd),flush=True)
+    print('PORTS',api,web,llm,flush=True)
+    raise SystemExit(subprocess.call(cmd,cwd='apps/web',env=env,timeout=540))
+PY
+```
+
+</details>
+
+<details>
+<summary>講師／學生 9 項回環瀏覽器回放（9 passed）</summary>
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:$HOME/.nvm/versions/node/v22.23.3/bin:/usr/bin:/bin" CR_VENV="$HOME/cr-project/.venv" PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright" PYTHONPATH=apps/api:packages/contracts:tests/acceptance PYTHONDONTWRITEBYTECODE=1 python -u - <<'PY'
+import os,tempfile,pytest,subprocess,threading,socket,time,json,uvicorn
+from pathlib import Path
+d=tempfile.TemporaryDirectory()
+root=Path(d.name)
+os.environ.update(CR_DATA_DIR=d.name,TMPDIR=d.name,HOME=d.name,CR_ALLOWED_CIDRS='127.0.0.1/32',CR_ADMIN_PASS='temporary')
+import test_platform_acceptance as a
+from app.poc import service,trace
+from app.validator import runner as v
+from app.main import app
+mp=pytest.MonkeyPatch()
+gen=a.platform.__wrapped__(root,mp)
+f=next(gen)
+teach=f.as_user('teach')
+sid,generated=a.prepare(teach)
+ir=a.store.get(sid)
+a.assign(teach,sid,'alice')
+plan=a.ok(teach.post('/api/poc/'+sid+'/plan'))
+print('Equifax IR',[(s.get('id'),s.get('name'),s.get('host_ref'),s.get('cve')) for s in ir['services']])
+print('plan',[(i['action_id'],i['strategy'],i.get('service_ref'),service._compose_service_ref(ir,i),i.get('not_executable_reason')) for i in plan['items']])
+print('trace',[(s['action_id'],s['planned']['host_ref'],s['planned']['target'],s['planned']['service']) for s in trace.build_trace(sid)['steps']])
+print('generated',[(h['id'],h.get('image_hint')) for h in ir['environment_plan']['hosts']])
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+from fastapi import HTTPException
+from app.deploy import manager as m
+state={'state':'running','backend':'local-docker','ok':True,'containers':[]}
+def change(s):
+    state['state']=s
+    return dict(state)
+for key,fn in dict(do_status=lambda *a:dict(state),deploy_preflight=lambda *a:dict(state),
+    do_health=lambda *a:dict(state),do_up=lambda *a:change('running'),do_down=lambda *a:change('not_created'),
+    records=lambda *a:[],vulnerable_hosts=lambda *a:[],
+    compose_ps_result=lambda *a:dict(returncode=0,stdout=json.dumps([dict(Service=h['id'],State='running')
+        for h in ir['environment_plan']['hosts']])),
+    probe_in_service=lambda *a,**k:dict(returncode=0,stdout='CONNECTED',stderr=''),
+    exec_in_service=lambda *a,**k:dict(returncode=0,stdout='python-runtime-ok accepting connections 16.16',stderr='')).items():
+    mp.setattr(m,key,fn)
+mp.setattr(v,'_attack_isolation_ok',lambda *a:(True,'QA'))
+mp.setattr(v,'_ATTACK_PROBES',{'vuln-struts2-s2-045':lambda *a:('PASS','QA','fake observation',True)})
+mp.setattr(v,'_probe_blocked_all_addresses',lambda *a:('PASS','QA'))
+report=a.ok(teach.post(f'/api/validate/{sid}/run'))
+print('validation',report['levels'],report['fidelity']['reproduced'])
+subprocess.check_call(['node_modules/.bin/vite','build','--outDir',str(root/'dist')],cwd='apps/web')
+from app.deploy import events
+@app.post('/review/progress')
+def qa_progress():
+    with events.run(sid,'up','local-docker') as finish:
+        events.stage('compose_up')
+        finish({'ok':True,'state':'running'})
+    return {'ok':True}
+app.mount('/assets',StaticFiles(directory=str(root/'dist'/'assets')))
+@app.get('/{page:path}')
+def web(page):
+    if page.startswith('api/'): raise HTTPException(404)
+    return FileResponse(str(root/'dist'/'index.html'))
+sock=socket.socket()
+sock.bind(('127.0.0.1',0))
+port=str(sock.getsockname()[1])
+srv=uvicorn.Server(uvicorn.Config(app,host='127.0.0.1',log_level='error',timeout_graceful_shutdown=2))
+th=threading.Thread(target=srv.run,kwargs={'sockets':[sock]},daemon=True)
+th.start()
+os.environ.update(CR_E2E_API_PORT=port,CR_E2E_WEB_PORT=port,CR_E2E_SCENARIO=sid,CR_VITE_CACHE_DIR=d.name+'/cache',
+    CR_E2E_ARTIFACTS=d.name+'/evidence',npm_config_cache=d.name+'/npm')
+try:
+    while not srv.started and th.is_alive(): time.sleep(.02)
+    assert srv.started
+    cmd=['node_modules/.bin/playwright','test','e2e/auth.spec.ts','e2e/mobile-rwd.spec.ts','--grep','login:|deploy|PoC page',
+         '--reporter=list','--output='+d.name+'/output','--timeout=20000']
+    print('spec exit',subprocess.call(cmd,cwd='apps/web',timeout=200))
+    js=r"""
+const {chromium}=require('playwright')
+const baseURL='http://127.0.0.1:'+process.env.CR_E2E_WEB_PORT
+;(async()=>{
+ const browser=await chromium.launch({headless:true})
+ try {
+  for (const [name,lang,width] of [['alice','zh-TW',390],['teach','en',1280]]){
+   const p=await browser.newPage({baseURL,viewport:{width,height:890},reducedMotion:'reduce'})
+   p.setDefaultTimeout(9000)
+   p.on('dialog',d=>d.accept())
+   const api=[],errors=[]
+   p.on('pageerror',e=>errors.push(e.message))
+   p.on('response',r=>{if(r.url().includes('/api/'))api.push([r.request().method(),new URL(r.url()).pathname,r.status()])})
+   const res=await p.request.post('/api/auth/login',{data:{username:name,password:name+'-pass'}})
+   const u=await res.json()
+   await p.addInitScript(({lang,u,sid})=>Object.assign(localStorage,{'cr.locale':lang,'cr.scenario':sid,
+     'cr.auth.token':u.token,'cr.auth.user':JSON.stringify(u)}),{lang,u,sid:process.env.CR_E2E_SCENARIO})
+   try {
+    if(name==='alice'){
+     await p.goto('/student')
+     await p.locator('.lab-actions button.primary').first().click()
+     await p.getByTestId('lab-terminal').waitFor()
+     const command=p.locator('#lab-term-input')
+     await command.fill('echo QA')
+     await Promise.all([p.waitForResponse(r=>r.url().endsWith('/lab/exec')),command.press('Enter')])
+     const flag=p.locator('#flag-input')
+     await flag.fill('FLAG{customer-table}')
+     await flag.press('Enter')
+     await p.getByTestId('flag-solved').waitFor()
+     await p.locator('.lab-actions button.danger').click()
+     await p.locator('.lab-actions button.primary').first().waitFor()
+     if(api.some(a=>a[1].startsWith('/api/poc/')||a[1].startsWith('/api/validate/'))) throw Error('wrong endpoint')
+    }else{
+     for(const route of ['/','/import','/analysis','/missing','/flow','/deps','/topology','/iac','/deploy','/report','/poc','/exercises']){
+       const start=api.length
+       await p.goto(route)
+       await p.locator('main.main').waitFor()
+       await p.waitForTimeout(300)
+       const calls=api.slice(start)
+       const refused=calls.filter(x=>x[2]===401||x[2]===403)
+       console.log('PAGE',route,'HTTP',calls.map(x=>x[1]+':'+x[2]).join(','),'REFUSED',refused.length)
+       if(refused.length)throw Error('stage denied '+route)
+     }
+     const liveSocket=p.waitForEvent('websocket',w=>w.url().includes('/api/deploy/') && w.url().endsWith('/events'))
+     await p.goto('/deploy')
+     const ws=await liveSocket
+     if(new URL(ws.url()).search)throw Error('token in websocket URL')
+     await p.locator('.placement-panel').waitFor()
+     const triggered=await p.request.post('/review/progress')
+     if(!triggered.ok())throw Error('synthetic event failed')
+     await p.getByTestId('deploy-progress').waitFor()
+     console.log('LIVE PROGRESS',ws.url(),'visible',await p.getByTestId('deploy-progress').count())
+     for(const [sel,act] of [['danger','down'],['primary','up']]){
+       const [res]=await Promise.all([p.waitForResponse(r=>r.url().endsWith('/'+act)),p.locator('.page button.'+sel).first().click()])
+       if(!res.ok()) throw Error('deploy HTTP '+res.status())
+     }
+     await p.goto('/report')
+     await p.getByTestId('level-full_chain').waitFor()
+     const [rr]=await Promise.all([p.waitForResponse(r=>r.url().endsWith('/run')),p.locator('.page button').first().click()])
+     if(!rr.ok())throw Error('report HTTP '+rr.status())
+     await p.getByTestId('level-full_chain').getByTestId('trace-open').last().click()
+     await p.getByTestId('trace-dialog').waitFor()
+    }
+   }finally{console.log(name,'API',api.map(a=>a[1].split('/').pop()+'='+a[2]),'errors',errors)}
+   if(errors.length||api.some(a=>a[2]>=400 && !(a[2]===404 && a[1].endsWith('/source/file'))))throw Error('flow error')
+   await p.close()
+  }
+ }finally{await browser.close()}
+})().catch(e=>{console.error(e);process.exitCode=1})
+"""
+    browser_exit=subprocess.call(['node','-e',js],cwd='apps/web',timeout=80)
+    print('browser exit',browser_exit)
+    assert browser_exit==0
+    print('lab idle',a.provisioning.wait_idle(20),'empty',not a.lab_vms(f.farm))
+finally:
+    srv.should_exit=True
+    th.join(8)
+    print('stopped',not th.is_alive())
+    gen.close()
+    mp.undo()
+    d.cleanup()
+PY
+```
+
+</details>
+
+<details>
+<summary>舊 session 的首包 replay 競態（4 筆歷史事件外送）</summary>
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONPATH=apps/api:packages/contracts PYTHONDONTWRITEBYTECODE=1 CR_ADMIN_PASS=temporary python -B - <<'PY'
+import os,tempfile
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+with tempfile.TemporaryDirectory(prefix='artex-r1f-replay-') as d:
+ os.environ.update(CR_DATA_DIR=d,HOME=d)
+ from app.main import app
+ from app import store_auth
+ from app.deploy import events
+ u=store_auth.create_user('teach','pass','instructor')
+ token=store_auth.create_session(u['id'])['token']
+ with events.run('s1','up','local-docker') as done: done({'ok':True,'state':'running'})
+ old=events.subscribe
+ def during_handshake(sid,session=None):
+  result=old(sid,session)
+  print('deleted inside subscribe',store_auth.delete_session(token))
+  return result
+ with patch.object(events,'subscribe',side_effect=during_handshake):
+  with TestClient(app).websocket_connect('/api/deploy/s1/events',subprotocols=['cr-session',token]) as ws:
+   msg=ws.receive_json()
+   print('token live',store_auth.get_session_user(token) is not None,'first packet',msg['type'],'replayed events',len(msg['events']))
+   events.revoke_session(token)
+   try: ws.receive_json()
+   except WebSocketDisconnect as e: print('closed',e.code)
+PY
+```
+
+</details>
+
+<details>
+<summary>登出後 run_started 傳送競態</summary>
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONPATH=apps/api:packages/contracts PYTHONDONTWRITEBYTECODE=1 CR_ADMIN_PASS=temporary python -B - <<'PY'
+import asyncio,os,tempfile,threading
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocket,WebSocketDisconnect
+with tempfile.TemporaryDirectory(prefix='artex-r1f-live-race-') as d:
+ os.environ.update(CR_DATA_DIR=d,HOME=d)
+ from app.main import app
+ from app import store_auth
+ from app.deploy import events
+ u=store_auth.create_user('teach','pass','instructor')
+ token=store_auth.create_session(u['id'])['token']
+ c=TestClient(app)
+ entered=threading.Event(); release=threading.Event(); original=WebSocket.send_json
+ async def paused_send(self,data,mode='text'):
+  if data.get('type')=='run_started':
+   entered.set()
+   await asyncio.to_thread(release.wait)
+  return await original(self,data,mode)
+ with patch.object(WebSocket,'send_json',paused_send):
+  with c.websocket_connect('/api/deploy/s1/events',headers={'Authorization':'Bearer '+token}) as ws:
+   print('initial',ws.receive_json()['type'])
+   with events.run('s1','up','local-docker') as done: done({'ok':True,'state':'running'})
+   assert entered.wait(3),'run_started did not reach send'
+   print('logout',c.post('/api/auth/logout',headers={'Authorization':'Bearer '+token}).status_code,'session live',store_auth.get_session_user(token) is not None)
+   release.set()
+   print('first packet after logout',ws.receive_json()['type'])
+   try: ws.receive_json()
+   except WebSocketDisconnect as e: print('then closed',e.code)
+PY
+```
+
+</details>
+
+<details>
+<summary>ARTEX 靜態片段比對（1,956 視窗、0 命中）</summary>
+
+```bash
+python3 -B - <<'PY'
+import collections, re, subprocess, tarfile, urllib.request, pathlib
+rev='5f949de9b40e45f94ffe18f9e902c74b89614d58'
+url=f'https://codeload.github.com/BaaRai/ARTEX/tar.gz/{rev}'
+diff=subprocess.check_output(['git','diff','-U0','fcf3ea7..ce77c85','--','apps','packages']).decode()
+pattern=re.compile(r'\w+|[^\w\s]')
+N=32
+def windows(s):
+    tokens=pattern.findall(s)
+    for i in range(len(tokens)-N+1):
+        yield tuple(tokens[i:i+N])
+added={}
+for hunk in diff.split('diff --git ')[1:]:
+    file=hunk.splitlines()[0].split()[-1][2:]
+    for block in hunk.split('\n@@ ')[1:]:
+        lines='\n'.join(l[1:] for l in block.splitlines() if l.startswith('+'))
+        for w in windows(lines):
+            if len({t for t in w if t.isidentifier()})>=6: added[w]=file
+print('diff windows:',len(added))
+hits=collections.Counter()
+count=files=0
+with urllib.request.urlopen(url,timeout=30) as r,tarfile.open(fileobj=r,mode='r|gz') as tar:
+    for f in tar:
+        if not f.isfile():continue
+        files+=1
+        if pathlib.PurePath(f.name).suffix.lower() not in '.go .tsx .ts .js .jsx .py .css .json .mjs .html .sql .rs .scss .cjs .yaml .yml .sh'.split():continue
+        count+=1
+        for w in windows(tar.extractfile(f).read().decode('utf8','ignore')):
+            if w in added:hits[(added[w],f.name)]+=1
+print('regular files',files,'selected files',count,'hits',sum(hits.values()),hits.most_common(10))
+PY
+```
+
+</details>
