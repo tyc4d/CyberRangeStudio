@@ -276,12 +276,15 @@ function FlagBox() {
 
   const solved = last?.solved ?? mine.solved;
   const attempts = last?.attempts ?? mine.attempts;
+  // A planted exercise can be scored only while the caller's own lab holds a checked flag.
+  const flagState = mine.flag_state;
+  const waiting = !!flagState && flagState !== "planted";
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const v = value.trim();
     if (!v) return;
     const r = await submit.run(v);
-    if (r) { setLast(r); if (r.correct) setValue(""); }
+    if (r) { setLast(r); if (r.correct) setValue(""); } else void ex.reload(true);
   };
   const err = submit.error;
   const code = codeOf(err);
@@ -296,9 +299,16 @@ function FlagBox() {
       </div>
       <p><strong>{mine.title}</strong></p>
       {mine.description && <p className="muted flag-desc">{mine.description}</p>}
+      {mine.objective && <p data-testid="flag-objective">{t(`flag.objective.${mine.objective.kind}` as MsgKey)}</p>}
+      {!solved && waiting && (
+        <Notice kind={flagState === "planned" || flagState === "planting" ? "info" : "warn"}>
+          {t(flagState === "planned" ? "flag.state.planned" : flagState === "planting" ? "flag.state.planting" : "flag.state.notReady")}
+          <div style={{ marginTop: 8 }}><button className="small" type="button" onClick={() => void ex.reload(true)} disabled={ex.loading}>{t("flag.state.recheck")}</button></div>
+        </Notice>
+      )}
       {solved ? (
         <Notice kind="info" title={t("flag.solvedTitle")}>{t("flag.solvedBody", { n: attempts })}</Notice>
-      ) : (
+      ) : waiting ? null : (
         <form className="flag-form" onSubmit={(e) => void onSubmit(e)}>
           <label htmlFor="flag-input" className="muted">{t("flag.label")}</label>
           <div className="flag-row">
@@ -312,6 +322,7 @@ function FlagBox() {
       {err && (code === "rate_limited"
         ? <Notice kind="warn">{t("flag.rateLimited", { s: retry ?? 60 })}</Notice>
         : code === "no_exercise" ? <Notice kind="warn">{t("flag.noExercise")}</Notice>
+        : code === "flag_not_ready" ? <Notice kind="warn">{t("flag.state.notReady")}</Notice>
         : <ApiNotice error={err} what={t("flag.submit")} />)}
       <p className="muted" data-testid="flag-attempts">{t("flag.attempts", { n: attempts })}</p>
     </div>

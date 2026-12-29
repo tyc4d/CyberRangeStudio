@@ -1,10 +1,13 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, type Difficulty, type Exercise, type ProgressRow } from "../lib/api";
+import { api, type Difficulty, type Exercise, type FlagSource, type ProgressRow } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
 import { ApiNotice, Busy, Empty, Notice, PageHead } from "../components/ui";
+import { FlagStateBadge, PlanFlagText } from "../components/FlagState";
 import { getLocale, useT, type MsgKey } from "../i18n";
 
 // Instructor exercises (student-platform Phase 5): (a) mark a scenario as an exercise and set its flag,
+// An approved plan with a flag placement creates a "planted" exercise by itself: the system plants a different flag in each lab,
+// and the instructor can still switch to a typed flag or the exploit marker.
 // (b) assign it to students, (c) see who solved what. Delete, revoke and reset ask for confirmation first. The API never sends a flag value back.
 
 const DIFFICULTIES: Difficulty[] = ["easy", "medium", "hard"];
@@ -24,7 +27,7 @@ function CatalogCard({ exercises, assignments, onSaved, onChanged }: {
   const [title, setTitle] = useState("");
   const [difficulty, setDifficulty] = useState<Difficulty>("medium");
   const [description, setDescription] = useState("");
-  const [source, setSource] = useState<"value" | "marker">("value");
+  const [source, setSource] = useState<FlagSource>("value");
   const [flag, setFlag] = useState("");
   const [saved, setSaved] = useState(false);
   const existing = exercises.find((e) => e.scenario_id === sid);
@@ -32,8 +35,13 @@ function CatalogCard({ exercises, assignments, onSaved, onChanged }: {
   const marker = markers.data?.markers[0];
   const save = useAction(() => api.exercises.save(sid, {
     title: title.trim(), difficulty, description,
-    ...(source === "marker" ? { seed_from_marker: true } : flag.trim() ? { flag: flag.trim() } : {}),
+    ...(source === "marker" ? { seed_from_marker: true }
+      : source === "planted" ? (existing?.flag_source === "planted" ? {} : { use_planted_flag: true })
+      : flag.trim() ? { flag: flag.trim() } : {}),
   }));
+  // The automatic flag can be chosen only when the approved plan says where it goes.
+  const planFlag = existing?.plan_flag;
+  const plantable = !!planFlag?.flag_placement && planFlag.approved;
 
   const [done, setDone] = useState("");
   const change = useAction((fn: () => Promise<unknown>) => fn().then(() => true));
@@ -65,9 +73,10 @@ function CatalogCard({ exercises, assignments, onSaved, onChanged }: {
     setSource(ex?.flag_source ?? "value");
   }, [sid]); // eslint-disable-line
 
-  const needsFlag = !existing && source === "value" && !flag.trim();
+  const needsFlag = source === "value" && !flag.trim() && (!existing || existing.flag_source === "planted");
   const markerMissing = source === "marker" && !marker;
-  const canSave = !!sid && !!title.trim() && !needsFlag && !markerMissing && !save.busy;
+  const plantedMissing = source === "planted" && !plantable;
+  const canSave = !!sid && !!title.trim() && !needsFlag && !markerMissing && !plantedMissing && !save.busy;
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setSaved(false);
@@ -104,11 +113,18 @@ function CatalogCard({ exercises, assignments, onSaved, onChanged }: {
             <legend>{t("ex.flagSource")}</legend>
             <label className="ex-radio"><input type="radio" name="flag-source" checked={source === "value"} onChange={() => setSource("value")} />{t("ex.source.value")}</label>
             <label className="ex-radio"><input type="radio" name="flag-source" checked={source === "marker"} onChange={() => setSource("marker")} />{t("ex.source.marker")}</label>
+            {existing && (
+              <label className="ex-radio"><input type="radio" name="flag-source" checked={source === "planted"} onChange={() => setSource("planted")} />{t("ex.source.planted")}</label>
+            )}
           </fieldset>
-          {source === "value" ? (
+          {source === "planted" ? (
+            <Notice kind={plantable ? "info" : "warn"} title={t(plantable ? "ex.planted.title" : "ex.planted.unavailable")}>
+              {plantable && <>{t("ex.planted.note")} </>}<PlanFlagText flag={planFlag} />
+            </Notice>
+          ) : source === "value" ? (
             <label>{t("ex.flag")}
               <input className="mono" value={flag} autoComplete="off" spellCheck={false} maxLength={512}
-                placeholder={existing?.flag_set ? t("ex.flagKeep") : t("ex.flagPlaceholder")} onChange={(e) => setFlag(e.target.value)} />
+                placeholder={existing?.flag_set && existing.flag_source !== "planted" ? t("ex.flagKeep") : t("ex.flagPlaceholder")} onChange={(e) => setFlag(e.target.value)} />
             </label>
           ) : markers.loading ? <Busy label={t("ex.markerChecking")} /> : marker ? (
             <Notice kind={marker.validated ? "info" : "warn"} title={t("ex.marker.found")}>
@@ -137,7 +153,10 @@ function CatalogCard({ exercises, assignments, onSaved, onChanged }: {
               <tr key={e.scenario_id} className={e.scenario_id === sid ? "sel" : ""}>
                 <td data-label={t("ex.titleField")}>{e.title}</td>
                 <td data-label={t("ex.difficulty")}>{t(`flag.difficulty.${e.difficulty}` as MsgKey)}</td>
-                <td data-label={t("ex.flagSource")}>{t(e.flag_source === "marker" ? "ex.source.marker" : "ex.source.value")}</td>
+                <td data-label={t("ex.flagSource")}>
+                  {t(e.flag_source === "marker" ? "ex.source.marker" : e.flag_source === "planted" ? "ex.source.plantedShort" : "ex.source.value")}
+                  {e.flag_source === "planted" && <div className="muted" style={{ fontSize: 13 }}><PlanFlagText flag={e.plan_flag} /></div>}
+                </td>
                 <td data-label={t("ex.assigned")} style={{ overflowWrap: "anywhere" }}>
                   {!names ? "—" : names.length === 0 ? <span className="muted">{t("ex.assigned.none")}</span> : names.join(", ")}
                 </td>
@@ -239,7 +258,7 @@ function ProgressCard({ progress, onChanged }: {
       ) : (<>
         <p className="muted">{t("ex.progress.summary", { solved, total: rows.length })}</p>
         <table className="tbl ex-table" data-testid="progress-table">
-          <thead><tr><th>{t("ex.progress.student")}</th><th>{t("ex.progress.exercise")}</th><th>{t("ex.progress.status")}</th><th>{t("ex.progress.attempts")}</th><th>{t("ex.progress.solvedAt")}</th><th>{t("ex.actions")}</th></tr></thead>
+          <thead><tr><th>{t("ex.progress.student")}</th><th>{t("ex.progress.exercise")}</th><th>{t("ex.progress.status")}</th><th>{t("ex.progress.flag")}</th><th>{t("ex.progress.attempts")}</th><th>{t("ex.progress.solvedAt")}</th><th>{t("ex.actions")}</th></tr></thead>
           <tbody>
             {rows.map((r) => (
               <tr key={`${r.student_id}-${r.scenario_id}`}>
@@ -248,6 +267,7 @@ function ProgressCard({ progress, onChanged }: {
                 <td data-label={t("ex.progress.status")}>{r.solved
                   ? <span className="badge validated">{t("flag.solved")}</span>
                   : <span className="badge">{t("ex.progress.notSolved")}</span>}</td>
+                <td data-label={t("ex.progress.flag")}>{r.flag_state ? <FlagStateBadge state={r.flag_state} /> : <span className="muted">{t("ex.progress.flagOwn")}</span>}</td>
                 <td data-label={t("ex.progress.attempts")}>{r.attempts}</td>
                 <td data-label={t("ex.progress.solvedAt")}>{fmtDateTime(r.solved_at)}</td>
                 <td data-label={t("ex.actions")}>

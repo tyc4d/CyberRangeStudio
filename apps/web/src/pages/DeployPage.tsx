@@ -8,6 +8,7 @@ import { isPlanApproved } from "../lib/plan";
 import { useScenario } from "../lib/scenario";
 import { ApiNotice, Busy, DataView, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGate } from "../components/ui";
 import { DeployProgress } from "./DeployProgress";
+import { FlagRoundsCard } from "../components/FlagState";
 import { PlacementPanel } from "./PlacementPanel";
 import { getLocale, live, t, type MsgKey } from "../i18n";
 import type { EnvConnection, EnvHost, EnvNetwork } from "@contracts";
@@ -384,6 +385,8 @@ function Body({ ir }: { ir: ScenarioIR }) {
           )}
         </div>
       </div>
+
+      <FlagRoundsCard scenarioId={ir.id} refreshKey={rawRecords.length} />
 
       <div className="card flush">
         <div className="card-head"><h2>{t("dp.records")}</h2><span className="muted" style={{ fontSize: 13 }}>{history.length}</span></div>

@@ -3,7 +3,7 @@ import { t } from "../i18n";
 // Endpoint paths other than health/budget/_routers, /scenario/list, /scenario/{id} and /ingest/analyze
 // are the frontend's working assumption (see apps/web/README.md). They live only in this file.
 import type {
-  AnswerOrigin, ScenarioIR, ValidationReport, InventoryOverride,
+  AnswerOrigin, ScenarioIR, ValidationReport, InventoryOverride, FlagPlacement, FlagState, ObjectiveKind,
   ValidationPlan, PocManifest, ExecutionResult, ChainValidation, ExportManifest,
 } from "@contracts";
 
@@ -195,13 +195,32 @@ export interface ExecResult { stdout: string; stderr: string; exitcode: number }
 
 /* ---------- exercises + flag scoring (Phase 5). Flag values are never sent back by the API. ---------- */
 export type Difficulty = "easy" | "medium" | "hard";
+/** "planted": the system plants a different flag in every lab; there is no flag value to type. */
+export type FlagSource = "value" | "marker" | "planted";
+/** The plan's scoring objective and where its flag goes. Instructor sessions only. */
+export interface PlanFlag {
+  objective_id: string; kind: ObjectiveKind; description?: string | null; target_host?: string | null;
+  flag_placement: FlagPlacement | null; flag_placement_note?: string | null; approved: boolean;
+}
 export interface Exercise {
   scenario_id: string; title: string; difficulty: Difficulty; description: string;
-  flag_set: boolean; flag_source: "value" | "marker"; proof_id?: string | null;
+  flag_set: boolean; flag_source: FlagSource; proof_id?: string | null;
+  plan_flag?: PlanFlag | null; auto_created?: boolean;
   created_at?: number; updated_at?: number;
 }
+/** One lab's flag: runtime state only. The API never sends a flag value with it. */
+export interface FlagRound {
+  round_id: string; owner_kind: "student" | "instructor"; owner_id: number | null; username?: string | null;
+  state: FlagState; placement_verified: boolean; acquisition_verified: boolean | null; error_code: string | null;
+  reset_supported: boolean; updated_at?: number | null; ended?: boolean;
+}
+export interface ExerciseFlagState { scenario_id: string; flag_source: FlagSource; plan_flag: PlanFlag | null; rounds: FlagRound[] }
 export interface ExerciseScore { attempts: number; solved: boolean; solved_at?: number | null; last_attempt_at?: number | null }
-export interface MyExercise extends ExerciseScore { scenario_id: string; title: string; difficulty: Difficulty; description: string }
+export interface MyExercise extends ExerciseScore {
+  scenario_id: string; title: string; difficulty: Difficulty; description: string;
+  /** Planted exercises only: what to look for (no host, no location) and the state of the caller's own lab flag. */
+  objective?: { kind: ObjectiveKind }; flag_state?: FlagState;
+}
 export interface FlagResult { scenario_id: string; correct: boolean; solved: boolean; attempts: number; solved_at?: number | null }
 
 /* ---------- student lab briefing (GET /api/student/lab/brief): mission, attack machine and targets ---------- */
@@ -220,11 +239,13 @@ export type LabBrief = {
 export interface ExerciseMarker { proof_id: string; validated: boolean; objective_reached: boolean }
 export interface ProgressRow extends ExerciseScore {
   student_id: number; username: string; scenario_id: string; title: string; difficulty: Difficulty; assigned_at?: number;
+  flag_source?: FlagSource; flag_state?: FlagState;
 }
 /** One student, or explicitly all students of an exercise. */
 export type StudentTarget = { student_id: number } | { all: true };
 export interface ExerciseInput {
   title?: string; difficulty?: Difficulty; description?: string; flag?: string; seed_from_marker?: boolean; proof_id?: string;
+  use_planted_flag?: boolean;
 }
 
 export const api = {
@@ -244,6 +265,8 @@ export const api = {
     save: (scenarioId: string, body: ExerciseInput) =>
       req<Exercise>(`/api/instructor/exercises/${enc(scenarioId)}`, { method: "PUT", body: JSON.stringify(body) }),
     markers: (scenarioId: string) => req<{ markers: ExerciseMarker[] }>(`/api/instructor/exercises/${enc(scenarioId)}/marker`),
+    /** Placement (from the plan) and the flag state of each lab. No flag value. */
+    flagState: (scenarioId: string) => req<ExerciseFlagState>(`/api/instructor/exercises/${enc(scenarioId)}/flag`),
     assign: (scenarioId: string, studentIds: number[]) =>
       post<{ scenario_id: string; assigned: unknown[] }>(`/api/instructor/exercises/${enc(scenarioId)}/assign`, { student_ids: studentIds }),
     /** Deletes the exercise, its assignments and its recorded attempts. The scenario stays. */

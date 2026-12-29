@@ -6,7 +6,7 @@ import { t, type MsgKey } from "../i18n";
 const LABEL: Record<string, MsgKey> = {
   preflight: "dp.stage.preflight", vm_clone: "dp.stage.vmClone", vm_stop: "dp.stage.vmStop", rollback: "dp.stage.rollback",
   vm_start: "dp.stage.vmStart", files: "dp.stage.files", compose_up: "dp.stage.services", isolation: "dp.stage.isolation",
-  ready: "dp.stage.ready", cleanup: "dp.stage.cleanup",
+  ready: "dp.stage.ready", flag: "dp.stage.flag", cleanup: "dp.stage.cleanup",
 };
 const STATE: Record<StageView["state"], MsgKey> = {
   waiting: "dp.stage.waiting", running: "dp.stage.running", ok: "dp.stage.ok", failed: "dp.stage.failed", skipped: "dp.stage.skipped",
