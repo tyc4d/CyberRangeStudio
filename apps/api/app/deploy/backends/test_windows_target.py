@@ -42,6 +42,11 @@ class WinFarm(PveClient):
         self.ignore_nic_write = False
         self.inherit_extra_nic = False
         self.readiness_exit = 0
+        # The clone request is answered with a task that ends in this status, and (optionally) a FOREIGN VM
+        # already sits at the requested VMID: same pending name, tags and description, its own disk.
+        self.clone_exit = "OK"
+        self.clone_running = False
+        self.foreign_at_clone: dict | None = None
         self.fail_delete: set[int] = set()
         # The approved Linux worker template (preflight requires it owned and in the pool).
         self.vms[900000] = {"config": {
@@ -115,8 +120,16 @@ class WinFarm(PveClient):
                                         config["net0"])
             if self.inherit_extra_nic:
                 config["net1"] = "e1000=BC:24:11:FF:01:01,bridge=vmbr0"
-            self.vms[data["newid"]] = {"config": {**config, "name": data["name"]}, "status": "stopped"}
-            return self.task("qmclone", vmid)
+            # local-lvm (LVM-thin): the linked clone's volume is named for the new VMID; no base is shown.
+            config["scsi0"] = f"local-lvm:vm-{data['newid']}-disk-0,size=32G"
+            if self.foreign_at_clone is not None:
+                config = {**config, **self.foreign_at_clone}
+            if self.clone_exit == "OK" or self.foreign_at_clone is not None:
+                self.vms[data["newid"]] = {"config": {**config, "name": data["name"]}, "status": "stopped"}
+            upid = self.task("qmclone", vmid)
+            self.tasks[upid] = ({"status": "running"} if self.clone_running
+                                else {"status": "stopped", "exitstatus": self.clone_exit})
+            return upid
         vm = self.vms[vmid]
         if method == "DELETE":
             if vmid in self.fail_delete:
@@ -654,3 +667,105 @@ def test_nic_proof_requires_the_reservations_creation_nonce(win, nonce):
         farm.configure_windows_nic(vmid, scenario_id=SCN, host_id=HOST,
                                    backend_instance=proxmox._BACKEND_INSTANCE, creation_nonce=nonce)
     assert writes_since(farm, start) == []
+
+
+# ----------------------------------------------------------------------------- H2-P: provisional clone proof
+
+FOREIGN_DISK = {"scsi0": "local-lvm:vm-900100-disk-0,size=999G"}
+
+
+def fail_configure(farm, monkeypatch):
+    def fail(*args, **kwargs):
+        raise PveError("HTTP 500: config failed")
+    monkeypatch.setattr(farm, "configure_creating_clone", fail)
+
+
+def left_alone(result, backend, farm):
+    """Nothing destroyed, reservation kept, cleanup reported uncertain."""
+    assert not result["ok"]
+    assert result["cleanup"]["ok"] is False and result["cleanup"]["state"] == "uncertain", result
+    assert [r for r in farm.records if r["method"] == "DELETE" or r["path"].endswith("/status/shutdown")] == []
+    assert starts(farm) == []
+    assert len(workers(farm)) == 1 and len(durable(backend)) == 1
+    template_untouched(farm)
+
+
+def test_failed_clone_task_with_a_matching_foreign_vm_is_never_deleted(win):
+    # The reviewer's counter-example: our clone task ends in ERROR ("VM already exists") and the VMID holds a
+    # foreign VM with the same pending name, tags and description but its own disk.
+    backend, farm = win
+    farm.clone_exit = "VM 900100 already exists"
+    farm.foreign_at_clone = dict(FOREIGN_DISK)
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    left_alone(result, backend, farm)
+    assert "did not finish OK" in result["cleanup"]["error"]
+    assert farm.vms[workers(farm)[0]]["config"]["scsi0"] == FOREIGN_DISK["scsi0"]
+
+
+def test_failed_clone_task_is_not_proof_even_when_the_disk_looks_like_ours(win):
+    backend, farm = win
+    farm.clone_exit = "clone failed"
+    farm.foreign_at_clone = {}                       # same name, tags, description AND a template-like disk
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    left_alone(result, backend, farm)
+
+
+def test_running_clone_task_is_not_proof(win, monkeypatch):
+    backend, farm = win
+    farm.clone_running = True
+    farm.foreign_at_clone = {}
+    monkeypatch.setattr(backend.settings, "max_task_polls", 1)
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    left_alone(result, backend, farm)
+
+
+@pytest.mark.parametrize("change", ["no upid", "unknown upid", "task of another template"])
+def test_unknown_or_unrecorded_clone_task_is_not_proof(win, monkeypatch, change):
+    backend, farm = win
+    fail_configure(farm, monkeypatch)
+    original = backend._down_windows_locked
+
+    def down(scenario_id, host_id, reservation_db):
+        value = {"no upid": None, "unknown upid": "UPID:pve4-bbf:0000FFFF:00000001:00000001:qmclone:80000:cr@pve!t:",
+                 "task of another template": farm.task("qmclone", 900000)}[change]
+        reservation_db.execute("UPDATE pve_worker_reservations SET clone_upid=?", (value,))
+        return original(scenario_id, host_id, reservation_db)
+
+    monkeypatch.setattr(backend, "_down_windows_locked", down)
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    left_alone(result, backend, farm)
+
+
+@pytest.mark.parametrize("foreign", [
+    FOREIGN_DISK,                                                            # another size
+    {"scsi0": "local-lvm:vm-900101-disk-0,size=32G"},                        # a volume of another VMID
+    {"scsi0": "local-lvm:base-900000-disk-0/vm-900100-disk-0,size=32G"},     # based on another template
+    {"scsi0": "other-store:vm-900100-disk-0,size=32G"},                      # another storage
+    {"scsi0": "local-lvm:vm-900100-disk-0,size=32G", "scsi1": "local-lvm:vm-900100-disk-1,size=32G"},
+    {"scsi0": None, "sata0": "local-lvm:vm-900100-disk-0,size=32G"},         # another device
+])
+def test_successful_clone_task_but_a_disk_that_is_not_the_templates_is_never_deleted(win, monkeypatch, foreign):
+    backend, farm = win
+    fail_configure(farm, monkeypatch)
+    farm.foreign_at_clone = dict(foreign)            # the VM at the VMID was replaced: same name and metadata
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    left_alone(result, backend, farm)
+    assert "disk" in result["cleanup"]["error"]
+
+
+def test_our_own_successful_clone_is_still_cleaned_up_when_configure_fails(win, monkeypatch):
+    backend, farm = win
+    fail_configure(farm, monkeypatch)
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    assert not result["ok"] and result["cleanup"]["ok"], result
+    assert workers(farm) == [] and durable(backend) == []
+    assert len([r for r in farm.records if r["method"] == "DELETE"]) == 1
+    template_untouched(farm)
+
+
+def test_a_clone_that_names_its_80000_base_is_accepted_as_ours(win, monkeypatch):
+    backend, farm = win
+    fail_configure(farm, monkeypatch)
+    farm.foreign_at_clone = {"scsi0": "local-lvm:base-80000-disk-0/vm-900100-disk-0,size=32G"}
+    result = backend.up_windows_target(SCN, host_id=HOST)
+    assert result["cleanup"]["ok"] and workers(farm) == [] and durable(backend) == []

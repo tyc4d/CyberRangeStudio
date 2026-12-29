@@ -2468,7 +2468,8 @@ class ProxmoxBackend:
         Read-only. Allowed are exactly: (a) no such cr-range member (nothing to destroy; recovery only waits
         for task proof), (b) the unconfigured provisional clone - still carrying the reservation's exact
         pending name and no CyberRange description - which recovery removes only with clone-task and source
-        fingerprint proof, (c) a configured VM whose own description is the full Windows identity
+        fingerprint proof AND with positive proof that our own clone task created it
+        (_windows_provisional_proof_errors), (c) a configured VM whose own description is the full Windows identity
         (deploy_mode=windows-target, lab_role=windows, template 80000) with this reservation's creation nonce.
         Anything else - e.g. a VM that identifies itself as a kali-lab VM - is a conflict."""
         vmid = held["vmid"]
@@ -2484,7 +2485,9 @@ class ProxmoxBackend:
         pending_name = held.get("provisional_name")
         if (description.get("created_by") != OWNER and isinstance(pending_name, str) and pending_name
                 and config.get("name") == pending_name):
-            return []
+            # The pending name, tags and description are all inheritable or guessable, so they are NOT proof
+            # that our clone task made this VM. Positive proof is required before anything is destroyed.
+            return self._windows_provisional_proof_errors(held, config)
         try:
             nonce = json.loads(held.get("recovery_identity_json") or "").get("creation_nonce")
         except (TypeError, ValueError, AttributeError):
@@ -2492,6 +2495,60 @@ class ProxmoxBackend:
         errors = pve_access.windows_identity_errors(description)
         if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce) or description.get("creation_nonce") != nonce:
             errors.append("creation nonce does not match the durable reservation")
+        return errors
+
+    def _windows_provisional_proof_errors(self, held: Mapping[str, Any],
+                                          config: Mapping[str, Any]) -> list[str]:
+        """Why an unconfigured VM under the pending name is NOT proven to be the product of OUR clone task
+        ([] = proven). Read-only. Both must hold:
+
+        1. The clone task whose UPID this reservation durably recorded (the answer to our clone request for
+           this VMID) is a qmclone of template 80000 on this node that ended with exit status OK. A failed,
+           running, unknown or unrecorded task proves nothing: PVE may have refused because another VM
+           already held the VMID.
+        2. The VM's disks are the template's disks: the same devices and sizes as template 80000 has now,
+           each volume owned by this VMID on local-lvm, and any base it names is a base of 80000.
+
+        local-lvm (LVM-thin) does not show a linked clone's base volume in the VM config, so on that storage
+        point 2 is a layout/size match, not a read of the thin origin. That is why point 1 is mandatory."""
+        vmid = held["vmid"]
+        upid = held.get("clone_upid")
+        if not isinstance(upid, str) or not upid:
+            return ["no clone task was recorded for this reservation; the VM is not proven to be ours"]
+        task = self.client.task_status(upid)
+        errors: list[str] = []
+        if (not isinstance(task, Mapping) or task.get("task") != "qmclone"
+                or task.get("id") != str(pve_access.WIN_TEMPLATE_VMID) or task.get("node") != self.settings.node):
+            errors.append("the recorded task is not a clone of the Windows template on this node")
+        elif task.get("status") != "stopped" or task.get("exitstatus") != "OK":
+            errors.append(f"the recorded clone task did not finish OK (status={task.get('status')!r}, "
+                          f"exit={task.get('exitstatus')!r}); the VM at this VMID is not proven to be its product")
+        with self.client.node_census():
+            template = self._get(f"/api2/json/nodes/pve4-bbf/qemu/{pve_access.WIN_TEMPLATE_VMID}/config",
+                                 params={"current": 1})
+        if not isinstance(template, Mapping) or str(template.get("template", "")) not in {"1", "True"}:
+            return errors + ["the Windows template's disks could not be read for comparison"]
+
+        def disks(source: Mapping[str, Any]) -> dict[str, str]:
+            return {str(key): str(value) for key, value in source.items()
+                    if re.fullmatch(r"(?:scsi|sata|ide|virtio|efidisk|tpmstate)\d+", str(key)) and value
+                    and "media=cdrom" not in str(value)}
+
+        def size(volume: str) -> str | None:
+            match = re.search(r"(?:^|,)size=([0-9.]+[KMGT]?)(?:,|$)", volume)
+            return match.group(1) if match else None
+
+        ours, base = disks(config), disks(template)
+        if not base or set(ours) != set(base):
+            errors.append("the VM's disk devices are not the Windows template's disk devices")
+            return errors
+        for key, volume in ours.items():
+            own = re.fullmatch(rf"local-lvm:(?:base-(\d+)-disk-\d+/)?vm-{vmid}-disk-\d+", volume.split(",")[0])
+            parent = re.fullmatch(rf"local-lvm:base-{pve_access.WIN_TEMPLATE_VMID}-disk-\d+",
+                                  base[key].split(",")[0])
+            if (not own or not parent or (own.group(1) and int(own.group(1)) != pve_access.WIN_TEMPLATE_VMID)
+                    or size(volume) is None or size(volume) != size(base[key])):
+                errors.append(f"disk {key} is not a clone of the Windows template's {key}")
         return errors
 
     def _reap_windows_orphan(self, reservation_db: sqlite3.Connection, scenario_id: str,

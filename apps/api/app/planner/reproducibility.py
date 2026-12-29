@@ -35,6 +35,25 @@ _READINESS_PHRASES_ZH = ("作業系統版本", "系統版本", "主機名稱", "
                          "回報", "開機", "完成", "主機", "版本", "名稱", "的", "與", "和", "及", "並")
 
 
+def _attack_markers(action: dict[str, Any]) -> list[str]:
+    """Every ATT&CK technique/tactic label an action carries, whatever field holds it.
+
+    The contract allows attack_technique / attack_tactic and technique_id / tactic_id; list and plural forms
+    are treated the same. Any field whose name mentions a technique or tactic counts, so a new alias cannot
+    slip a labelled attack step past the readiness rule."""
+    def values(value: Any) -> list[str]:
+        if isinstance(value, dict):
+            return [item for inner in value.values() for item in values(inner)]
+        if isinstance(value, (list, tuple, set)):
+            return [item for inner in value for item in values(inner)]
+        text = "" if value is None or isinstance(value, bool) else str(value).strip()
+        return [text] if text else []
+
+    return [item for key, value in action.items()
+            if "technique" in str(key).casefold() or "tactic" in str(key).casefold()
+            for item in values(value)]
+
+
 def _only_windows_readiness(described: str) -> bool:
     """True only when the step names an OS readiness/identity check and contains nothing else."""
     if not _WIN_READINESS.search(described):
@@ -89,8 +108,7 @@ def classify_action(action: dict[str, Any], ir: dict[str, Any]) -> tuple[str, st
         # identity (boot, guest agent, OS version, hostname). Anything that is an attack step - it carries an
         # ATT&CK technique or tactic, or attack wording - is never "reproducible" because a VM exists.
         described = " ".join(str(action.get(key) or "") for key in ("name", "description"))
-        attack_step = bool(str(action.get("attack_technique") or "").strip()
-                           or str(action.get("attack_tactic") or "").strip()
+        attack_step = bool(_attack_markers(action)
                            or _EXPLOIT_WORDS.search(described) or _ATTACK_WORDS.search(described))
         if win_vm and not attack_step and _only_windows_readiness(described):
             return "reproducible", ("A deployable Windows Server VM (isolated Proxmox template clone with the "

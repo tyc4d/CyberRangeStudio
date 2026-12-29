@@ -103,3 +103,27 @@ def test_the_description_counts_as_part_of_the_step():
     status, _ = classify_action({"id": "a", "name": "Read Windows OS version",
                                  "description": "Then disable the firewall.", "target_host_ref": "dc01"}, _ir())
     assert status == "needs_vm"
+
+
+# ---- review 3, M3-A: every technique/tactic field is an attack marker
+
+@pytest.mark.parametrize("label", [
+    {"attack_technique": "T1082"}, {"technique_id": "T1082"}, {"technique_id": "T1190"},
+    {"attack_tactic": "discovery"}, {"tactic_id": "TA0007"},
+    {"technique_ids": ["T1082"]}, {"tactic_ids": ["TA0007"]}, {"techniques": ["T1082"]}, {"tactics": ["TA0007"]},
+    {"attack_techniques": [{"id": "T1082"}]}, {"attack_technique": ["T1082"]}, {"technique_id": ["T1082"]},
+    {"attack_technique": "", "technique_id": "T1082"},          # conflicting: one empty, one set
+    {"attack_tactic": None, "tactic_id": "TA0007"},
+])
+def test_a_readiness_titled_step_with_any_attack_label_is_needs_vm(label):
+    status, _ = classify_action({"id": "a", "name": "Read the Windows OS version", "target_host_ref": "dc01",
+                                 **label}, _ir())
+    assert status == "needs_vm", label
+
+
+@pytest.mark.parametrize("label", [{}, {"attack_technique": "", "technique_id": None, "tactic_id": " ",
+                                        "technique_ids": [], "attack_tactic": None}])
+def test_an_unlabelled_readiness_step_is_still_reproducible(label):
+    status, _ = classify_action({"id": "a", "name": "Read the Windows OS version", "target_host_ref": "dc01",
+                                 **label}, _ir())
+    assert status == "reproducible"
