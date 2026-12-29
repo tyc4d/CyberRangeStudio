@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { live, t, type MsgKey } from "../i18n";
 import { Link } from "react-router-dom";
 import type { CheckStatus, ScenarioIR, ValidationCheck, ValidationReport } from "@contracts";
@@ -8,6 +8,7 @@ import { api } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
 import { ApiNotice, Busy, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGate, StatusPill } from "../components/ui";
+import { quotesOf, TargetLine, TargetTag, TraceButton, TraceDialog, TraceQuotes, TraceSection } from "../components/Trace";
 
 type Level = "env_build" | "behavior_repro" | "full_chain";
 const LEVELS: { key: Level; title: string; question: string; categories: ValidationCheck["category"][] }[] = live(() => [
@@ -75,13 +76,52 @@ function Bi({ text, rules, raw }: { text?: string | null; rules: Rule[]; raw?: b
 
 const isReport = (x: any): x is ValidationReport => !!x && typeof x === "object" && !!x.levels && Array.isArray(x.checks);
 
-function CheckTable({ checks, actionName }: { checks: ValidationCheck[]; actionName: Map<string, string> }) {
+/** The check's own name in the UI language when its shape is known; else as the validator wrote it. */
+const checkName = (c: ValidationCheck) => render(c.name, NAME_RULES) ?? c.name;
+const hostLabel = (ir: ScenarioIR, id?: string) => {
+  if (!id) return null;
+  const h = (ir.environment_plan as { hosts?: { id: string; role?: string }[] } | undefined)?.hosts?.find((x) => x.id === id);
+  return <>{h?.role || id}{h?.role && h.role !== id ? <span className="muted mono"> {id}</span> : null}</>;
+};
+
+/** What one check ran against and what it saw, as the validator recorded it when the check ran. */
+function CheckTraceBody({ ir, check, actionName }: { ir: ScenarioIR; check: ValidationCheck; actionName: Map<string, string> }) {
+  const translated = (check.observed ?? "").split("; ").some((x) => render(x, OBSERVED_RULES) !== null);
+  return (
+    <>
+      <TraceSection title={t("tr.h.on")}>
+        {check.host_ref ? (
+          <dl className="kv">
+            <dt>{t("tr.host")}</dt><dd>{hostLabel(ir, check.host_ref)}{typeof check.port === "number" ? <span className="mono"> :{check.port}</span> : null}</dd>
+            {check.source_host_ref && <><dt>{t("tr.probeFrom")}</dt><dd>{hostLabel(ir, check.source_host_ref)}</dd></>}
+            <dt>{t("tr.runTarget")}</dt><dd><TargetLine target={check.target} /></dd>
+          </dl>
+        ) : <div className="muted">{t("tr.check.noHost")}</div>}
+      </TraceSection>
+      <TraceSection title={t("tr.h.source")}>
+        {check.action_ref && <div style={{ marginBottom: 6 }}>{t("rp.forAction", { name: actionName.get(check.action_ref) ?? check.action_ref })}</div>}
+        <TraceQuotes quotes={quotesOf(ir, check.action_ref)} step={!!check.action_ref} />
+      </TraceSection>
+      <TraceSection title={t("tr.h.did")}>
+        <div>{categoryLabel(check.category)}</div>
+        <div className="muted" style={{ fontSize: 14 }}><Bi text={check.expected} rules={EXPECT_RULES} /></div>
+      </TraceSection>
+      {/* The validator's own output is the evidence. A translated sentence is shown above it only when one exists. */}
+      {translated && <TraceSection title={t("tr.h.result")}><div><Bi text={check.observed} rules={OBSERVED_RULES} /></div></TraceSection>}
+      <TraceSection title={t("rp.raw")}>
+        {check.observed ? <pre className="mono" data-testid="trace-evidence-text">{check.observed}</pre> : <div className="muted">{t("tr.ev.none")}</div>}
+      </TraceSection>
+    </>
+  );
+}
+
+function CheckTable({ checks, actionName, onTrace }: { checks: ValidationCheck[]; actionName: Map<string, string>; onTrace: (c: ValidationCheck) => void }) {
   if (checks.length === 0) return <Empty>{t("rp.noChecks")}</Empty>;
   return (
     <div style={{ overflowX: "auto" }}>
       <table className="tbl tbl-stack check-table" style={{ tableLayout: "fixed" }}>
-        <colgroup><col style={{ width: 96 }} /><col /><col style={{ width: 110 }} /><col style={{ width: "22%" }} /><col style={{ width: "26%" }} /></colgroup>
-        <thead><tr><th>{t("rp.col.result")}</th><th>{t("rp.col.check")}</th><th>{t("rp.col.cat")}</th><th>{t("rp.col.expected")}</th><th>{t("rp.col.observed")}</th></tr></thead>
+        <colgroup><col style={{ width: 96 }} /><col /><col style={{ width: 110 }} /><col style={{ width: "20%" }} /><col style={{ width: "24%" }} /><col style={{ width: 84 }} /></colgroup>
+        <thead><tr><th>{t("rp.col.result")}</th><th>{t("rp.col.check")}</th><th>{t("rp.col.cat")}</th><th>{t("rp.col.expected")}</th><th>{t("rp.col.observed")}</th><th><span className="sr-only">{t("tr.open")}</span></th></tr></thead>
         <tbody>
           {checks.map((c) => (
             <tr key={c.id}>
@@ -89,13 +129,14 @@ function CheckTable({ checks, actionName }: { checks: ValidationCheck[]; actionN
               <td data-label={t("rp.col.check")}>
                 <div><Bi text={c.name} rules={NAME_RULES} /></div>
                 {c.action_ref && <div className="muted" style={{ fontSize: 13 }}>{t("rp.forAction", { name: actionName.get(c.action_ref) ?? c.action_ref })}</div>}
+                {(c.target?.kind === "substitute" || c.target?.kind === "not_deployed") && <div style={{ marginTop: 2 }}><TargetTag target={c.target} /></div>}
               </td>
               <td className="nowrap muted" data-label={t("rp.col.cat")}>{categoryLabel(c.category)}</td>
               <td style={{ fontSize: 13 }} data-label={t("rp.col.expected")}><Bi text={c.expected} rules={EXPECT_RULES} /></td>
               <td style={{ fontSize: 13 }} data-label={t("rp.col.observed")}>
                 <Bi text={c.observed} rules={OBSERVED_RULES} raw />
-                {c.evidence && <details style={{ marginTop: 4 }}><summary className="muted" style={{ cursor: "pointer" }}>{t("rp.evidence")}</summary><pre className="mono" style={{ margin: "6px 0 0", maxHeight: 200, whiteSpace: "pre-wrap" }}>{c.evidence}</pre></details>}
               </td>
+              <td><TraceButton name={checkName(c)} onClick={() => onTrace(c)} /></td>
             </tr>
           ))}
         </tbody>
@@ -133,6 +174,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
   const report: ValidationReport | null = fromRemote ?? (isReport(ir.validation) ? ir.validation : null);
   const noReportYet = !!remote.error && remote.error.status === 404 && remote.error.kind === "error";
   const actionName = useMemo(() => new Map(ir.actions.map((a) => [a.id, a.name])), [ir.actions]);
+  const [traced, setTraced] = useState<ValidationCheck | null>(null);
 
   const byLevel = useMemo(() => {
     const m: Record<Level, ValidationCheck[]> = { env_build: [], behavior_repro: [], full_chain: [] };
@@ -207,13 +249,13 @@ function Body({ ir }: { ir: ScenarioIR }) {
                 <span className="muted mono">{i + 1}</span><h2>{l.title}</h2>
                                 <div className="right"><StatusPill status={report.levels[l.key]} /></div>
               </div>
-              <CheckTable checks={byLevel.m[l.key]} actionName={actionName} />
+              <CheckTable checks={byLevel.m[l.key]} actionName={actionName} onTrace={setTraced} />
             </div>
           ))}
           {byLevel.other.length > 0 && (
             <div className="card flush">
               <div className="card-head"><h2>{t("rp.other")}</h2></div>
-              <CheckTable checks={byLevel.other} actionName={actionName} />
+              <CheckTable checks={byLevel.other} actionName={actionName} onTrace={setTraced} />
             </div>
           )}
 
@@ -228,26 +270,16 @@ function Body({ ir }: { ir: ScenarioIR }) {
                   <FidelityList title={t("rp.f.not")} cls="status-FAIL" items={f.not_reproduced} actionName={actionName} />
                   <FidelityList title={t("rp.f.untested")} cls="status-NOT_TESTED" items={f.not_tested} actionName={actionName} />
                 </div>
-                <div>
-                  <h3 style={{ marginBottom: 8 }}>{t("rp.subs")}</h3>
-                  {f.substitutes_used?.length ? (
-                    <table className="tbl">
-                      <thead><tr><th>{t("rp.col.service")}</th><th>{t("rp.col.real")}</th><th>{t("rp.col.sub")}</th><th>{t("rp.col.diff")}</th></tr></thead>
-                      <tbody>
-                        {f.substitutes_used.map((s, i) => (
-                          <tr key={i}>
-                            <td className="mono">{s.service_ref ?? "—"}</td><td>{s.real ?? "—"}</td>
-                            <td><span className="tag sub">{s.substitute ?? "—"}</span></td><td className="muted">{s.difference ?? "—"}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  ) : <span className="muted" style={{ fontSize: 14 }}>{t("rp.noSubs")}</span>}
-                </div>
               </>
             )}
           </div>
         </>
+      )}
+
+      {traced && (
+        <TraceDialog key={traced.id} title={checkName(traced)} onClose={() => setTraced(null)} status={<StatusPill status={traced.status} />}>
+          <CheckTraceBody ir={ir} check={traced} actionName={actionName} />
+        </TraceDialog>
       )}
 
       <NextStep prev={{ to: "/deploy", label: t("stage.deploy") }} />

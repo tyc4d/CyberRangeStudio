@@ -6,15 +6,17 @@
 // Interface gaps against the frozen CONTRACT (live-poll/cancel, export download, report shape) are tracked in
 // reports/overnight/m9/requests/m9-gui.md; this page degrades honestly where a route is missing.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import type {
-  ChainValidation, ExecutionResult, ExportManifest, PocCandidate, PocCheckStatus,
-  PocEvidenceKind, ScenarioIR, ValidationItem, ValidationPlan,
+  ChainValidation, CheckStatus, ExecutionResult, ExportManifest, PocCandidate, PocCheckStatus,
+  PocEvidenceKind, ScenarioIR, ScenarioTrace, StepTrace, TraceEvidenceItem, ValidationItem, ValidationPlan,
 } from "@contracts";
 import { t, type MsgKey } from "../i18n";
 import { api, ApiError } from "../lib/api";
-import { useAction } from "../lib/hooks";
+import { useAction, useLoad } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
 import { ApiNotice, Busy, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGate } from "../components/ui";
+import { TargetLine, TargetTag, TraceButton, TraceDialog, TraceQuotes, TraceSection } from "../components/Trace";
 
 /* ---------- small shared bits ---------- */
 
@@ -72,13 +74,28 @@ const STAGE_KEYS: { key: keyof ExecutionResult["stages"]; label: MsgKey }[] = [
 
 /* ---------- 1. PoC discovery ---------- */
 
-function PlanTable({ plan, actionName }: { plan: ValidationPlan; actionName: Map<string, string> }) {
+/** Host and service of a step in words, with the original-or-substitute mark. Falls back to the plan's ids. */
+function StepTarget({ step, item }: { step?: StepTrace; item?: ValidationItem }) {
+  if (!step) return <span className="mono">{item?.target_host_ref ?? item?.service_ref ?? "—"}</span>;
+  const host = step.host ? step.host.role || step.host.id : null;
+  const service = step.service ? [step.service.name, step.service.version].filter(Boolean).join(" ") : null;
+  return (
+    <>
+      <div>{[host, service].filter(Boolean).join(" · ") || "—"}</div>
+      {step.target.kind !== "unknown" && <TargetTag target={step.target} />}
+    </>
+  );
+}
+
+function PlanTable({ plan, actionName, steps, onTrace }: {
+  plan: ValidationPlan; actionName: Map<string, string>; steps: Map<string, StepTrace>; onTrace: (id: string) => void;
+}) {
   return (
     <div style={{ overflowX: "auto" }}>
       <table className="tbl tbl-stack">
         <thead><tr>
           <th>{t("poc.col.action")}</th><th>{t("poc.col.strategy")}</th><th>{t("poc.col.cve")}</th>
-          <th>{t("poc.col.target")}</th><th>{t("poc.col.evidence")}</th>
+          <th>{t("poc.col.target")}</th><th>{t("poc.col.evidence")}</th><th><span className="sr-only">{t("tr.open")}</span></th>
         </tr></thead>
         <tbody>
           {plan.items.map((it) => (
@@ -91,8 +108,9 @@ function PlanTable({ plan, actionName }: { plan: ValidationPlan; actionName: Map
                 )}
               </td>
               <td className="mono" data-label={t("poc.col.cve")}>{it.cve ?? "—"}</td>
-              <td className="mono" data-label={t("poc.col.target")}>{it.target_host_ref ?? it.service_ref ?? "—"}</td>
+              <td data-label={t("poc.col.target")}><StepTarget step={steps.get(it.action_id)} item={it} /></td>
               <td style={{ fontSize: 14 }} data-label={t("poc.col.evidence")}>{it.expected_evidence || "—"}</td>
+              <td>{steps.has(it.action_id) && <TraceButton name={actionName.get(it.action_id) ?? it.action_id} onClick={() => onTrace(it.action_id)} />}</td>
             </tr>
           ))}
         </tbody>
@@ -139,25 +157,34 @@ function CandidateTable({ items, actionName }: { items: PocCandidate[]; actionNa
 
 /* ---------- 2. Validation execution ---------- */
 
-function ResultCard({ r, name }: { r: ExecutionResult; name: string }) {
+function Stages({ stages }: { stages?: Partial<ExecutionResult["stages"]> }) {
+  return (
+    <div className="row" style={{ gap: 6, fontSize: 14 }} aria-label={t("poc.exec.stages")}>
+      {STAGE_KEYS.map(({ key, label }) => {
+        const on = stages?.[key];
+        return (
+          <span key={key} className="row" style={{ gap: 4, flexWrap: "nowrap", color: on ? "var(--ok)" : "var(--text-dim)" }}>
+            <span aria-hidden>{on ? "●" : "○"}</span>{t(label)}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+/** One executed action: status, the six stages the real payload reached, and the way into its trace. */
+function ResultCard({ r, name, step, onTrace }: { r: ExecutionResult; name: string; step?: StepTrace; onTrace?: () => void }) {
+  const ran = step?.poc?.ran_against;
   return (
     <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       <div className="row" style={{ flexWrap: "nowrap" }}>
         <strong style={{ minWidth: 0, overflowWrap: "anywhere" }}>{name}</strong>
         <span style={{ marginLeft: "auto" }}><PocPill status={r.status} /></span>
+        {step && onTrace && <TraceButton name={name} onClick={onTrace} />}
       </div>
+      {ran && <div style={{ fontSize: 14 }}>{t("tr.ranOn", { host: ran.host_ref })} <TargetTag target={ran.target} /></div>}
 
-      {/* Stage timeline: the honest "status" view — which of the six stages the real payload actually reached. */}
-      <div className="row" style={{ gap: 6, fontSize: 14 }} aria-label={t("poc.exec.stages")}>
-        {STAGE_KEYS.map(({ key, label }) => {
-          const on = r.stages?.[key];
-          return (
-            <span key={key} className="row" style={{ gap: 4, flexWrap: "nowrap", color: on ? "var(--ok)" : "var(--text-dim)" }}>
-              <span aria-hidden>{on ? "●" : "○"}</span>{t(label)}
-            </span>
-          );
-        })}
-      </div>
+      <Stages stages={r.stages} />
 
       <div className="row" style={{ fontSize: 14, gap: 16 }}>
         <span style={{ color: r.target_ownership_verified ? "var(--text-dim)" : "var(--err-ink)" }}>
@@ -168,37 +195,101 @@ function ResultCard({ r, name }: { r: ExecutionResult; name: string }) {
       </div>
 
       {r.failure_reason && <div className="status-FAIL" style={{ fontSize: 14 }}>{t("poc.exec.failReason")}: {r.failure_reason}</div>}
-
-      <div className="mono muted" style={{ fontSize: 14, overflowWrap: "anywhere" }}>
-        {r.poc?.source_url && <div>{t("poc.exec.pocSource")}: {r.poc.source_url}{r.poc.ref?.commit_sha ? ` @ ${r.poc.ref.commit_sha.slice(0, 10)}` : ""}</div>}
-        {r.payload_sha256 && <div>{t("poc.exec.payload")}: {r.payload_sha256.slice(0, 16)}…</div>}
-        {r.logs_path && <div>{t("poc.exec.logs")}: {r.logs_path}</div>}
-      </div>
-
-      <details>
-        <summary className="muted" style={{ cursor: "pointer", fontSize: 14 }}>{t("poc.exec.evidence")} · {r.evidence?.length ?? 0}</summary>
-        {r.evidence?.length ? (
-          <table className="tbl" style={{ marginTop: 8 }}>
-            <tbody>
-              {r.evidence.map((e, i) => (
-                <tr key={i}>
-                  <td><span className="tag">{t(EVIDENCE_KIND[e.kind] ?? "poc.ev.log")}</span>{e.redacted && <span className="tag sub" style={{ marginLeft: 4 }}>{t("poc.ev.redacted")}</span>}</td>
-                  <td className="mono" style={{ fontSize: 14, overflowWrap: "anywhere" }}>{e.note || e.path}{e.sha256 ? <div className="muted">{e.sha256.slice(0, 16)}…</div> : null}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : <div className="muted" style={{ fontSize: 14, marginTop: 6 }}>{t("poc.exec.noEvidence")}</div>}
-      </details>
     </div>
+  );
+}
+
+/* ---------- trace: what one step really ran against, and what happened ---------- */
+
+function EvidenceContent({ scenarioId, actionId, item }: { scenarioId: string; actionId: string; item: TraceEvidenceItem }) {
+  const load = useLoad(() => api.poc.traceEvidence(scenarioId, actionId, item.index), [scenarioId, actionId, item.index]);
+  if (load.loading) return <div className="muted">{t("tr.ev.loading")}</div>;
+  if (load.error || !load.data) return <ApiNotice error={load.error} what={t("tr.ev.what")} onRetry={() => load.reload()} />;
+  return (
+    <>
+      <pre className="mono" data-testid="trace-evidence-text">{load.data.text || t("tr.ev.empty")}</pre>
+      {load.data.truncated && <div className="muted" style={{ fontSize: 13 }}>{t("tr.ev.truncated")}</div>}
+    </>
+  );
+}
+
+function StepTraceBody({ scenarioId, step }: { scenarioId: string; step: StepTrace }) {
+  const p = step.poc;
+  const envCount = (s: CheckStatus) => step.checks.filter((c) => c.status === s).length;
+  return (
+    <>
+      <TraceSection title={t("tr.h.on")}>
+        <dl className="kv">
+          <dt>{t("tr.host")}</dt>
+          <dd>{step.host ? <>{step.host.role || step.host.id}{step.host.role && step.host.role !== step.host.id ? <span className="muted mono"> {step.host.id}</span> : null}</> : <span className="muted">{t("tr.host.none")}</span>}</dd>
+          <dt>{t("tr.service")}</dt>
+          <dd>{step.service
+            ? <>{[step.service.name, step.service.version].filter(Boolean).join(" ")}{step.service.cve?.length ? <span className="mono muted"> {step.service.cve.join(", ")}</span> : null}</>
+            : <span className="muted">{t("tr.service.none")}</span>}</dd>
+          <dt>{t("tr.planTarget")}</dt>
+          <dd><TargetLine target={step.target} /></dd>
+          <dt>{t("tr.runTarget")}</dt>
+          <dd data-testid="trace-run-target">{!p ? <span className="muted">{t("tr.run.none")}</span>
+            : p.ambiguous ? t("tr.run.ambiguous")
+            : p.ran_against ? <><span className="mono">{p.ran_against.host_ref}</span> <TargetLine target={p.ran_against.target} /></>
+            : t("tr.run.noTarget")}</dd>
+        </dl>
+      </TraceSection>
+
+      <TraceSection title={t("tr.h.source")}><TraceQuotes quotes={step.quotes} /></TraceSection>
+
+      <TraceSection title={t("tr.h.did")}>
+        <div>{step.strategy ? t(STRATEGY[step.strategy]) : "—"}{step.technique ? <span className="mono muted"> {step.technique}</span> : null}</div>
+        {(step.not_executable_reason || step.expected_evidence) && <div className="muted" style={{ fontSize: 14 }}>{step.not_executable_reason || step.expected_evidence}</div>}
+      </TraceSection>
+
+      <TraceSection title={t("tr.h.result")}>
+        {p && !p.ambiguous ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div>{p.tested ? t("tr.result.delivered") : t("tr.result.notDelivered")}</div>
+            {p.reported_status && p.reported_status !== p.status && (
+              <div className="status-PARTIAL">{t("tr.result.differs", { reported: statusLabel(p.reported_status), status: statusLabel(p.status) })}</div>
+            )}
+            {p.log_verified === false && <div className="status-FAIL">{t("tr.result.logChanged")}</div>}
+            {p.failure_reason && <div className="mono" style={{ fontSize: 14, overflowWrap: "anywhere" }}>{p.failure_reason}</div>}
+            <Stages stages={p.stages} />
+            {p.started_at && <div className="muted" style={{ fontSize: 13 }}>{fmtTime(p.started_at)} – {fmtTime(p.ended_at)}</div>}
+          </div>
+        ) : <div className="muted">{p ? t("tr.run.ambiguous") : t("tr.run.none")}</div>}
+        {step.checks.length > 0 && (
+          <div style={{ fontSize: 14, marginTop: 6 }}>
+            {t("tr.envChecks", { n: step.checks.length })}{" "}
+            <span className="mono muted">{t("rp.counts", { p: envCount("PASS"), pa: envCount("PARTIAL"), f: envCount("FAIL"), n: envCount("NOT_TESTED") })}</span>{" "}
+            <Link to="/report">{t("stage.report")}</Link>
+          </div>
+        )}
+      </TraceSection>
+
+      <TraceSection title={t("tr.h.evidence")}>
+        {p?.evidence.length ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {p.evidence.map((e) => (
+              <div key={e.index} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div className="row" style={{ gap: 6 }}>
+                  <span className="tag">{t(EVIDENCE_KIND[e.kind] ?? "poc.ev.log")}</span>
+                  {e.proves_effect && <span className="status-PASS" style={{ fontSize: 13 }}>{t("tr.ev.effect")}</span>}
+                </div>
+                {e.readable ? <EvidenceContent scenarioId={scenarioId} actionId={step.action_id} item={e} /> : <div className="status-FAIL" style={{ fontSize: 14 }}>{t("tr.ev.unreadable")}</div>}
+              </div>
+            ))}
+          </div>
+        ) : <div className="muted">{t("tr.ev.none")}</div>}
+      </TraceSection>
+    </>
   );
 }
 
 /* ---------- 3. Attack chain validation (flow view) ---------- */
 
-function ChainFlow({ ir, chain, statusByAction, evidenceByAction, actionName }: {
+function ChainFlow({ ir, chain, statusByAction, evidenceByAction, actionName, steps, onTrace }: {
   ir: ScenarioIR; chain: ChainValidation | null;
   statusByAction: Map<string, PocCheckStatus>; evidenceByAction: Map<string, number>; actionName: Map<string, string>;
+  steps: Map<string, StepTrace>; onTrace: (id: string) => void;
 }) {
   // Order the nodes by declared execution start when present, else keep the scenario's action order.
   const ordered = useMemo(() => {
@@ -227,9 +318,11 @@ function ChainFlow({ ir, chain, statusByAction, evidenceByAction, actionName }: 
                   {a.technique_id || a.attack_technique || "—"}
                   {a.target_host_ref ? ` · ${a.target_host_ref}` : ""}
                   {ev > 0 ? ` · ${t("poc.exec.evidence")} ${ev}` : ""}
+                  {steps.get(a.id) && steps.get(a.id)!.target.kind !== "unknown" && <> <TargetTag target={steps.get(a.id)!.target} /></>}
                 </div>
               </div>
               <PocPill status={st} />
+              {steps.has(a.id) && <TraceButton name={a.name} onClick={() => onTrace(a.id)} />}
             </div>
           </div>
         );
@@ -342,6 +435,8 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
   const [results, setResults] = useState<ExecutionResult[] | null>(null);
   const [chain, setChain] = useState<ChainValidation | null>(null);
   const [report, setReport] = useState<any | null>(null);
+  const [trace, setTrace] = useState<ScenarioTrace | null>(null);
+  const [traceOpen, setTraceOpen] = useState<string | null>(null);
   const [bundle, setBundle] = useState<{ bundle_path: string; manifest: ExportManifest } | null>(null);
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -354,7 +449,17 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
   const [dlUnavail, setDlUnavail] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
-  const planAct = useAction(async () => { const d = await api.poc.plan(ir.id); setPlan(d); return d; });
+  // The trace is a read of the same job the report reads, so it follows the same rule: a read that began before or
+  // during an execute is dropped, never shown over that execute's result.
+  const traceAct = useAction(async () => {
+    const gs = ir.__execStarted || 0, gd = ir.__execDone || 0;
+    const d = await api.poc.trace(ir.id);
+    if (gs === gd && (ir.__execStarted || 0) === gs && (ir.__execDone || 0) === gd) setTrace(d);
+    return d;
+  });
+  const steps = useMemo(() => new Map((trace?.steps ?? []).map((x) => [x.action_id, x])), [trace]);
+  const openStep = traceOpen ? steps.get(traceOpen) : undefined;
+  const planAct = useAction(async () => { const d = await api.poc.plan(ir.id); setPlan(d); void traceAct.run(); return d; });
   const discoverAct = useAction(async () => { const d = await api.poc.discover(ir.id); setCandidates(d.items ?? []); return d; });
   // A snapshot read is applied only if the execute lifecycle is byte-for-byte unchanged between when it STARTED and
   // when it returned, AND no execute was in flight when it started (gs === gd). This rejects a read that began
@@ -373,6 +478,7 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
     // still fires (its own stamp decides whether to apply) so the request ordering the backend sees is unchanged.
     if (gs === gd && (ir.__execStarted || 0) === gs && (ir.__execDone || 0) === gd) setChain(d);
     void reportAct.run();
+    void traceAct.run();
     return d;
   });
   const execAct = useAction(async () => {
@@ -389,6 +495,8 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
     setResults(null);
     setChain(null);
     setReport(null);
+    setTrace(null);
+    setTraceOpen(null);
     try {
       const d = await api.poc.execute(ir.id, Array.from(selected), ctrl.signal);
       // This execute's results (including a BLOCKED with its reason) are always stored unless a NEWER execute has
@@ -398,6 +506,7 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
         Object.defineProperty(ir, "__execDone", { value: g, writable: true, enumerable: false, configurable: true });
         setResults(d);
         void reportAct.run();
+        void traceAct.run();
       }
       return d;
     } catch (e) {
@@ -582,7 +691,8 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
         {planAct.busy && <div className="card"><Busy label={t("poc.what.plan")} elapsed={planAct.elapsed} /></div>}
         <ApiNotice error={planAct.error} what={t("poc.what.plan")} onRetry={() => planAct.run()} />
         <ApiNotice error={discoverAct.error} what={t("poc.what.discover")} onRetry={() => discoverAct.run()} />
-        {plan ? <PlanTable plan={plan} actionName={actionName} /> : !planAct.busy && <Empty>{t("poc.plan.none")}</Empty>}
+        <ApiNotice error={traceAct.error} what={t("tr.what")} onRetry={() => traceAct.run()} retryDisabled={execAct.busy} />
+        {plan ? <PlanTable plan={plan} actionName={actionName} steps={steps} onTrace={setTraceOpen} /> : !planAct.busy && <Empty>{t("poc.plan.none")}</Empty>}
         {candidates && (
           candidates.length
             ? <><div className="muted" style={{ fontSize: 14 }}>{t("poc.discover.count", { n: candidates.length })}</div><CandidateTable items={candidates} actionName={actionName} /></>
@@ -636,12 +746,9 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
         {!stopped && !cancelling && <ApiNotice error={execAct.error} what={t("poc.what.execute")} />}
         {results && (
           results.length ? (
-            <>
-              <div className="muted" style={{ fontSize: 14 }}>{t("poc.exec.liveNote")}</div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {results.map((r) => <ResultCard key={r.action_id} r={r} name={actionName.get(r.action_id) ?? r.action_id} />)}
-              </div>
-            </>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {results.map((r) => <ResultCard key={r.action_id} r={r} name={actionName.get(r.action_id) ?? r.action_id} step={steps.get(r.action_id)} onTrace={() => setTraceOpen(r.action_id)} />)}
+            </div>
           ) : <Empty>{t("poc.exec.none")}</Empty>
         )}
       </Section>
@@ -664,7 +771,7 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
         {chainAct.busy && <div className="card"><Busy label={t("poc.what.chain")} elapsed={chainAct.elapsed} /></div>}
         <ApiNotice error={chainAct.error} what={t("poc.what.chain")} onRetry={() => chainAct.run()} retryDisabled={execAct.busy} />
         {chain || results ? (
-          <ChainFlow ir={ir} chain={chain} statusByAction={statusByAction} evidenceByAction={evidenceByAction} actionName={actionName} />
+          <ChainFlow ir={ir} chain={chain} statusByAction={statusByAction} evidenceByAction={evidenceByAction} actionName={actionName} steps={steps} onTrace={setTraceOpen} />
         ) : <Empty>{t("poc.chain.none")}</Empty>}
       </Section>
 
@@ -680,8 +787,6 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
               <FidelityMetric label={t("poc.fid.scenario")} hint={t("poc.fid.scenario.hint")} n={fid.scenario?.n} total={fid.scenario?.total} caption={t("poc.fid.reproduced")} />
               <FidelityMetric label={t("poc.fid.unverified")} hint={t("poc.fid.unverified.hint")} n={fid.unverified?.n} total={fid.unverified?.total} caption={t("poc.fid.pending")} />
             </div>
-            {report?.fidelity?.summary && <div style={{ fontSize: 14, lineHeight: 1.6 }} className="muted">{report.fidelity.summary}</div>}
-            <Notice kind="info">{t("poc.fid.note")}</Notice>
           </>
         )}
       </Section>
@@ -711,6 +816,13 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
         {dlUnavail && <Notice kind="info">{t("poc.export.downloadUnavail")}</Notice>}
         {bundle ? <ExportManifestView manifest={bundle.manifest} bundlePath={bundle.bundle_path} /> : !exportAct.busy && <Empty>{t("poc.export.none")}</Empty>}
       </Section>
+
+      {openStep && (
+        <TraceDialog key={openStep.action_id} title={openStep.name} onClose={() => setTraceOpen(null)}
+          status={<PocPill status={openStep.poc?.status ?? "NOT_TESTED"} />}>
+          <StepTraceBody scenarioId={ir.id} step={openStep} />
+        </TraceDialog>
+      )}
 
       <NextStep prev={{ to: "/report", label: t("stage.report") }} />
     </div>

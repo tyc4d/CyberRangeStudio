@@ -15,6 +15,7 @@ from cr_contracts import iter_errors
 from app import config, store
 from app.deploy import manager
 from app.iac.generator import PlanError, get_generated, inspect_plan, validate_id
+from app.traceability import targets_by_host
 
 
 def _db() -> sqlite3.Connection:
@@ -71,6 +72,18 @@ def _check(check_id: str, name: str, category: str, status: str, expected: str, 
     if action_ref is not None:
         item["action_ref"] = action_ref
     return item
+
+
+def _trace(check: dict[str, Any], evidence_path: str, host: Any = None, source: Any = None,
+           port: Any = None) -> None:
+    """Record what this check ran against: the target host, the probing host and the port."""
+    check["evidence"] = evidence_path
+    if isinstance(host, str) and host:
+        check["host_ref"] = host
+    if isinstance(source, str) and source:
+        check["source_host_ref"] = source
+    if isinstance(port, int) and not isinstance(port, bool):
+        check["port"] = port
 
 
 _REPORT_TRANSLATIONS = {
@@ -511,6 +524,8 @@ def run(scenario_id: str) -> dict[str, Any]:
     not_deployed_by_id = {item["host_id"]: item for item in not_deployed_hosts if item.get("host_id")}
     skipped_connections = component_report.get("skipped_connections", [])
     actions = [action for action in ir.get("actions", []) if isinstance(action, dict) and action.get("id")]
+    plan_host_ids = [host["id"] for host in plan.get("hosts", [])
+                     if isinstance(host, dict) and isinstance(host.get("id"), str)]
     run_at = datetime.now(timezone.utc).isoformat()
     run_id = uuid.uuid4().hex
     artifact_dir = config.DATA_DIR / "validation-runs" / scenario_id
@@ -556,7 +571,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             observed = f"VM hypervisor state={state.get('state')}"
             check = _check(f"service-up-{host_id}", f"{host_id} VM 執行狀態", "service_up", status,
                            "hypervisor reports VM running", observed)
-            check["evidence"] = evidence_path
+            _trace(check, evidence_path, host_id)
             service_checks.append(check)
             checks.append(check)
             continue
@@ -577,7 +592,7 @@ def run(scenario_id: str) -> dict[str, Any]:
                     if container else "Docker Compose 狀態清單中沒有此容器")
         check = _check(f"service-up-{host_id}", f"{host_id} 服務執行狀態", "service_up", status,
                        "container state is running", observed)
-        check["evidence"] = evidence_path
+        _trace(check, evidence_path, host_id)
         service_checks.append(check)
         checks.append(check)
 
@@ -590,7 +605,7 @@ def run(scenario_id: str) -> dict[str, Any]:
         check = _check(f"service-up-{host_id}", f"{host_id} 未部署（{item.get('role') or '主機'}）", "service_up",
                        "NOT_TESTED", "host is deployed and running",
                        f"主機未部署（not deployed）：{reason}")
-        check["evidence"] = evidence_path
+        _trace(check, evidence_path, host_id)
         service_checks.append(check)
         checks.append(check)
 
@@ -601,7 +616,7 @@ def run(scenario_id: str) -> dict[str, Any]:
                 check = _check(f"os-{host_id}", f"{host_id} Windows 版本與主機名稱", "os_identity", "NOT_TESTED",
                                "read-only Windows version and hostname",
                                "PVE runtime VM identity adapter is not configured")
-                check["evidence"] = evidence_path
+                _trace(check, evidence_path, host_id)
                 checks.append(check)
                 continue
             state = manager.vm_status(scenario_id, host_id)
@@ -614,7 +629,7 @@ def run(scenario_id: str) -> dict[str, Any]:
                 status = "PASS" if result.get("returncode") == 0 and "Hostname" in observed and "Version" in observed else "NOT_TESTED"
                 check = _check(f"os-{host_id}", f"{host_id} Windows 版本與主機名稱", "os_identity", status,
                                "read-only Windows version and hostname", observed)
-            check["evidence"] = evidence_path
+            _trace(check, evidence_path, host_id)
             checks.append(check)
             continue
         resolved = component_by_id[host_id]
@@ -624,7 +639,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             version = str(resolved.get("version") or "")
             check = _check(f"pve-check-{host_id}", f"{host_id} 檢查（PVE 隔離未確認）", expected_component,
                            "NOT_TESTED", version or "worker isolation evidence", pve_isolation_note)
-            check["evidence"] = evidence_path
+            _trace(check, evidence_path, host_id)
             checks.append(check)
             continue
         if not container_by_service.get(host_id) or container_by_service[host_id].get("state") != "running":
@@ -638,7 +653,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             status = "PASS" if result["returncode"] == 0 and "python-runtime-ok" in observed else "FAIL"
             check = _check(f"dependency-{host_id}", f"{host_id} 具備 Python 執行環境", "dependency_present",
                            status, "Python standard library imports successfully", observed)
-            check["evidence"] = evidence_path
+            _trace(check, evidence_path, host_id)
             checks.append(check)
         else:
             command = _version_command(component_id or "")
@@ -650,7 +665,7 @@ def run(scenario_id: str) -> dict[str, Any]:
                           _version_matches(expected_version, observed, component_id or "") else "FAIL")
                 check = _check(f"version-{host_id}", f"{host_id} 執行指定版本 {expected_version}",
                                "version", status, expected_version, observed)
-                check["evidence"] = evidence_path
+                _trace(check, evidence_path, host_id)
                 checks.append(check)
 
     connectivity_by_index: dict[int, dict[str, Any]] = {}
@@ -686,7 +701,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             note = f"主機 {which} 未部署（not deployed）：{reason}"
             connectivity = _check(f"connectivity-{index}", f"{source} 可連線至 {target}:{port}", "connectivity",
                                   "NOT_TESTED", f"one TCP connection to declared service {target}:{port}", note, action_ref)
-            connectivity["evidence"] = evidence_path
+            _trace(connectivity, evidence_path, target, source, port)
             checks.append(connectivity)
             connectivity_checks.append(connectivity)
             connectivity_by_index[index] = connectivity
@@ -695,7 +710,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             if target in not_deployed_by_id and targets_an_action:
                 attack = _check(f"attack-{index}", f"{target} 攻擊行為（目標未部署，未執行）", "behavior",
                                 "NOT_TESTED", "action-specific attack probe", note, action_ref)
-                attack["evidence"] = evidence_path
+                _trace(attack, evidence_path, target, source, port)
                 checks.append(attack)
                 behavior_checks.append(attack)
                 attack_behavior_by_index[index] = attack
@@ -705,7 +720,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             chain = _check(f"chain-{index}", f"{source} 完成至 {target} 的宣告路徑", "chain",
                            _aggregate(chain_inputs), "declared TCP path and its behavior pass",
                            note, action_ref)
-            chain["evidence"] = evidence_path
+            _trace(chain, evidence_path, target, source, port)
             checks.append(chain)
             declared_chain_checks.append(chain)
             continue
@@ -740,7 +755,7 @@ def run(scenario_id: str) -> dict[str, Any]:
         connectivity = _check(f"connectivity-{index}", f"{source} 可連線至 {target}:{port}", "connectivity",
                               connectivity_status, f"one TCP connection to declared service {target}:{port}",
                               connectivity_observed, action_ref)
-        connectivity["evidence"] = evidence_path
+        _trace(connectivity, evidence_path, target, source, port)
         checks.append(connectivity)
         connectivity_checks.append(connectivity)
         connectivity_by_index[index] = connectivity
@@ -789,7 +804,7 @@ def run(scenario_id: str) -> dict[str, Any]:
                     live_expected = "service answers with its expected benign response"
             live = _check(f"service-liveness-{index}", f"{target} 服務存活（非攻擊行為）", "connectivity",
                           live_status, live_expected, live_observed, action_ref)
-            live["evidence"] = evidence_path
+            _trace(live, evidence_path, target, source, port)
             checks.append(live)
             connectivity_checks.append(live)
             service_behavior_by_index[index] = live
@@ -829,7 +844,7 @@ def run(scenario_id: str) -> dict[str, Any]:
                             "no action-specific attack probe applies to this substitute; the attack behavior was not reproduced",
                             action_ref)
         if attack is not None:
-            attack["evidence"] = evidence_path
+            _trace(attack, evidence_path, target, source, port)
             checks.append(attack)
             behavior_checks.append(attack)
             attack_behavior_by_index[index] = attack
@@ -846,7 +861,7 @@ def run(scenario_id: str) -> dict[str, Any]:
         chain = _check(f"chain-{index}", f"{source} 完成至 {target} 的宣告路徑", "chain",
                        chain_status, "declared TCP path and its benign service behavior pass",
                        "; ".join(check["observed"] for check in chain_inputs), action_ref)
-        chain["evidence"] = evidence_path
+        _trace(chain, evidence_path, target, source, port)
         checks.append(chain)
         declared_chain_checks.append(chain)
 
@@ -862,7 +877,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             check = _check(f"service-liveness-{host_id}", f"{host_id} 服務存活（非攻擊行為）", "connectivity", "NOT_TESTED",
                            "a declared source-to-service probe returns the expected response",
                            "no applicable host-to-service connection is declared")
-            check["evidence"] = evidence_path
+            _trace(check, evidence_path, host_id)
             checks.append(check)
             connectivity_checks.append(check)
 
@@ -894,7 +909,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             status, observed = _probe_blocked_all_addresses(scenario_id, source, target, int(port))
         check = _check(f"segmentation-{index}", f"{source} 無法連線至 {target}:{port}", "segmentation", status,
                        f"TCP connection from {source} to {target}:{port} is blocked", observed)
-        check["evidence"] = evidence_path
+        _trace(check, evidence_path, target, source, port)
         checks.append(check)
         blocked_checks.append(check)
 
@@ -969,7 +984,8 @@ def run(scenario_id: str) -> dict[str, Any]:
             observed = "No action-specific attack probe was exercised; the Scenario IR action was not executed."
         action_check = _check(f"action-{action_id}", f"情境動作 {action_id}：{action.get('name', action_id)}",
                               "chain", status, "action-specific behavior is executed and verified", observed, action_id)
-        action_check["evidence"] = evidence_path
+        _trace(action_check, evidence_path, next(
+            (host_id for host_id in plan_host_ids if _host_ref_eq(action.get("target_host_ref"), host_id)), None))
         checks.append(action_check)
         action_step_checks.append(action_check)
         action_step_status[action_id] = status
@@ -995,6 +1011,11 @@ def run(scenario_id: str) -> dict[str, Any]:
     # benign-only run can never claim a reproduced chain.
 
     substitutes = _build_substitutes(component_report["components"])
+    # What each check's target host deployed when the check ran (original or substitute).
+    targets = targets_by_host(component_report)
+    for check in checks:
+        if check.get("host_ref") in targets:
+            check["target"] = targets[check["host_ref"]]
 
     reproduced = [action_id for action_id, status in action_step_status.items() if status == "PASS"]
     partial = [action_id for action_id, status in action_step_status.items() if status == "PARTIAL"]

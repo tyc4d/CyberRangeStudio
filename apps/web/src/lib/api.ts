@@ -4,7 +4,7 @@ import { t } from "../i18n";
 // are the frontend's working assumption (see apps/web/README.md). They live only in this file.
 import type {
   AnswerOrigin, ScenarioIR, ValidationReport, InventoryOverride, FlagPlacement, FlagState, ObjectiveKind,
-  ValidationPlan, PocManifest, ExecutionResult, ChainValidation, ExportManifest,
+  ValidationPlan, PocManifest, ExecutionResult, ChainValidation, ExportManifest, ScenarioTrace, TraceEvidenceContent,
 } from "@contracts";
 
 export interface Budget {
@@ -414,6 +414,11 @@ export const api = {
     executeCancel: (id: string) => post<any>(`/api/poc/${enc(id)}/execute/cancel`),
     chain: (id: string) => post<ChainValidation>(`/api/poc/${enc(id)}/chain`),
     report: (id: string) => req<any>(`/api/poc/${enc(id)}/report`),
+    /** Per step: host, service, original or substitute target, source quotes, the selected run and its evidence list. */
+    trace: (id: string) => req<ScenarioTrace>(`/api/poc/${enc(id)}/trace`),
+    /** Content of one evidence file of a step's selected run. The backend checks the file's hash first. */
+    traceEvidence: (id: string, actionId: string, index: number) =>
+      req<TraceEvidenceContent>(`/api/poc/${enc(id)}/trace/evidence?action_id=${enc(actionId)}&index=${index}`),
     /** `format` is additive (CONTRACT has no field yet; a backend may ignore it). */
     export: (id: string, format?: string) =>
       post<{ bundle_path: string; manifest: ExportManifest }>(`/api/poc/${enc(id)}/export`, format ? { format } : {}),

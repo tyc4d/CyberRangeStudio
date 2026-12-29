@@ -41,7 +41,11 @@
           "expected": { "type": "string" },
           "observed": { "type": "string" },
           "evidence": { "type": "string", "description": "path to log/artifact proving the result" },
-          "action_ref": { "type": "string", "description": "which Scenario IR action this check maps to, if any" }
+          "action_ref": { "type": "string", "description": "which Scenario IR action this check maps to, if any" },
+          "host_ref": { "type": "string", "description": "environment-plan host this check ran against (the target)" },
+          "source_host_ref": { "type": "string", "description": "environment-plan host the probe ran from, if any" },
+          "port": { "type": "integer", "description": "target port, if the check used one" },
+          "target": { "$ref": "#/definitions/target", "description": "what host_ref deployed when the check ran" }
         }
       }
     },
@@ -70,6 +74,20 @@
     }
   },
   "definitions": {
+    "target": {
+      "type": "object",
+      "description": "What a plan host deploys. A result on a substitute is never a result on the original product.",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["original", "substitute", "not_deployed", "unknown"] },
+        "deployed": { "type": "string", "description": "component the plan deploys on this host" },
+        "original": { "type": "string", "description": "software the source names, when a substitute stands in for it" },
+        "chosen_by": { "type": "string", "description": "who picked the substitute: user_chosen, machine or catalogue_substitute" },
+        "version": { "type": "string" },
+        "runtime": { "type": "string", "description": "container or vm" },
+        "reason": { "type": "string", "description": "why the host is not deployed" }
+      }
+    },
     "status": { "type": "string", "enum": ["PASS", "FAIL", "PARTIAL", "NOT_TESTED"] }
   }
 }

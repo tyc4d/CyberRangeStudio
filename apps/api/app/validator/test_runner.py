@@ -100,6 +100,25 @@ class ValidationRunnerTests(unittest.TestCase):
         self.assertTrue(all("action_ref" in check for check in action_checks.values()))
         self.assertIn("every Scenario IR action", report["level_criteria"]["full_chain"])
 
+    def test_every_check_records_the_host_it_ran_against_and_what_that_host_deployed(self):
+        report = self._run_report()
+        by_id = {check["id"]: check for check in report["checks"]}
+        # Every check names its target host; a path check also names the probing host and the port.
+        self.assertTrue(all(check.get("host_ref") for check in report["checks"]), by_id.keys())
+        self.assertEqual(by_id["service-up-db"]["host_ref"], "db")
+        connectivity = by_id["connectivity-1"]
+        self.assertEqual((connectivity["source_host_ref"], connectivity["host_ref"], connectivity["port"]),
+                         ("attacker", "web", 8080))
+        segmentation = by_id["segmentation-1"]
+        self.assertEqual((segmentation["source_host_ref"], segmentation["host_ref"], segmentation["port"]),
+                         ("attacker", "db", 5432))
+        self.assertEqual(by_id["action-a1"]["host_ref"], "web")
+        # A result on a substitute stays marked as a substitute; the real image is the original.
+        self.assertEqual(by_id["action-a1"]["target"]["kind"], "substitute")
+        self.assertEqual(by_id["connectivity-1"]["target"]["kind"], "substitute")
+        self.assertEqual(by_id["service-up-db"]["target"]["kind"], "original")
+        self.assertEqual(by_id["service-up-db"]["target"]["deployed"], "oss-postgres")
+
     def test_blocked_probe_passes_only_when_the_tcp_path_is_unreachable(self):
         blocked_report = self._run_report()
         blocked = next(check for check in blocked_report["checks"] if check["category"] == "segmentation")

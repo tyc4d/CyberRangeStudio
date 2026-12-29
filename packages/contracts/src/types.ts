@@ -260,15 +260,36 @@ export interface Quality {
   grader_version?: string;
 }
 
+/** What a plan host deploys. A result on a substitute is never a result on the original product. */
+export interface TraceTarget {
+  kind: "original" | "substitute" | "not_deployed" | "unknown";
+  /** Component the plan deploys on the host. */
+  deployed?: string;
+  /** Software the source names, when a substitute stands in for it. */
+  original?: string;
+  /** Who picked the substitute: user_chosen, machine or catalogue_substitute. */
+  chosen_by?: string;
+  version?: string;
+  runtime?: string;
+  reason?: string;
+}
+
 export interface ValidationCheck {
   id: string;
   name: string;
-  category: "service_up" | "connectivity" | "dependency_present" | "behavior" | "chain" | "version";
+  category: "service_up" | "connectivity" | "dependency_present" | "behavior" | "chain" | "version" | "segmentation";
   status: CheckStatus;
   expected?: string;
   observed?: string;
   evidence?: string;
   action_ref?: string;
+  /** Plan host the check ran against. Absent in reports made before this field existed. */
+  host_ref?: string;
+  /** Plan host the probe ran from. */
+  source_host_ref?: string;
+  port?: number;
+  /** What host_ref deployed when the check ran. */
+  target?: TraceTarget;
 }
 
 export interface ValidationReport {
@@ -449,4 +470,79 @@ export interface ExportManifest {
   rebuildable: boolean;
   missing_for_rebuild: string[];
   contains_secrets: false;
+}
+
+// --- Traceability (GET /api/poc/{id}/trace). Read-only join; it decides no verdict. ---
+export interface TraceQuote {
+  id: string;
+  /** false: the step cites this id but the scenario has no such quote. */
+  found: boolean;
+  quote?: string;
+  locator?: { kind?: string; ref?: string };
+  quote_match?: "exact" | "strong" | "partial" | "none";
+  quote_verified?: boolean;
+}
+export interface TraceEvidenceItem {
+  index: number;
+  kind: PocEvidenceKind;
+  /** The file is bound to this run and its bytes match the recorded hash. */
+  readable: boolean;
+  proves_effect: boolean;
+  sha256?: string;
+  note?: string;
+}
+export interface TracePoc {
+  /** true only when the payload reached the target in the selected run. */
+  tested: boolean;
+  /** More than one attempt, or an unreadable log: no run is chosen. */
+  ambiguous: boolean;
+  /** Status after the chain's evidence checks for the current job. */
+  status: PocCheckStatus;
+  /** Status the runner wrote at the time. */
+  reported_status?: PocCheckStatus;
+  log_verified?: boolean;
+  ownership_verified?: boolean;
+  stages?: ExecutionResult["stages"];
+  started_at?: string;
+  ended_at?: string;
+  failure_reason?: string;
+  exit_code?: number;
+  poc_source?: string;
+  /** The host the run's hashed log names, and what that host deploys. */
+  ran_against?: { host_ref: string; target: TraceTarget };
+  evidence: TraceEvidenceItem[];
+}
+export interface StepTrace {
+  action_id: string;
+  name: string;
+  technique?: string;
+  host: { id: string; role?: string } | null;
+  service: { id: string; name: string; version?: string; cve?: string[] } | null;
+  /** What the current plan deploys for this step's host. */
+  target: TraceTarget;
+  quotes: TraceQuote[];
+  strategy?: PocStrategy;
+  expected_evidence: string;
+  not_executable_reason?: string;
+  required_predecessors: string[];
+  /** null: the current job holds no run for this step. */
+  poc: TracePoc | null;
+  /** Module 8 checks that name this step. */
+  checks: ValidationCheck[];
+}
+export interface ScenarioTrace {
+  scenario_id: string;
+  generated_at: string;
+  job?: { id: string; state: string };
+  validation_run_at?: string;
+  steps: StepTrace[];
+}
+export interface TraceEvidenceContent {
+  action_id: string;
+  index: number;
+  kind: PocEvidenceKind;
+  sha256?: string;
+  size: number;
+  truncated: boolean;
+  text: string;
 }

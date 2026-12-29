@@ -3,7 +3,8 @@
 Routes under /api/poc (CONTRACT §HTTP API). The response shapes and the six core
 route names are frozen by CONTRACT.md. plan/discover/execute/chain/report/export are
 wired to app.poc.service; execute/status, execute/cancel and export/download are the
-additive routes the GUI needs (specified in reports/overnight/m9/requests/).
+additive routes the GUI needs (specified in reports/overnight/m9/requests/). trace and
+trace/evidence are additive read-only routes (docs/artex-gap-analysis.md, Round 1).
 """
 from __future__ import annotations
 
@@ -82,6 +83,30 @@ def poc_report(scenario_id: str):
         return service.report(scenario_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="unknown scenario")
+
+
+@router.get("/{scenario_id}/trace")
+def poc_trace(scenario_id: str):
+    """Per action: host, service, original or substitute target, source quotes, run and evidence list."""
+    from app.poc import trace
+
+    try:
+        return trace.build_trace(scenario_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="unknown scenario")
+
+
+@router.get("/{scenario_id}/trace/evidence")
+def poc_trace_evidence(scenario_id: str, action_id: str, index: int):
+    """Content of one evidence file of the action's selected run (hash-checked; no caller path)."""
+    from app.poc import trace
+
+    try:
+        return trace.read_evidence(scenario_id, action_id, index)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="no such evidence for this scenario")
+    except trace.EvidenceUnavailable as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 @router.post("/{scenario_id}/export")
