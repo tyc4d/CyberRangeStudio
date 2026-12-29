@@ -21,6 +21,15 @@ ALLOWED_CIDRS = tuple(
 
 # --- OpenAI / budget ---
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+# Used only when the model id starts with "claude-". Never logged or returned.
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "") or os.getenv("CLAUDE_API_KEY", "")
+# Claude thinks before it answers and thinking tokens count against max_tokens. This headroom is
+# added to the caller's output budget so the visible answer is not cut short.
+ANTHROPIC_THINKING_HEADROOM = int(os.getenv("CR_ANTHROPIC_THINKING_HEADROOM", "52000"))
+# Thinking depth for Claude (low, medium, high, xhigh, max). At the model default a long report can
+# spend the whole max_tokens on thinking and return cut-off JSON, so extraction runs at "low".
+# Set it to an empty string to send no effort and use the model default.
+ANTHROPIC_EFFORT = os.getenv("CR_ANTHROPIC_EFFORT", "low")
 
 # Hard shared budget across ALL agents and experiments (USD).
 BUDGET_HARD_CAP_USD = float(os.getenv("CR_BUDGET_HARD_CAP_USD", "50"))
@@ -38,6 +47,10 @@ MODEL_PRICES: dict[str, tuple[float, float]] = {
     "gpt-5": (2.50, 20.00),
     "gpt-5.1": (3.00, 15.00),
     "gpt-5.2": (3.00, 15.00),
+    # Anthropic list prices (platform.claude.com/docs/en/about-claude/pricing, read 2026-12-30).
+    # Haiku 5.5 costs 0.50 / 2.50 for a prompt over 100,000 tokens; that tier is not modelled here.
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-sonnet-5-6": (2.00, 10.00),
 }
 # Unknown model => very high price so the guard is conservative.
 DEFAULT_PRICE = (10.0, 40.0)
