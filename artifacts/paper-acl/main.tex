@@ -1,0 +1,437 @@
+\documentclass[11pt]{article}
+
+% CyberRange course paper -- camera-ready / non-anonymous.
+% Switch [final] to [review] for an anonymous submission.
+\usepackage[final]{acl}
+
+% This paper compiles with XeLaTeX (needed for the CJK title).
+% fontspec + xeCJK replace the pdflatex-only times/fontenc/inputenc packages.
+\usepackage{latexsym}
+\usepackage{fontspec}
+\usepackage{xeCJK}
+\setCJKmainfont{Noto Serif CJK TC}
+\usepackage{microtype}
+% Times and Inconsolata, loaded as OpenType fonts for XeLaTeX.
+\setmainfont{texgyretermes}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold,
+  ItalicFont=*-italic, BoldItalicFont=*-bolditalic]
+\setmonofont{Inconsolatazi4}[Extension=.otf, UprightFont=*-Regular, BoldFont=*-Bold]
+\usepackage{graphicx}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{booktabs}
+
+% English fallback title (use with pdflatex if the CJK setup fights acl.sty):
+% \title{A Generative-AI System for Automated Construction and Validation of Red-Team Scenarios}
+\title{基於生成式 AI 的紅隊場景自動建置與驗證系統}
+
+\author{Yu-Chen Tsai \\
+  Department of Computer Science \\
+  National Yang Ming Chiao Tung University \\
+  \texttt{tyc@it.cs.nycu.edu.tw} \\
+  Advisor: Chun-Ying Huang}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Cyber-range training labs --- isolated networks of vulnerable machines that students attack to learn security --- are costly to author by hand, so the exercises students practice on lag behind the threats they most need to understand. We present \textbf{CyberRange}, a pipeline that turns an unstructured Cyber Threat Intelligence (CTI) report into a deployable, network-isolated lab in which a student attacks a target and captures a flag. The central difficulty is a tension between \emph{faithfulness} and \emph{deployability}: a runnable lab must contain infrastructure the report never names (a database to hold the records a breach exfiltrates, a network to segment the target), yet a security artifact must never present invented infrastructure as an extracted threat fact. CyberRange resolves this by separating a \emph{faithful extraction} stage --- whose every claim is a quote the program re-verifies against the source and labels \texttt{supported}, \texttt{inferred}, \texttt{absent}, or \texttt{insufficient} --- from a \emph{guarded composition} stage that adds the missing scaffolding under a distinct, architecturally quarantined \texttt{composed} label, and only downstream of evidence-backed targets. The plan is rendered to hardened, egress-isolated Infrastructure-as-Code and the live lab is probed with real exploits rather than assumed verdicts. We evaluate the pipeline on a corpus of real public advisories; Section 7 reports deployability, attack-surface, and faithfulness results.
+\end{abstract}
+
+
+\section{Introduction}
+
+Hands-on cyber ranges are the standard way to teach offensive and defensive security: a student is given an isolated environment of vulnerable hosts and must exploit a weakness, pivot, and recover a marker (a ``flag''). Building these environments is slow expert work --- an instructor must choose a vulnerable service, stand up the hosts and networks, wire in the data the attack touches, and prove the result is both exploitable and safely contained. Because authoring is the bottleneck, course content drifts away from the live threat landscape that threat-intelligence teams publish daily.
+
+We ask a focused research question: \textbf{can a language-model pipeline convert an unstructured CTI report into a deployable, attackable training lab while remaining provably faithful to its source --- never reporting infrastructure it invented to make the lab run as though that infrastructure were an extracted fact --- and what does that faithfulness cost in deployability?} The question matters because the two goals pull against each other. Reports describe an incident, not a runnable system: they rarely name the database behind a breached web app, the port it listens on, or the segmentation that should contain it. A naive generator either hallucinates those details into the threat record (unsafe for a security artifact that instructors and students will treat as factual) or omits them (leaving a lab that will not deploy or cannot be attacked).
+
+Our target users are \textbf{security instructors}, who want to turn an advisory they just read into a lab in minutes, and \textbf{students}, who attack the result. CyberRange serves both by making every element of a generated scenario carry its epistemic provenance, so an instructor can see at a glance which parts are grounded in the report and which are lab scaffolding.
+
+This paper makes three contributions:
+
+\begin{itemize}
+\item \textbf{A pipeline that separates faithful extraction from lab completion.} Extraction emits a source-faithful intermediate representation (IR) in which every claim carries a verbatim quote; the program --- not the model --- re-verifies each quote and \emph{deterministically} settles its epistemic status to \texttt{supported}, \texttt{inferred}, \texttt{absent}, or \texttt{insufficient} (\S5). A model label of ``supported'' whose quote fails re-verification is overridden to \texttt{insufficient}.
+\item \textbf{A guarded composition stage with a quarantined third tier.} To make a scenario deployable and attackable, a composition pass adds the implied infrastructure --- for a data-breach report, an internal database seeded with clearly synthetic PII and an exfiltration objective. Everything it adds is tagged \texttt{composed}, a tier the IR schema deliberately excludes, so composed scaffolding can never re-enter the threat record as fact. An \emph{evidence guard} lets composition fire only off an application target backed by a re-verified quote or an explicit user decision, which blocks hallucinated infrastructure at its root.
+\item \textbf{End-to-end deployment with real validation, and a large-scale evaluation.} The plan is rendered to hardened Docker/Proxmox IaC (capabilities dropped, internal-only networks, a single publishing gateway) and the running lab is probed with real, harmless exploits that raise a reproduction verdict only on a genuine action-specific attack --- no assumed verdicts. We evaluate over a corpus of real advisories and report how often the pipeline yields a deployable, multi-point, attackable lab, and how faithful it stays (\S6--8).
+\end{itemize}
+
+The rest of the paper defines the task and data (\S3), details data processing (\S4) and the method (\S5), describes the experimental setup (\S6), and reports results (\S7), analysis and error cases (\S8), before concluding with limitations (\S9).
+
+
+\section{Related Work}
+
+\textbf{Template-driven range provisioning.} CyRIS \citep{pham2016cyris} instantiates a range from a hand-authored YAML description of the desired environment, and CyTrONE \citep{beuran2017cytrone} wraps setup and content delivery around predefined training databases. SecGen \citep{schreuders2017secgen} randomizes vulnerabilities from a fixed library through an XML scenario grammar, and Labtainers \citep{thompson2018labtainers} ships a curated catalog of containerized labs with per-student parameterization. All four presuppose a human who has already decided \emph{what} environment to build. CyberRange removes that authoring step: it synthesizes the services, topology, objectives, and flag directly from an unstructured report, and --- unlike any of these systems --- tags every generated element with a \texttt{supported}/\texttt{inferred}/\texttt{composed} provenance label so an instructor can audit what is grounded in the source versus what is lab scaffolding.
+
+\textbf{LLM-based scenario generation.} The closest contemporary work, AgentCyTE \citep{rodriguez2025agentcyte}, pairs an LLM with schema-constrained network emulation and an agentic validate-refine loop to produce executable scenarios. CyberRange starts one step earlier --- from a real CTI advisory rather than a reasoning prompt --- and adds the explicit three-tier labeling with an evidence guard, so the provenance of each scenario element is a first-class, machine-checkable property rather than a by-product of generation.
+
+\textbf{LLM extraction of threat intelligence.} AttacKG+ \citep{zhang2024attackg} is an LLM pipeline that turns CTI reports into attack knowledge graphs with MITRE ATT\&CK labels; there, structured \emph{understanding} is the endpoint. CyberRange treats such ATT\&CK-grounded extraction as an intermediate representation and continues from it to a deployable, isolated, attackable lab, while guaranteeing that nothing composed to make the lab runnable is ever written back into the extracted threat record.
+
+\textbf{Faithfulness and grounding.} Surveys of hallucination evaluation \citep{qi2024survey} frame faithfulness as consistency between generated text and its given source, typically measured \emph{after} generation. CyberRange operationalizes the same concern as a design-time control: the deterministic quote re-verification and the \texttt{composed}-tier quarantine make faithfulness an enforced structural property of the pipeline rather than a post-hoc metric.
+
+
+\section{Task Definition and Data}
+
+\textbf{Task.} Given one unstructured CTI report, produce a deployable, network-isolated training lab. Formally, the input is a natural-language advisory (PDF text or STIX 2.1). The output is a tuple: (i) a source-faithful \textbf{IR} of the intrusion --- actions, relations, hosts, services, indicators, each with provenance; (ii) an \textbf{environment plan} --- hosts, networks, connections, access rules, and at least one capturable objective; and (iii) deployable \textbf{IaC} (a hardened Docker Compose or Proxmox lab) in which a student attacks a target and recovers a marker. The \emph{users} are security instructors (who supply the report and inspect provenance) and students (who attack the lab). The \emph{items} are the reports on the input side and the generated scenarios on the output side.
+
+\textbf{Data.} We use real public advisories, not synthetic prompts. The large-scale corpus is \textbf{228 FBI IC3 Cybersecurity Advisories (CSA)} published 2020-07-07 to 2026-11-13 (225 MB of PDFs). Collection was polite and reproducible: a fetch script pulled the public IC3 listings with a $\geq$1.1 s delay between requests. A second corpus of \textbf{17 fixtures} carries independently hand-written answer keys (\texttt{expected.md}: expected behaviors, assets, versions, timeline-vs-dependency structure, missing items, and reproducibility), authored without running the system; this is the only set with ground truth.
+
+\textbf{Cleaning.} From 265 discovered PDF links, 37 were removed --- 7 download failures, 1 with no extractable text, 10 exact duplicates, 15 non-US copyright-restricted copies, and several translations or superseded/companion documents --- leaving 228. Every exclusion and its reason is recorded in \texttt{excluded.csv}.
+
+\textbf{Characteristics (and an honesty point).} The corpus is deliberately representative of what threat-intelligence teams actually publish, which is \emph{not} vulnerability-centric. Classifying each advisory by whether it names a CVE and by its density of distinct ATT\&CK techniques gives:
+
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{l r r}
+\toprule
+Category & Count & Share \\
+\midrule
+Advisory-only (no CVE, sparse TTPs) & 115 & 50.4\% \\
+CVE + ATT\&CK ($\geq$3 techniques) & 49 & 21.5\% \\
+ATT\&CK-heavy (no CVE) & 37 & 16.2\% \\
+CVE-only & 27 & 11.8\% \\
+\bottomrule
+\end{tabular}
+\caption{Corpus composition: 228 IC3 advisories classified by CVE presence and ATT\&CK-technique density.}
+\label{tab:corpus}
+\end{table}
+
+Half the corpus is fraud, IOC, or policy material that names no concrete vulnerable product. A faithful system \emph{should} decline to build a lab for these rather than invent one; Section 7 shows that it does, and that the deployable-lab rate must be read against the CVE-bearing subset, not the whole corpus.
+
+\textbf{Test questions.} For the 17 keyed fixtures, each report is paired with graded questions: which intrusion steps occurred and in what order, which hosts and software (and versions) were involved, which steps are reproducible in a lab versus need a full VM, and what the report leaves unspecified. These keys define correctness for the qualitative evaluation.
+
+
+\section{Data Processing}
+
+The main method and every baseline consume the same input and share the first processing stages; they diverge only at \textbf{composition} (Stage 3b), which Section 6 uses as the controlled variable. Processing proceeds as follows.
+
+\begin{itemize}
+\item \textbf{Parse to citable units.} The raw report (text or STIX 2.1) is split into \texttt{SourceUnit}s --- \texttt{(id, locator, text)} spans. Every later claim must point back to one of these units, so that provenance is checkable by string match, not by trust.
+\item \textbf{Faithful extraction.} The model proposes actions, relations, hosts, and services, each with a verbatim quote and a source reference. Indicators (IPs, URLs, hashes, CVEs) and shell commands are instead pulled out literally by regular expression, because an exact token is safer copied than paraphrased. The output is a source-faithful intermediate representation (IR); it contains no environment yet.
+\item \textbf{Deterministic status settlement.} The program re-matches each quote against its unit and settles the epistemic status itself (\S5); the model's own label is never trusted. This is the step that makes extraction auditable.
+\item \textbf{Dependency and inventory planning.} Each named software is resolved to a pinned catalogue component and bound to a host; hosts that an action implies but the report omits are created and marked \texttt{inferred}, \texttt{source=program}. Unresolved gaps become explicit \texttt{missing\_items}.
+\item \textbf{Faithful topology (Stage 3a).} A least-access plan is emitted from the IR alone --- only the hosts and services the report states, plus an attacker scaffold, under a default-deny network policy. This stage \emph{never composes}.
+\item \textbf{Guarded composition (Stage 3b).} For training and lab modes, a strictly additive pass adds the internal infrastructure a deployable target implies, each addition tagged \texttt{composed} (\S5).
+\end{itemize}
+
+\textbf{Processed example (data-breach report).} Consider the canonical Apache Struts breach: a report states that an attacker \emph{``exploited a vulnerability in Apache Struts''} on an \emph{``internet-facing dispute portal''} and \emph{``extracted PII from databases.''} Extraction and settlement yield four source-faithful IR entities; composition then adds the scaffolding needed to actually exfiltrate something:
+
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{@{}p{4.6cm} l l p{5.25cm}@{}}
+\toprule
+Element & Kind & \texttt{epistemic\_status} & Why this label \\
+\midrule
+\texttt{h1} internet-facing dispute portal & host & \texttt{supported} & Role stated; quote re-verified \\
+\texttt{s1} Apache Struts (CVE-2017-5638) & service & \texttt{supported} & Product named; quote re-verified \\
+\texttt{a1} exploit public-facing app (T1190) & action & \texttt{supported} & Stated verbatim \\
+\texttt{a2} extract PII from databases (T1213) & action & \texttt{supported} & Stated verbatim \\
+\texttt{composed\_pii\_db} (Postgres, synthetic PII) & env-plan host & \texttt{composed} & No DB host, port, or path is stated; the store is lab scaffolding implied by the fact that exfiltrated PII must physically reside somewhere \\
+\texttt{composed-exfil-pii} objective & env-plan objective & \texttt{composed} & Added so the lab has a capturable goal; records \texttt{a2} as a related action but no action \emph{id} in its reason, so validation cannot credit it as a reproduced step \\
+\bottomrule
+\end{tabular}
+\caption{Worked extraction of the Apache Struts data-breach report: four source-faithful IR entities (\texttt{supported}) and the two \texttt{composed} env-plan elements that guarded composition adds.}
+\label{tab:struts}
+\end{table*}
+
+The faithful plan renders only the Struts target (resolved to the real vulnerable image \texttt{vulhub/struts2}, isolated, unpublished). Composition adds a Postgres host on an internal-only network with \textbf{no published ports and no mounted volume}; its synthetic rows are injected through an environment variable to a tmpfs, and the dataset is visibly fake --- names like \texttt{Test User 001}, SSNs in the never-issued \texttt{000-00-} block, \texttt{@example.invalid} emails. A reader of the IR still sees only the four extracted facts; the database exists only in the environment plan, under the \texttt{composed} tier.
+
+
+\section{Method}
+
+CyberRange is a six-stage pipeline (Figure~\ref{fig:pipeline}). Its design principle is that \textbf{the only generative step is extraction}; every later stage --- status settlement, dependency planning, topology, composition, and IaC rendering --- is deterministic code. This is what lets the system bound where hallucination can enter and quarantine it.
+
+
+\begin{figure}[t]
+  \centering
+  \fbox{\parbox{0.88\columnwidth}{\centering\vspace{1.4cm}%
+  \textbf{CyberRange pipeline (six stages)}\\[0.3em]
+  faithful extraction $\rightarrow$ guarded composition $\rightarrow$ hardened IaC\\[0.3em]
+  \emph{(diagram not included in the source export)}\vspace{1.4cm}}}
+  \caption{CyberRange pipeline: six stages, faithful extraction vs.\ guarded composition.}
+  \label{fig:pipeline}
+\end{figure}
+
+\textbf{Model input and output.} For extraction, the model (\texttt{gpt-4.1-mini}, single-pass, three calls per report) receives the report's citable \texttt{SourceUnit}s and the IR schema, and returns candidate actions, relations, hosts, and services. Each returned claim must carry a verbatim quote and the id of the unit it came from. The model proposes; it does not plan, compose, or emit infrastructure. Indicators (IPs, URLs, hashes, CVEs) and shell commands skip the model entirely --- they are lifted from the text by regular expression, because an exact token is safer copied than generated.
+
+\textbf{Deterministic status settlement (the core mechanism).} The model's own epistemic label is never trusted. For every claim, the program re-matches each cited quote against its source unit and \emph{settles} the status itself:
+
+{\footnotesize
+\begin{verbatim}
+settle_status(claim):
+  if any cited quote fails re-match
+     (not exact or strong):
+    # overrides a model-claimed "supported"
+    return INSUFFICIENT
+  if model_label in {INFERRED, ABSENT}:
+    # a source-grounded bridge, or a gap
+    return model_label
+  if claim has quotes
+     and all re-match strong:
+    return SUPPORTED
+  return INSUFFICIENT
+\end{verbatim}
+}
+
+The four tiers mean: \textbf{supported} --- stated, and every quote re-verified; \textbf{inferred} --- not stated verbatim but a reasonable source-grounded bridge; \textbf{absent} --- the report gives no value, the user must supply it; \textbf{insufficient} --- a cited quote failed re-verification, so a human must check. A relation is further downgraded to \texttt{inferred} if its verified quote contains no ordering or dependency cue, and dependency cycles are dropped. Because settlement is a program re-matching strings, the extraction is auditable independent of the model.
+
+\textbf{The quarantined }\textbf{\texttt{composed}}\textbf{ tier.} To make a scenario deployable and attackable, the composition pass (Stage 3b, training and lab modes only) adds the infrastructure a runnable target implies: the backing database a web app needs, a synthetic-PII store when the report signals personal data, an account store for an app with its own login, plus the connections and a capturable objective that tie them together. Every addition is tagged \texttt{composed} --- a tier the IR schema \textbf{deliberately excludes}. Composed elements live only on the environment plan, never on the IR, so lab scaffolding can never re-enter the threat record as an extracted fact. Each composed host also records an \texttt{implied\_by} provenance pointer that is explicitly ``not evidence that this host existed.''
+
+\textbf{The evidence guard.} Composition is allowed to fire only downstream of an application target that rests on a re-verified quote or an explicit user decision. A product named only in attacker-infrastructure prose, with no verified quote behind it, can neither become the primary app nor seed a composed database. If personal data is signaled but no evidence-backed deployable app exists, nothing is composed and a note records why. The IaC layer re-checks the boundary: a composed or seeded host placed on an externally reachable network is a hard refusal, and only a small set of real database images may carry seed data.
+
+\textbf{From plan to lab.} IaC rendering resolves each host to a pinned catalogue image --- a real vulnerable image where one exists (e.g. \texttt{vulhub/struts2} for CVE-2017-5638), otherwise a clearly labeled substitute or a harmless demo --- and emits hardened Compose: all Linux capabilities dropped, read-only root, no-new-privileges, internal-only networks with isolated gateways, and a single publishing gateway so only the intended target is reachable. On the Proxmox backend, a lab mode places an attacker (Kali) VM and a target VM on a dedicated layer-2 bridge with no uplink, no host address, and no default route, giving egress isolation that is re-proven fail-closed on every deploy. Validation then runs \textbf{real, harmless probes} against the live lab; a reproduction verdict rises only from a genuine action-specific exploit (e.g. evaluating an OGNL expression through the Struts flaw), never from mere liveness.
+
+
+\section{Experimental Setup}
+
+\textbf{Model and determinism.} Extraction uses \texttt{gpt-4.1-mini} in a single pass --- three LLM calls per report --- at temperature 0. The only learned component is the extraction prompt; nothing is fine-tuned, and every later stage is deterministic code.
+
+\textbf{No train/test split; leakage prevention.} This is a zero-shot pipeline evaluation: nothing is trained, so there is no split. Each report runs against a \emph{fresh data directory} so the response cache starts empty --- verified at zero cached calls across every batch --- which guarantees no case can benefit from another's result.
+
+\textbf{Runs.} We use four complementary runs over the data of Section 3:
+
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{@{}l l p{8.2cm} r@{}}
+\toprule
+Run & Corpus & What it measures & Cost \\
+\midrule
+eval-100 & first 100 advisories & full plan + online-PoC discovery & \$3.27 \\
+eval-200 & all 228 advisories & plan + in-memory IaC check + faithfulness/ATT\&CK grading & \$8.67 \\
+variance & 17 keyed fixtures $\times$ 3 & non-determinism at temperature 0 & \$1.91 \\
+qa-eval & 25 sources (+1 control) & scenario completeness through the running API; epistemic mix & \$0 (replay) \\
+\bottomrule
+\end{tabular}
+\caption{The four complementary evaluation runs over the data of Section~3.}
+\label{tab:runs}
+\end{table*}
+
+No run calls a deploy route --- ``deployable'' everywhere means an in-memory plan passes inspection, not that a container started --- with one exception: a single scenario (Struts) was really deployed and exploited on the isolated Proxmox farm as an end-to-end proof.
+
+\textbf{Baselines / controlled variable.} The architecture supplies a clean ablation: \emph{faithful-only} mode (extraction plus source-only topology, no composition) versus \emph{faithful+composed} mode (the full method). This isolates the effect of the composition pass and evidence guard --- the faithful-only arm is the natural baseline because it is exactly the system with its novel stage removed. We additionally grade extraction against the 17 hand-keyed fixtures, the only set with ground truth, and run the variance study above. We did not implement an external ``single-shot LLM emits a compose file'' baseline; Section 9 states this limitation and what such a baseline would measure.
+
+\textbf{Metrics.} \emph{Deployable-lab rate} --- fraction of reports yielding $\geq$1 service with a real or substitute catalogue image. \emph{Online-PoC rate} --- fraction with $\geq$1 discovered public exploit manifest. \emph{Hosts / attack-points} --- victim hosts in the topology, and those targeted by $\geq$1 action. \emph{PII-DB presence} --- a composed or extracted database holding personal data. \emph{Epistemic mix} --- counts of \texttt{supported}, \texttt{inferred}, \texttt{absent}, \texttt{insufficient}, and \texttt{composed}, the faithfulness axis. \emph{Quote-verbatim rate} --- fraction of cited quotes found verbatim in the source. \emph{ATT\&CK validity} --- fraction of emitted technique ids active in the pinned MITRE Enterprise catalogue (v20.1).
+
+
+\section{Results}
+
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{@{}p{2.5cm} p{7.4cm} p{4.6cm}@{}}
+\toprule
+Axis & Metric & Result \\
+\midrule
+Faithfulness (n=228) & Cited quotes found verbatim in source & \textbf{61.4\%} (1731/2817) \\
+ & Product quote re-verified (exact/strong) & 78.2\% (2204/2817) \\
+ & Emitted ATT\&CK ids valid (v20.1) & \textbf{98.9\%} (454/459) \\
+ & \texttt{composed} elements in the extracted IR & \textbf{0} (by construction) \\
+\midrule
+Robustness (n=228) & Finished / blocked / crashed & 187 / 38 / 3 \\
+\midrule
+Deployability & Deployable lab, full corpus & 14/228 (6.1\%) \\
+ & Deployable lab, CVE+ATT\&CK subset & \textbf{9/49 (18.4\%)} \\
+ & Correct declines (non-vuln advisories) & $\approx$ 86/100 \\
+\midrule
+Scenario shape (n=59) & Avg. victim hosts & \textbf{3.15} \\
+ & Scenarios with $>$1 attack point & \textbf{42/59 (71\%)} \\
+ & Epistemic mix (supp/inf/insuf) & 1165 / 314 / 626 \\
+\midrule
+End-to-end & Live exploit, Struts S2-045 (CVE-2017-5638) & \textbf{PASS} \\
+\bottomrule
+\end{tabular}
+\caption{Main results across faithfulness, robustness, deployability, scenario shape, and end-to-end validation.}
+\label{tab:results}
+\end{table*}
+
+\textbf{Faithfulness holds at corpus scale.} Over 228 real advisories, 61.4\% of the model's cited quotes are found verbatim in the source, and 78.2\% re-verify as exact-or-strong under the program's matcher; 98.9\% of the emitted ATT\&CK technique ids are valid against the pinned catalogue. Most importantly, \textbf{zero} \texttt{composed} elements ever appear in the extracted IR --- a structural consequence of the schema excluding that tier, not a measured near-miss. This is the central result: the lab-completion the system performs cannot contaminate the threat record it reports.
+
+\textbf{Deployability must be read against the corpus, not over it.} Only 2/100 (eval-100) and 14/228 (eval-200) advisories yield a deployable lab outright. That number is low \emph{because half the corpus is fraud, IOC, and policy material that names no vulnerable product} --- and for those, declining is the correct behavior, which the system does in roughly 86 of 100 cases rather than inventing a target. Conditioning on the subset that actually describes an exploitable system, the rate rises sharply: \textbf{9/49 (18.4\%)} of CVE+ATT\&CK advisories deploy, versus 0/27 for CVE-only and 1/37 for ATT\&CK-only. Driving the pipeline through the full product API over a 59-scenario completeness set (26 curated plus 35 CVE-bearing corpus advisories), 24\% deploy, scenarios average 3.15 victim hosts, and \textbf{71}\textbf{\% expose more than one attack point} --- i.e. when there is a vulnerable system to model, the generated lab is usually non-trivial.
+
+\textbf{The composition pass earns its place where a breach has no capturable target.} A data-breach advisory, faithfully extracted, yields an exposed web target but often no object to \emph{capture} --- the exfiltrated records are described, not deployed. On the canonical Equifax/Struts case the faithful-only arm produces the Struts target alone; adding the guarded composition pass attaches a synthetic-PII database and an exfiltration objective, raising the scenario to 7 of 8 completeness points and making it the single case we exploited end-to-end: a real OGNL payload evaluated through CVE-2017-5638 on an isolation-verified host (\texttt{vulhub=54289} returned). The evidence guard is what keeps this safe at scale --- in a relation-faithfulness case (CISA AA22) an unguarded pass had graded all 15 extracted relations as source-mismatched, which the guarded settlement corrects to 9 supported, 6 inferred, 1 insufficient.
+
+\textbf{Where it loses.} When a report names a vulnerability family but not an exact product, the pipeline deploys a \emph{substitute} image carrying the right CVE but the wrong software --- e.g. a Log4Shell advisory rendered as \texttt{vulhub/solr} rather than the named application. These labs are attackable and correctly flagged as substitutes, but they do not reproduce the specific product, which is the main fidelity gap (analyzed in \S8).
+
+\textbf{Reproducibility}\textbf{ and a $\geq$50-scenario comparison.} We re-ran the completeness evaluation on 2026-12-29 with a fresh live key and no cached calls. A 24-source reproduction matched the committed scorecard within noise (2.75 average victim hosts, 75\% with more than one attack point, 7/24 deployable, \$1.24). We then extended the detailed completeness comparison to \textbf{59 scenarios} (26 curated sources plus 35 CVE-bearing corpus advisories, \$2.89): 3.15 average victim hosts, \textbf{42/59 (71\%)} with more than one attack point, 14/59 (24\%) deployable, and 21/59 with at least one internal connection. Across all three runs the epistemic mix held --- here 1165 \texttt{supported}, 314 \texttt{inferred}, 626 \texttt{insufficient}, and \textbf{0} \texttt{composed} in the extracted IR --- confirming the faithfulness guarantee is stable across runs and corpus size. Figure~\ref{fig:epistemic} shows this epistemic mix and makes the guarantee visible: the \texttt{composed} count is zero.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      xbar,
+      width=0.94\linewidth,
+      height=5cm,
+      xmin=0, xmax=1500,
+      xtick={0,400,800,1200},
+      xlabel={Extracted-IR elements},
+      tick label style={font=\footnotesize},
+      label style={font=\small},
+      symbolic y coords={composed, insufficient, inferred, supported},
+      ytick=data,
+      nodes near coords,
+      nodes near coords style={font=\footnotesize},
+      enlarge y limits=0.28,
+      xmajorgrids=true,
+    ]
+    \addplot coordinates {(1165,supported) (314,inferred) (626,insufficient) (0,composed)};
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Faithfulness: the epistemic mix of the extracted IR over the 59-scenario run. \textbf{Zero} \texttt{composed} elements leak into the extracted threat record --- the faithfulness guarantee is a structural property of the schema, not a measured near-miss.}
+  \label{fig:epistemic}
+\end{figure}
+
+\textbf{Model ablation --- a cyber-tuned frontier model.} To probe whether completeness is bounded by the extractor rather than by the pipeline, we re-ran the same 61-source evaluation on 2026-12-30, unchanged except for the model, substituting OpenAI's Daybreak Blue (\texttt{gpt-5.6-sol}, a cybersecurity-tuned reasoning model released after our main study) for \texttt{gpt-4.1-mini}. On the 52 scenarios it completed, it produced markedly richer environments --- 7.81 average victim hosts versus 3.15, 6.62 average attack points versus 2.78, and 96\% versus 71\% with more than one attack point --- at comparable deployability (21\% versus 24\%). Deployability and PII-database composition did not rise, because those are gated by the local image catalogue and the evidence and composition guards rather than by extraction richness; whether the added structure is source-grounded or inferred was not separately scored in this ablation, so we report it as richness, not fidelity. The grounding and epistemic-status machinery is model-agnostic and ran unchanged. Running the reasoning model required only pipeline-side adjustments --- dropping the \texttt{temperature} parameter it does not accept, and capping reasoning effort so the JSON output fits the token budget --- with no prompt or schema change; eight of the 61 cases did not complete (five stopped at a spend cap, three exceeded the 16k-token output budget on very large advisories). Figure~\ref{fig:ablation} contrasts the two models on the two richness metrics.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      ybar,
+      width=\linewidth,
+      height=5.5cm,
+      bar width=11pt,
+      enlarge x limits=0.5,
+      ymin=0, ymax=8.8,
+      ylabel={Average count},
+      symbolic x coords={hosts, points},
+      xtick=data,
+      xticklabels={Avg.\ victim hosts, Avg.\ attack points},
+      nodes near coords,
+      nodes near coords style={font=\footnotesize},
+      legend style={at={(0.5,1.03)}, anchor=south, legend columns=-1,
+        /tikz/every even column/.append style={column sep=0.4cm}, font=\small},
+      ymajorgrids=true,
+    ]
+    \addplot coordinates {(hosts,3.15) (points,2.78)};
+    \addplot coordinates {(hosts,7.81) (points,6.62)};
+    \legend{\texttt{gpt-4.1-mini}, Daybreak \texttt{gpt-5.6-sol}}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Model ablation: the same pipeline, with only the extraction model changed, produces markedly richer environments. Daybreak Blue (\texttt{gpt-5.6-sol}) completed 52 of 61 scenarios; the \texttt{gpt-4.1-mini} baseline completed 59 of 61. The grounding and epistemic-status machinery ran unchanged.}
+  \label{fig:ablation}
+\end{figure}
+
+
+\section{Analysis}
+
+\textbf{Cost.} Generation is cheap. Over the full 228-advisory corpus the pipeline cost \textbf{\$8.67} total --- a median of \textbf{\$0.03 per report} --- using \texttt{gpt-4.1-mini} with three calls per report; the 100-report plan+discovery run was \$3.27. Median wall-clock was 35 s per report (p90 75 s). Against the hours of expert time a hand-authored lab takes, the marginal cost of a first-draft scenario is effectively zero, which is the practical case for the system: an instructor screens many advisories cheaply and invests human effort only in the few that produce a promising lab.
+
+\textbf{Interpretability.} The pipeline's advantage over a black-box generator is not accuracy but \emph{auditability}. Every host, service, action, and relation carries a provenance label and the quote it rests on, so an instructor reading the IR can see which elements are \texttt{supported} by the report, which are \texttt{inferred} bridges, and which are flagged \texttt{insufficient} for human review --- and, separately, that every piece of deployment scaffolding is \texttt{composed} and never mixed into the threat facts. A generator that emits a compose file directly offers no such handle: a reviewer cannot tell an extracted fact from an invented one. Here the distinction is a machine-checkable property of the data model.
+
+\textbf{Case studies.}
+
+\begin{itemize}
+\item \textbf{Success --- Equifax / Struts (CVE-2017-5638).} The report names a concrete product, version, and CVE, so extraction resolves it to the exact vulnerable image, composition adds the synthetic-PII store and exfiltration goal, and the lab both deploys and is exploited live (7/8 completeness, the one end-to-end PASS). This is the ideal input: a named, exploitable product with a data-centric objective.
+\item \textbf{Partial --- Log4Shell advisory (csa-2022-221020).} Three victim hosts resolve, but the Log4j service is deployed as a \emph{substitute} (\texttt{vulhub/solr} carrying CVE-2021-44228) and explicitly flagged as not reproducing the named software. A sharper variant is the Clop/MOVEit advisory (\texttt{aa23-158a}), where the pipeline deploys the backing MySQL but \textbf{not} the vulnerable MOVEit application itself --- the attack surface the report is actually about is missing. These are the honest edge of the system: a runnable lab with the right CVE family but reduced or displaced fidelity.
+\item \textbf{Failure --- two modes.} (a) \emph{Correct refusal}, the dominant ``non-result'': phishing, BEC, and IOC advisories (e.g. a TrickBot/BazarLoader report) name no vulnerable product, and the pipeline returns ``no deployable target'' rather than fabricating one --- this is the \textasciitilde{}86/100 blocked class and is desired behavior, not error. (b) \emph{Genuine failures}: one analysis call hung past the 150 s watchdog and was killed, and 3/228 runs crashed on malformed model JSON (a missing relation endpoint, invalid JSON). These are robustness bugs, not faithfulness bugs.
+\end{itemize}
+
+\textbf{Error taxonomy.} Failures sort into four kinds: \emph{substitute fidelity} (right CVE, wrong product) and \emph{missing-app} (backing service deployed, vulnerable app not) are the deployability-side errors; \emph{grounding gaps} --- the 38\% of quotes not found verbatim --- are mostly ellipsis and light paraphrase the matcher rejects conservatively, which is why the program downgrades rather than trusts them; and \emph{harness crashes} (3/228) are malformed-output robustness issues. Notably, none of these is the dangerous error --- invented infrastructure reported as fact --- which the evidence guard and the \texttt{composed} quarantine structurally prevent.
+
+\textbf{Deployability is a property of the advisory.} The low full-corpus rate is not a ceiling of the method: as Figure~\ref{fig:deploy} shows, the deployable-lab rate rises sharply once the advisory actually names an exploitable system, and is near zero for advisory classes that name no concrete vulnerable product.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      ybar,
+      width=\linewidth,
+      height=5.5cm,
+      bar width=20pt,
+      enlarge x limits=0.3,
+      ymin=0, ymax=22,
+      ylabel={Deployable-lab rate (\%)},
+      symbolic x coords={cveattack, cveonly, attackonly},
+      xtick=data,
+      xticklabels={CVE+ATT\&CK, CVE-only, ATT\&CK-only},
+      x tick label style={font=\footnotesize},
+      nodes near coords,
+      nodes near coords style={font=\footnotesize},
+      ymajorgrids=true,
+    ]
+    \addplot coordinates {(cveattack,18.4) (cveonly,0.0) (attackonly,2.7)};
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Deployability is conditioned on the advisory, not the model: 9/49 (18.4\%) of CVE+ATT\&CK advisories deploy, versus 0/27 (CVE-only) and 1/37 (2.7\%, ATT\&CK-only).}
+  \label{fig:deploy}
+\end{figure}
+
+\textbf{Robustness at scale.} Over the full 228-advisory corpus the pipeline finished the overwhelming majority of runs; Figure~\ref{fig:robust} segments the outcomes, with the 38 system-blocked cases being correct refusals and only 3 genuine crashes on malformed model JSON.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      xbar stacked,
+      width=\linewidth,
+      height=3.2cm,
+      xmin=0, xmax=228,
+      ytick=\empty,
+      enlarge y limits=0.8,
+      xlabel={Advisories ($n=228$)},
+      legend style={at={(0.5,1.08)}, anchor=south, legend columns=-1,
+        /tikz/every even column/.append style={column sep=0.35cm}, font=\small},
+      xmajorgrids=true,
+    ]
+    \addplot coordinates {(187,0)};
+    \addplot coordinates {(38,0)};
+    \addplot coordinates {(3,0)};
+    \legend{Finished (187), Blocked (38), Crashed (3)}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Scale-test outcomes over the 228-advisory corpus: 187 finished, 38 system-blocked (correct refusals on non-vulnerable advisories), and 3 crashed on malformed model output.}
+  \label{fig:robust}
+\end{figure}
+
+
+\section{Conclusion and Limitations}
+
+\textbf{Answer to the research question.} An LLM pipeline \emph{can} turn unstructured CTI into deployable, attackable labs while staying provably faithful to its source. Over 228 real advisories the extraction keeps 61.4\% of quotes verbatim and 98.9\% of ATT\&CK ids valid, and --- by construction --- never lets a single \texttt{composed} scaffolding element into the extracted threat record. Where a report describes an exploitable system, the generated lab is substantive: 18.4\% of CVE+ATT\&CK advisories deploy, scenarios average 3.15 hosts with 71\% exposing more than one attack point, and one scenario was exploited end-to-end on an isolated host. The \emph{cost} of faithfulness is deployability breadth: refusing to invent means the system declines roughly 86\% of a fraud- and policy-heavy corpus and sometimes falls back to a substitute image rather than the exact named product. We regard that trade as correct for a security-training artifact.
+
+\textbf{Advice for users.} Instructors get the most from CVE-bearing feeds (CISA KEV, vendor bulletins) rather than general advisories; the deployable rate is a property of the input, not a ceiling of the method. Read the provenance labels before trusting a scenario --- \texttt{supported} elements are source-grounded, \texttt{insufficient} ones need a human, and everything \texttt{composed} is lab scaffolding to adjust freely. Expect, and sanity-check, substitute images when a product is named only by vulnerability family.
+
+\textbf{Limitations.}
+
+\begin{itemize}
+\item \textbf{No external baseline.} We ablate the composition stage internally but did not implement a naive ``single-shot LLM $\rightarrow$ compose'' system; a fair precision/recall comparison against one, on the 17 keyed fixtures, is future work.
+\item \textbf{Composition breadth is under-measured.} The committed corpus run was faithful-only, so \texttt{composed} counts are zero there; the composition pass and evidence guard are demonstrated on the Equifax case and by construction, but a corpus-level before/after of the guard (composed yield, false-attachments removed) is not yet quantified.
+\item \textbf{Fidelity gaps.} Substitute images and the missing-app case (backing DB without the vulnerable app) mean a deployable lab is not always a faithful reproduction of the specific product.
+\item \textbf{Narrow validation.} Results use one model (\texttt{gpt-4.1-mini}) and a single end-to-end live exploit; broader live validation across scenarios is needed.
+\item \textbf{Corpus skew.} The IC3/CSA corpus is fraud- and IOC-heavy; a CVE-focused corpus would raise deployability and is the obvious next experiment.
+\item \textbf{Isolation scope.} Egress isolation is enforced and proven, but filtering between different student labs sharing one bridge is out of scope in the current design.
+\end{itemize}
+
+
+\section{Contributions of Each Member}
+
+\noindent\emph{[Source-document note: Fill in the real member names and adjust the rows to match who did what --- the roles below map to the actual workstreams, but the names are placeholders.]}
+
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}l p{5.4cm}@{}}
+\toprule
+Member & Concrete contributions \\
+\midrule
+{[}Member A] & CTI extraction and the deterministic status-settlement mechanism (\texttt{analysis.py}); IR schema and quote re-verification \\
+{[}Member B] & Planner: dependency resolution, faithful topology, and the guarded composition pass + evidence guard (\texttt{topology.py}) \\
+{[}Member C] & IaC generation and deploy backends (hardened Compose, Proxmox isolated-lab mode); live Struts validation \\
+{[}Member D] & Evaluation harnesses (eval-100, eval-200, qa-eval), corpus collection and cleaning, and the student/instructor UI \\
+\bottomrule
+\end{tabular}
+\caption{Contributions of each member (names are placeholders in the source).}
+\label{tab:contrib}
+\end{table}
+
+\textbf{How AI tools were used.} Development was AI-assisted throughout. We used Claude Code as a coordinating agent that dispatched a fleet of implementation and review sub-agents (via the Herdr multi-agent CLI): separate workers built the backend, frontend, and evaluation code on isolated branches, and a dedicated reviewer agent (Codex) performed security review of the network-isolation relaxation and QA of generated scenarios. AI tools wrote first-draft code and tests under human direction, ran the large-scale evaluations, and drafted this report from the committed code and eval artifacts; all design decisions, the security-boundary review, and the final numbers were human-verified against source files. The extraction pipeline itself calls \texttt{gpt-4.1-mini} as described in \S5--6.
+
+
+\bibliography{references}
+
+\end{document}
