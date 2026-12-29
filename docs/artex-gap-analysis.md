@@ -49,20 +49,36 @@ Round 1 adds (state after the review fixes in `docs/artex-round1-fixes.md`):
 
 Not changed in Round 1: module 9 verdict and chain rules, guards, the Topology, Flow and Placement canvases.
 
-## Round 2 — Graphs (not started)
+## Round 2 — Graphs (done)
 
-| Need | Now | Gap |
-|---|---|---|
-| Automatic layout | `lib/layout.ts` (Topology), manual positions in Flow, fixed three columns in AttackReplay | No shared layout; AttackReplay cuts each column at five hosts. |
-| Status colours | Each canvas has its own colour map | No shared status legend. |
-| Node detail panel | Flow has an inspector. Topology, AttackReplay and PlacementPanel do not. | Round 1 trace data can fill this panel. |
-| Collapse / expand | None | Missing. |
-| VM vs container | `runtime` is in the plan; not drawn | Missing. |
-| Network segments | Topology draws networks; AttackReplay draws two fixed zones | AttackReplay does not show real segments. |
-| Allowed and blocked connections | `connections` drawn in Topology; `verify_blocked` not drawn | Blocked paths missing. |
-| Deployment state | Deploy page only | Not on the graph. |
-| Nothing loops | Fixed in Round 1: AttackReplay plays once | Keep this rule in the new canvases. |
-| Honest edges | Fixed in Round 1: AttackReplay draws the plan's connections only | Blocked paths and tested paths still need their own look. |
+Library: `reactflow` 11.11.4, which was already a dependency. No graph or layout library was added. The layout
+code is this project's own (`lib/layout.ts`, `components/ScenarioGraph.tsx`). ARTEX was a design reference
+only; no ARTEX code was read into the repository, copied or ported.
+
+One component, `components/ScenarioGraph.tsx`, now draws the planned range in three places. It always shows
+the plan the same way, and each page adds its own state on top, in words and in one shared set of colours.
+
+| Page | What the graph adds to the plan |
+|---|---|
+| Topology | Deployment state per host, once the runtime has answered |
+| Deploy (the placement panel) | Deployment state per host, live |
+| Report (replaces the replay card) | The state of the steps the report recorded per host; each line coloured by its own connection or segmentation check |
+
+| Need | Now |
+|---|---|
+| Automatic layout | Segments stacked, hosts layered left to right along their paths. The graph is fitted again when the detail panel opens. Flow keeps its own layered layout and its "Auto layout" control. |
+| Status colours | One vocabulary (`lib/palette.ts`: ok, warn, err, muted) for hosts, lines and Flow step cards. A colour is never shown without its words. |
+| Node detail panel | Selecting a host opens a panel: state, VM or container, component, plan status, segments, services, allowed in and out, paths that must be blocked, plus what the page adds (on Report: the host's checks, each with its trace). Flow keeps its inspector. |
+| Collapse / expand | Each segment collapses to one box that says how many hosts it holds; lines then end at the box. "Collapse all / Expand all". Flow step cards collapse to number, technique and name. |
+| VM vs container | A word on every host card and in the panel, not only an icon. |
+| Network segments | Zones with the segment name and "isolated / not isolated". A host on several segments is drawn once, with a thin line to its other segment. |
+| Allowed and blocked connections | Both drawn on every scenario graph, including Deploy and Report, which did not draw blocked paths before. |
+| Deployment state | On Topology and Deploy, per host, as the runtime reports it. Never guessed from the overall state. |
+| Temporal vs dependency | Unchanged rules: solid line for dependency, dashed for order only, and no dependency is drawn from time order. The Flow legend always explains these two and lists other kinds of line only when the canvas has one. |
+| An edge is not a chain result | Scenario graph lines are plan connections. On Report a coloured line is one check's result, and the legend says it does not mean the attack chain passed. No graph draws an attack path. |
+| Reduced motion, nothing loops | The only motion is the one-time line draw after planning (already off under reduced motion). The replay card and its looping styles are removed. The browser check asserts that no animation runs without end. |
+| Redundancy removed | Three hand-made maps became one component. Removed: the replay card and its legend and captions, the placement panel's own zone map, inspector and edge code, the Topology legend sentences that the graph now says in words, 28 unused strings and about 90 lines of styles. Legends list only what the graph contains. |
+| Phone | The graph fits the width; the same hosts are listed below it in full-size text and open the same panel. |
 
 ## Round 3 — Step provenance and waiting (not started)
 

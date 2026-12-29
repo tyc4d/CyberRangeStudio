@@ -3,7 +3,8 @@ import { joinList, live, t, type MsgKey } from "../i18n";
 import { Link } from "react-router-dom";
 import type { CheckStatus, ScenarioIR, ValidationCheck, ValidationReport } from "@contracts";
 import { SUBSTITUTE_BASIS, substituteRows, VersionBasisCard } from "../components/VersionBasis";
-import { AttackReplay } from "../components/AttackReplay";
+import { ScenarioGraph, type HostX, type Overlay, type Tone } from "../components/ScenarioGraph";
+import type { PlanX } from "../lib/plan";
 import { api } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
 import { isLegacyReport } from "../lib/report";
@@ -185,6 +186,53 @@ function CheckTraceBody({ report, check, actionName, onOpen }: { report: Validat
   );
 }
 
+const CHECK_TONE: Record<string, Tone> = { PASS: "ok", PARTIAL: "warn", FAIL: "err", NOT_TESTED: "muted" };
+const STEP_STATE: [keyof NonNullable<ValidationReport["fidelity"]>, Tone, MsgKey][] = [
+  ["not_reproduced", "err", "rp.g.failed"], ["reproduced", "ok", "rp.g.reproduced"], ["partial", "warn", "rp.g.partial"], ["not_tested", "muted", "rp.g.nottested"],
+];
+/** The validation result on the scenario graph. A host shows the state of the steps the REPORT recorded for it (by
+ *  the host recorded when the report was made); a line shows the result of that one connection or segmentation
+ *  check. Hosts and lines are today's plan, since a report keeps no topology, and the card says so. A report with
+ *  no step record is not drawn. A coloured line is one check's result. It is never a chain result. */
+function ResultGraph({ ir, report, actionName, onTrace }: { ir: ScenarioIR; report: ValidationReport; actionName: Map<string, string>; onTrace: (c: ValidationCheck) => void }) {
+  const plan = ir.environment_plan as PlanX | undefined;
+  const f = report.fidelity, steps = report.steps;
+  const hostState = useMemo(() => (h: HostX): Overlay | undefined => {
+    if (!f || !steps) return undefined;
+    const mine = new Set(steps.filter((s) => s.host_ref === h.id).map((s) => s.action_id));
+    if (mine.size === 0) return { tone: "muted", label: t("rp.g.noStep") };
+    // A failed step first, then a reproduced one, then a partial one: the host shows its most telling step.
+    const hit = STEP_STATE.find(([bucket]) => ((f[bucket] as string[] | undefined) ?? []).some((id) => mine.has(id)));
+    return hit ? { tone: hit[1], label: t(hit[2]) } : { tone: "muted", label: t("rp.g.nottested") };
+  }, [f, steps]);
+  const edgeState = useMemo(() => (kind: "allowed" | "blocked", index: number): Overlay | undefined => {
+    const check = report.checks.find((c) => c.id === `${kind === "allowed" ? "connectivity" : "segmentation"}-${index + 1}`);
+    return check ? { tone: CHECK_TONE[check.status] ?? "muted", label: t(`check.${check.status}` as MsgKey) } : undefined;
+  }, [report]);
+  if (!plan?.hosts?.length || !steps) return null;
+  return (
+    <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }} data-testid="result-graph">
+      <h2 style={{ margin: 0 }}>{t("rp.g.title")}</h2>
+      <div className="muted" style={{ fontSize: 13 }}>{t("rp.g.note")}</div>
+      <ScenarioGraph plan={plan} planKey={`${report.run_at ?? ""}:${ir.updated_at ?? ""}`} hostState={hostState} edgeState={edgeState} stateLegend={t("rp.g.legend")}
+        detail={(host) => {
+          const checks = report.checks.filter((c) => c.host_ref === host.id);
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <h4 style={{ margin: 0 }}>{t("rp.g.checks", { n: checks.length })}</h4>
+              {checks.map((c) => (
+                <div key={c.id} className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
+                  <StatusPill status={c.status} /><span style={{ flex: 1, minWidth: 0, fontSize: 13 }}>{checkName(c, actionName)}</span>
+                  <TraceButton name={checkName(c, actionName)} onClick={() => onTrace(c)} />
+                </div>
+              ))}
+            </div>
+          );
+        }} />
+    </div>
+  );
+}
+
 function CheckTable({ checks, actionName, onTrace, showCat }: { checks: ValidationCheck[]; actionName: Map<string, string>; onTrace: (c: ValidationCheck) => void; showCat: boolean }) {
   if (checks.length === 0) return <Empty>{t("rp.noChecks")}</Empty>;
   return (
@@ -311,7 +359,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
           {legacy && <Notice kind="warn" title={t("rp.legacy.title")}><span data-testid="report-legacy">{t("rp.legacy.body")}</span></Notice>}
           {segFailed > 0 && <Notice kind="err">{t("rp.seg.fail", { n: segFailed })}</Notice>}
 
-          <AttackReplay ir={ir} report={report} />
+          <ResultGraph ir={ir} report={report} actionName={actionName} onTrace={setTraced} />
 
           {/* The version card reads today's scenario. The report did not record how each version was chosen. */}
           <VersionBasisCard ir={ir} context="report" />

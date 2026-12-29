@@ -10,6 +10,7 @@ import type { Action, AttackFlowAsset, AttackFlowCondition, AttackFlowOperator, 
 import { api } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
 import { layeredLayout, loadPositions, savePositions } from "../lib/layout";
+import { TONE_COLOR, type Tone } from "../lib/palette";
 import { countsInChain, findLoops, flowEdgeId, flowEdgesOf, lintFlow, relationBacked, type Finding, type FlowEdge, type FlowEdgeKind, type FlowNodeType } from "../lib/flowlint";
 import { BARRIER, EDGE, GRID, LABEL, ROUTE, TEMPORAL } from "../lib/palette";
 import type { RelationX } from "../lib/plan";
@@ -40,7 +41,11 @@ type ConnectKind = RelationKind | "flow";
 /** Shared by every node type: start marker and the per-node commands. */
 /** looped: the node sits on a cycle of lines, so no step in that cycle can come first. */
 interface NodeCommon { fresh: boolean; start: boolean; looped: boolean; issues: number; onDelete: () => void; onCheck: () => void; onToggleStart: () => void }
+/** The claim status of a step in the shared status colours: supported by the source, inferred, quotes do not hold, absent. */
+const CLAIM_TONE: Record<string, Tone> = { supported: "ok", inferred: "warn", insufficient: "err", absent: "muted" };
 interface ActionNodeData extends NodeCommon {
+  /** Collapsed: the card shows only its number, technique and name. */
+  compact: boolean;
   action: Action; index: number; host?: string; requires: number; cite: CitationSummary;
   hosts: { id: string; role: string }[]; onPatch: (p: Partial<Action>) => void;
   onDuplicate: () => void;
@@ -94,7 +99,8 @@ function ActionNode({ data, selected }: NodeProps<ActionNodeData>) {
       </NodeToolbar>
       {/* Handles sit outside the article so its clipped corner does not cut them; only the article ever animates. */}
       <Handle type="target" position={Position.Left} />
-      <article className={`gnode ${selected ? "editing" : ""} ${data.fresh ? "fresh" : ""} ${data.issues ? "has-issues" : ""} ${data.start ? "start" : ""}`}>
+      <article className={`gnode ${selected ? "editing" : ""} ${data.fresh ? "fresh" : ""} ${data.issues ? "has-issues" : ""} ${data.start ? "start" : ""} ${data.compact && !selected ? "compact" : ""}`}
+        data-testid="flow-step" style={{ borderLeft: `4px solid ${TONE_COLOR[data.issues ? "err" : CLAIM_TONE[a.epistemic_status] ?? "muted"]}` }}>
         <div className="node-top">
           <span className="step-icon"><Icon size={17} /></span>
           <span className="node-number">STEP {String(data.index + 1).padStart(2, "0")}</span>
@@ -138,21 +144,21 @@ function ActionNode({ data, selected }: NodeProps<ActionNodeData>) {
         ) : (
           <>
             <strong>{a.name || t("fl.unnamed")}</strong>
-            <div className="node-target"><ArrowRight size={13} /><span>{data.host ?? t("fl.noTarget")}</span></div>
+            {!data.compact && <div className="node-target"><ArrowRight size={13} /><span>{data.host ?? t("fl.noTarget")}</span></div>}
           </>
         )}
         {/* Quote quality is its own line, separate from the claim status below: a step can be "原文" and still have a quote that did not match. */}
-        {(data.cite.state === "some" || data.cite.state === "none") && (
+        {(!data.compact || selected) && (data.cite.state === "some" || data.cite.state === "none") && (
           <div className="node-target" title={CITATION[data.cite.state].hint} style={{ color: data.cite.state === "none" ? "var(--err-ink)" : "var(--warn-ink)", paddingTop: 0 }}>
             <span aria-hidden>{data.cite.state === "none" ? "✗" : "～"}</span>
             <span>{CITATION[data.cite.state].label}（{data.cite.bad}/{data.cite.total}）</span>
           </div>
         )}
-        <div className="node-bottom">
+        {(!data.compact || selected) && <div className="node-bottom">
           <span><GitBranch size={12} />{data.requires ? t("fl.requires", { n: data.requires }) : t("fl.noRequires")}</span>
           {/* What the report supports, or a design problem — never a run result. */}
           <span className={data.issues ? "issue-text" : ""}>{data.issues ? t("fl.issues", { n: data.issues }) : claimLabel(a.epistemic_status, a.source)}{a.source === "user" ? t("fl.edited") : ""}</span>
-        </div>
+        </div>}
       </article>
       <Handle type="source" position={Position.Right} />
     </>
@@ -408,17 +414,19 @@ function flowLayout(ids: string[], relations: Relation[], flowEdges: FlowEdge[],
 }
 
 /** Always on the canvas: what each kind of line means. Colours are the ones the edges are drawn with. */
-const LEGEND: { label: string; hint: string; line: string }[] = [
-  { label: t("fl.k.dependency"), hint: t("fl.lg.dep"), line: `2px solid ${EDGE}` },
-  { label: t("fl.k.temporal"), hint: t("fl.lg.temporal"), line: `2px dashed ${TEMPORAL}` },
-  { label: t("fl.uncited"), hint: t("fl.lg.uncited"), line: `2px dotted ${UNCITED}` },
-  { label: t("fl.loop"), hint: t("fl.lg.loop"), line: `2px solid ${BARRIER}` },
-  { label: t("fl.f.effect"), hint: t("fl.lg.flow"), line: `2px solid ${FLOW_COLOR.effect}` },
-  { label: t("fl.f.true"), hint: t("fl.lg.true"), line: `2px solid ${FLOW_COLOR.true}` },
-  { label: t("fl.f.false"), hint: t("fl.lg.false"), line: `2px solid ${FLOW_COLOR.false}` },
-  { label: t("fl.f.asset"), hint: t("fl.lg.asset"), line: `2px dotted ${FLOW_COLOR.asset}` },
+const LEGEND: { label: string; hint: string; line: string; color: string; always?: boolean }[] = [
+  { label: t("fl.k.dependency"), hint: t("fl.lg.dep"), line: `2px solid ${EDGE}`, color: EDGE, always: true },
+  { label: t("fl.k.temporal"), hint: t("fl.lg.temporal"), line: `2px dashed ${TEMPORAL}`, color: TEMPORAL, always: true },
+  { label: t("fl.uncited"), hint: t("fl.lg.uncited"), line: `2px dotted ${UNCITED}`, color: UNCITED },
+  { label: t("fl.loop"), hint: t("fl.lg.loop"), line: `2px solid ${BARRIER}`, color: BARRIER },
+  { label: t("fl.f.effect"), hint: t("fl.lg.flow"), line: `2px solid ${FLOW_COLOR.effect}`, color: FLOW_COLOR.effect },
+  { label: t("fl.f.true"), hint: t("fl.lg.true"), line: `2px solid ${FLOW_COLOR.true}`, color: FLOW_COLOR.true },
+  { label: t("fl.f.false"), hint: t("fl.lg.false"), line: `2px solid ${FLOW_COLOR.false}`, color: FLOW_COLOR.false },
+  { label: t("fl.f.asset"), hint: t("fl.lg.asset"), line: `2px dotted ${FLOW_COLOR.asset}`, color: FLOW_COLOR.asset },
 ];
-function CanvasLegend() {
+/** Dependency and order-only are always explained, because they must never be read as one another. Every other
+ *  kind of line is explained only when the canvas really has one. */
+function CanvasLegend({ strokes }: { strokes: Set<string> }) {
   return (
     <div className="legend" data-testid="flow-legend" data-fit-inset="bottom" role="group" aria-label={t("fl.legend")}
       style={{
@@ -426,7 +434,7 @@ function CanvasLegend() {
         background: "var(--bg-elev)", border: "1px solid var(--border)", borderRadius: "var(--radius)",
       }}>
       <strong style={{ fontWeight: 700 }}>{t("fl.legend")}</strong>
-      {LEGEND.map((l) => (
+      {LEGEND.filter((l) => l.always || strokes.has(l.color)).map((l) => (
         <span key={l.label} title={l.hint} style={{ whiteSpace: "nowrap" }}>
           <i className="line" style={{ borderTop: l.line }} />{l.label}
         </span>
@@ -448,6 +456,8 @@ const without = (refs: string[] | undefined, gone: Set<string>) => (refs?.some((
 function Editor({ ir }: { ir: ScenarioIR }) {
   const { absorb } = useScenario();
   const [actions, setActions] = useState<Action[]>(ir.actions);
+  // Collapsed step cards show only number, technique and name. A viewer's own choice, kept across visits.
+  const [compact, setCompact] = useState<boolean>(() => { try { return localStorage.getItem("cr.flow.compact") === "1"; } catch { return false; } });
   const [relations, setRelations] = useState<Relation[]>(ir.relations);
   // Attack Flow part of the design: decision points, AND/OR joins, assets, and which nodes the flow starts from.
   const [conditions, setConditions] = useState<AttackFlowCondition[]>(ir.conditions ?? []);
@@ -531,7 +541,7 @@ function Editor({ ir }: { ir: ScenarioIR }) {
       });
       const built = [
         ...actions.map((a, index) => node("action", a.id, {
-          ...common("action", a.id), action: a, index,
+          ...common("action", a.id), action: a, index, compact,
           host: a.target_host_ref ? hostRole.get(a.target_host_ref) ?? a.target_host_ref : undefined,
           requires: relations.filter((r) => r.kind === "dependency" && r.to_action === a.id && inChain(r)).length,
           cite: summarizeCitations(a.evidence_refs, evById),
@@ -552,7 +562,7 @@ function Editor({ ir }: { ir: ScenarioIR }) {
         ...built.filter((n) => fresh.current.has(n.id)).sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id)),
       ];
     });
-  }, [actions, relations, conditions, operators, assets, startRefs, flowEdges, typeOf, sel, hostRole, findings, loops, evById]); // eslint-disable-line
+  }, [actions, relations, conditions, operators, assets, startRefs, flowEdges, typeOf, sel, hostRole, findings, loops, evById, compact]); // eslint-disable-line
   useEffect(() => {
     setEdges([
       // An imported Attack Flow repeats each flow edge as a relation between the same two nodes; the flow edge is the one drawn.
@@ -904,6 +914,7 @@ function Editor({ ir }: { ir: ScenarioIR }) {
             <button onClick={addOperator} title={t("fl.addOp.hint")}><Plus size={14} />AND/OR</button>
             <button onClick={addAsset} title={t("fl.addAsset.hint")}><Plus size={14} />{t("fl.n.asset")}</button>
             <button onClick={autoLayout}><LayoutGrid size={15} />{t("fl.autoLayout")}</button>
+            <button aria-pressed={compact} data-testid="flow-compact" title={t("fl.compact.hint")} onClick={() => setCompact((c) => { try { localStorage.setItem("cr.flow.compact", c ? "0" : "1"); } catch { /* per-viewer convenience only */ } return !c; })}>{compact ? t("fl.expandCards") : t("fl.collapseCards")}</button>
             <span className="sep" />
             <span className="canvas-label muted" style={{ fontWeight: 500 }}>{t("fl.newLine")}</span>
             <button aria-pressed={newKind === "temporal"} onClick={() => setNewKind("temporal")}>{t("fl.k.temporal")}</button>
@@ -944,7 +955,7 @@ function Editor({ ir }: { ir: ScenarioIR }) {
               onFitView={() => { if (rf.current) fitAll(rf.current, paneRef.current); }} />
             <MiniMap pannable position="bottom-right" nodeColor={EDGE} nodeStrokeWidth={0} maskColor="#e7ebf0b3" style={{ width: 140, height: 90 }} ariaLabel={t("fl.minimap")} />
           </ReactFlow>
-          <CanvasLegend />
+          <CanvasLegend strokes={new Set(edges.map((e) => String((e.style as { stroke?: string } | undefined)?.stroke ?? "")))} />
           <div className="canvas-status" data-fit-inset="bottom">
             <span className="local-indicator" />
             <span>{t("fl.designOnly")}</span>

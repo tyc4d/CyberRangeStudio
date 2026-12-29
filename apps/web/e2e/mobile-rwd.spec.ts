@@ -160,9 +160,9 @@ test.describe("phone layout (read-only)", () => {
     const fixed = { ...ir, environment_plan: { ...plan, hosts: plan.hosts.map((h: any, i: number) => (i === 0 ? { ...h, networks: [plan.networks[0].id, plan.networks[1].id] } : h)) } };
     await page.route(`**/api/scenario/${SCENARIO}`, (r) => (r.request().method() === "GET" ? r.fulfill({ json: fixed }) : r.fallback()));
     const writes = await openReadOnly(page, "/deploy");
-    await expect(page.getByTestId("multi-network-note")).toHaveText(L("pl.multiNet"));
-    // The same host is drawn in both network zones.
-    await expect(page.locator(".placement-host", { hasText: plan.hosts[0].role || plan.hosts[0].id })).toHaveCount(2);
+    await expect(page.getByTestId("multi-network-note")).toHaveText(L("sg.lg.member"));
+    // The host is drawn once, in its first segment; a thin line links it to its other segment.
+    await expect(page.locator(".placement-host", { hasText: plan.hosts[0].role || plan.hosts[0].id })).toHaveCount(1);
     expect(writes).toEqual([]);
   });
 

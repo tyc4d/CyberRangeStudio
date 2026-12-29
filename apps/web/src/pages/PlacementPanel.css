@@ -15,43 +15,10 @@
 .placement-path li { font-family: var(--mono); color: var(--text); overflow-wrap: anywhere; }
 .placement-path li + li::before { content: "›"; margin: 0 8px; color: var(--route); font-family: var(--sans); }
 .placement-path li.is-muted { color: var(--text-dim); font-family: var(--sans); }
-.placement-workspace { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(260px, .9fr); min-height: 360px; }
-.placement-map, .placement-inspector { min-width: 0; padding: 16px; }
-.placement-map { background: var(--bg); }
-.placement-inspector { border-left: 1px solid var(--border); background: var(--bg-elev); }
-.placement-inspector__title { margin-bottom: 12px; font-size: 13px; }
-.placement-zones { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); align-items: start; gap: 10px; }
-.placement-zone { min-width: 0; border: 1px solid var(--border); background: var(--bg-elev); }
-.placement-zone__kicker { color: var(--route); font-size: 12px; font-weight: 600; letter-spacing: .08em; }
-.placement-zone__header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 11px 12px; border-bottom: 1px solid var(--border); background: var(--bg-elev); }
-.placement-zone__header h4 { overflow: hidden; margin: 2px 0; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
-.placement-segment { flex: 0 0 auto; padding: 3px 7px; border: 1px solid var(--border); color: var(--text-dim); font-size: 13px; line-height: 1.3; }
-.placement-segment.is-internal { border-color: var(--edge); background: var(--route-dim); color: var(--route); }
-.placement-segment.is-external { border-color: var(--warn-line); background: var(--warn-dim); color: var(--warn-ink); }
-.placement-zone__hosts { display: grid; gap: 8px; padding: 10px; }
-.placement-host { display: flex; width: 100%; min-width: 0; min-height: 52px; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--border); background: var(--bg-elev2); color: var(--text); text-align: left; cursor: pointer; white-space: normal; transition: border-color var(--quick), background var(--quick); }
-.placement-host:hover { border-color: var(--route); background: var(--bg-hover); }
-.placement-host.is-selected { border-color: var(--accent); box-shadow: inset 2px 0 var(--accent); }
-.placement-host__status { flex: 0 0 8px; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%; background: var(--text-dim); }
-.placement-host__status.status-PASS { background: var(--ok); }
-.placement-host__status.status-FAIL { background: var(--err); }
-.placement-host__body { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 2px; }
-.placement-host__body strong { overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
-.placement-host__service { overflow: hidden; color: var(--text-dim); font-size: 13px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
-.placement-host__state { flex: 0 0 auto; padding-top: 1px; font-size: 13px; white-space: nowrap; }
-.placement-map__footnote { margin: 12px 0 0; color: var(--text-dim); font-size: 13px; }
-.placement-zone__empty, .placement-empty { padding: 20px 10px; color: var(--text-dim); font-size: 13px; text-align: center; }
-.placement-inspector__identity { display: flex; align-items: flex-start; gap: 9px; padding: 12px; border: 1px solid var(--border); background: var(--bg-elev2); }
-.placement-inspector__identity .placement-host__status { margin-top: 7px; }
-.placement-inspector__identity h4 { margin: 0 0 1px; font-size: 15px; }
-.placement-inspector__identity code { color: var(--text-dim); font: 12px var(--mono); }
+.placement-empty { padding: 20px 10px; color: var(--text-dim); font-size: 13px; text-align: center; }
 .placement-details { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 8px 10px; margin: 13px 0; font-size: 13px; }
 .placement-details dt { color: var(--text-dim); }
 .placement-details dd { min-width: 0; margin: 0; overflow-wrap: anywhere; color: var(--text); }
-.placement-services { margin-top: 13px; padding-top: 11px; border-top: 1px solid var(--border); }
-.placement-services h5 { margin: 0 0 7px; color: var(--text-dim); font-size: 13px; }
-.placement-service-row { display: flex; justify-content: space-between; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
-.placement-service-row code { color: var(--route); font: 13px var(--mono); }
 .placement-tech { border-top: 1px solid var(--border); padding: 12px 18px; font-size: 13px; }
 .placement-tech > summary { cursor: pointer; color: var(--text-dim); width: fit-content; }
 .placement-tech .placement-details { margin-bottom: 4px; }
@@ -62,10 +29,6 @@
 .deploy-more > summary::before { content: "+"; display: grid; place-items: center; width: 18px; height: 18px; border: 1px solid var(--control); color: var(--route); font: 12px var(--mono); }
 .deploy-more[open] > summary::before { content: "−"; }
 .deploy-more__content { display: grid; gap: 10px; padding: 0 10px 10px; }
-@media (max-width: 1100px) {
-  .placement-workspace { grid-template-columns: minmax(0, 1fr); }
-  .placement-inspector { border-left: 0; border-top: 1px solid var(--border); }
-}
 @media (max-width: 760px) {
   .placement-path { padding: 10px 14px; font-size: 14px; }
   .placement-panel__header { align-items: stretch; flex-direction: column; gap: 10px; padding: 14px; }
@@ -73,31 +36,10 @@
   .placement-panel__header p { font-size: 16px; }
   .placement-live-state { font-size: 15px; white-space: normal; }
   .placement-edit-link { margin-left: 0; text-align: center; min-height: 44px; display: grid; place-items: center; font-size: 14px; }
-  .placement-map, .placement-inspector { padding: 12px; }
-  .placement-zones { grid-template-columns: minmax(0, 1fr); }
-  .placement-host { min-height: 56px; }
-  .placement-host__body strong { font-size: 16px; }
-  .placement-host__service, .placement-host__state { font-size: 14px; }
   .placement-details { grid-template-columns: 96px minmax(0, 1fr); font-size: 16px; }
-  .placement-service-row { font-size: 16px; }
   .placement-tech { padding: 12px 14px; font-size: 14px; }
   .placement-tech > summary { display: flex; align-items: center; min-height: 44px; width: 100%; }
-  .placement-inspector__title, .placement-services h5 { font-size: 14px; }
-  .placement-inspector__identity code, .placement-service-row code { font-size: 14px; }
   .deploy-more > summary { min-height: 48px; font-size: 16px; }
-  .placement-map__footnote { font-size: 14px; }
-  .placement-zone__kicker, .placement-host__service, .placement-host__state, .placement-path__label, .placement-segment, .placement-tech p { font-size: 14px; }
+  .placement-path__label, .placement-tech p { font-size: 14px; }
   .placement-path { font-size: 15px; }
 }
-
-/* Host-to-host connections drawn over the placement map (topology-style edges). */
-.placement-map { position: relative; }
-.placement-edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 4; overflow: visible; }
-.placement-edge { fill: none; stroke: var(--route); stroke-width: 1.6; }
-.placement-edge.status-PASS { stroke: var(--ok); }
-.placement-edge.status-FAIL { stroke: var(--err); }
-.placement-edge.status-PARTIAL { stroke: var(--warn); }
-/* the arrow takes its line's colour; browsers without context-stroke keep the default blue */
-.placement-edges marker path { fill: var(--route); fill: context-stroke; }
-.placement-edge-chipbg { fill: var(--bg); stroke: var(--border); stroke-width: 1; }
-.placement-edge-chip { fill: var(--text-dim); font-family: var(--mono, monospace); font-size: 10px; }

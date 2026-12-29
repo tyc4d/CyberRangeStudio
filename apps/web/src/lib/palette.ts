@@ -7,3 +7,6 @@ export const MEMBER = "#d4d9df";   // host-to-network membership
 export const GRID = "#e3e6ea";
 export const CANVAS = "#f6f7f9";
 export const LABEL = "#566069";
+/** One vocabulary of status colours for every graph: good, needs attention, bad, nothing to say. */
+export type Tone = "ok" | "warn" | "err" | "muted";
+export const TONE_COLOR: Record<Tone, string> = { ok: "#1f8a5b", warn: "#b7791f", err: "#c0392b", muted: "#7f8993" };

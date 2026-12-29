@@ -1,16 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useMemo } from "react";
 import { Link } from "react-router-dom";
 import type { EnvConnection, EnvHost, EnvNetwork } from "@contracts";
-import { joinList, t } from "../i18n";
+import { t } from "../i18n";
+import { ScenarioGraph, type HostX, type Overlay } from "../components/ScenarioGraph";
+import { hostDeployState, stateLabel, stateTone, type ContainerState } from "../lib/deployState";
+import type { BlockedPath, PlanX } from "../lib/plan";
 import "./PlacementPanel.css";
-
-type ContainerState = {
-  service?: string;
-  name?: string;
-  state?: string;
-  status?: string;
-  health?: string;
-};
 
 type PlacementTarget = {
   provider?: string;
@@ -35,40 +30,23 @@ type WorkerPlacement = {
 
 type ActualPlacement = PlacementTarget & { worker_vm?: WorkerPlacement };
 
-function stateClass(state?: string): string {
-  if (!state) return "status-NOT_TESTED";
-  const value = (state ?? "").toLowerCase();
-  if (/(fail|error|unhealthy|dead)/.test(value)) return "status-FAIL";
-  if (/(running|healthy|ready)/.test(value)) return "status-PASS";
-  if (/(partial|degraded)/.test(value)) return "status-PARTIAL";
-  return "status-NOT_TESTED";
-}
+const TONE_CLASS = { ok: "status-PASS", warn: "status-PARTIAL", err: "status-FAIL", muted: "status-NOT_TESTED" } as const;
+const stateClass = (state?: string) => TONE_CLASS[stateTone(state)];
 
-const STATE_KEYS = ["running", "healthy", "partial", "stopped", "error", "starting", "not_created"] as const;
 function displayState(value?: string, loading = false, failed = false): string {
   if (!value) return loading ? t("pl.st.loading") : failed ? t("pl.st.failed") : t("pl.st.unknown");
-  return (STATE_KEYS as readonly string[]).includes(value) ? t(`pl.st.${value as (typeof STATE_KEYS)[number]}`) : value;
+  return stateLabel(value);
 }
 
-function hostStateLabel(containerState: string | undefined, deploymentState: string | undefined,
-                        loading: boolean, failed: boolean): string {
-  if (containerState) return displayState(containerState);
-  if (deploymentState === "not_created") return t("pl.st.not_created");
-  if (loading) return t("pl.st.loading");
-  if (failed || deploymentState === "error") return t("pl.st.failed");
-  return t("pl.st.noData");
-}
-
-function SegmentLabel({ network }: { network: EnvNetwork }) {
-  const category = network.internal === true ? "internal" : network.internal === false ? "external" : "unknown";
-  return <span className={`placement-segment is-${category}`}>{t(`pl.seg.${category}`)}</span>;
-}
+const NO_CONNECTIONS: EnvConnection[] = [];
+const NO_BLOCKED: BlockedPath[] = [];
 
 export function PlacementPanel({
   hosts,
   networks,
   containers,
-  connections = [],
+  connections = NO_CONNECTIONS,
+  blocked = NO_BLOCKED,
   target,
   actual,
   backend,
@@ -80,6 +58,8 @@ export function PlacementPanel({
   networks: EnvNetwork[];
   containers: ContainerState[];
   connections?: EnvConnection[];
+  /** Paths the plan requires blocked, drawn like on the Topology page. */
+  blocked?: BlockedPath[];
   target?: PlacementTarget;
   actual?: ActualPlacement;
   backend?: string;
@@ -87,52 +67,15 @@ export function PlacementPanel({
   statusLoading: boolean;
   statusError: boolean;
 }) {
-  const [selectedHostId, setSelectedHostId] = useState(hosts[0]?.id ?? "");
-  // Draw the planned host-to-host connections as topology-style edges over the map, measured from the
-  // real card positions so they track any layout. Endpoints hop to the card border nearest the peer.
-  const mapRef = useRef<HTMLDivElement | null>(null);
-  const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
-  const [edges, setEdges] = useState<{ id: string; d: string; mx: number; my: number; label: string; cls: string }[]>([]);
-  useLayoutEffect(() => {
-    const compute = () => {
-      const map = mapRef.current;
-      if (!map) { setEdges([]); return; }
-      const base = map.getBoundingClientRect();
-      const out: { id: string; d: string; mx: number; my: number; label: string; cls: string }[] = [];
-      connections.forEach((c, i) => {
-        const a = cardRefs.current.get(c.from_host);
-        const b = cardRefs.current.get(c.to_host);
-        if (!a || !b) return;
-        const ar = a.getBoundingClientRect(), br = b.getBoundingClientRect();
-        const aCy = ar.top + ar.height / 2 - base.top, bCy = br.top + br.height / 2 - base.top;
-        const leftToRight = ar.left + ar.width / 2 <= br.left + br.width / 2;
-        const x1 = (leftToRight ? ar.right : ar.left) - base.left;
-        const x2 = (leftToRight ? br.left : br.right) - base.left;
-        const mx = (x1 + x2) / 2;
-        const d = `M ${x1} ${aCy} C ${mx} ${aCy}, ${mx} ${bCy}, ${x2} ${bCy}`;
-        const toState = containers.find((ct) => ct.service === c.to_host)?.state;
-        out.push({ id: `${c.from_host}-${c.to_host}-${i}`, d, mx, my: (aCy + bCy) / 2,
-          label: c.port ? `${c.port}/${c.protocol ?? "tcp"}` : "", cls: stateClass(toState) });
-      });
-      setEdges(out);
-    };
-    compute();
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(compute) : null;
-    if (ro && mapRef.current) ro.observe(mapRef.current);
-    window.addEventListener("resize", compute);
-    const settle = window.setTimeout(compute, 80);
-    return () => { ro?.disconnect(); window.removeEventListener("resize", compute); clearTimeout(settle); };
-  }, [connections, hosts, containers, selectedHostId]);
-  useEffect(() => {
-    if (!hosts.some((host) => host.id === selectedHostId)) setSelectedHostId(hosts[0]?.id ?? "");
-  }, [hosts, selectedHostId]);
-
-  const networksById = useMemo(() => new Map(networks.map((network) => [network.id, network])), [networks]);
   const servicesByHost = useMemo(() => new Map(containers.filter((container) => container.service)
     .map((container) => [container.service!, container])), [containers]);
-  const selectedHost = hosts.find((host) => host.id === selectedHostId);
-  const selectedContainer = selectedHost ? servicesByHost.get(selectedHost.id) : undefined;
-  const selectedHostState = selectedContainer?.state ?? (state === "not_created" ? "not_created" : undefined);
+  // The same scenario graph as the Topology page, with what the runtime reports for each host on top of it.
+  const plan = useMemo<PlanX>(() => ({ hosts, networks, connections, verify_blocked: blocked }), [hosts, networks, connections, blocked]);
+  const hostState = useMemo(() => (h: HostX): Overlay => {
+    if (statusLoading && !containers.length && !state) return { tone: "muted", label: t("pl.st.loading") };
+    if (statusError && !containers.length) return { tone: "muted", label: t("pl.st.failed") };
+    return hostDeployState(h.id, containers, state);
+  }, [containers, state, statusLoading, statusError]);
   const isProxmox = backend === "proxmox" || target?.provider === "Proxmox VE" || actual?.provider === "Proxmox VE";
   const isLocal = backend === "local-docker";
   const worker = actual?.worker_vm;
@@ -161,21 +104,6 @@ export function PlacementPanel({
     workerStep,
   ] : isLocal ? [{ text: t("pl.whereLocal") }] : [];
 
-  const grouped = networks.map((network) => ({
-    network,
-    hosts: hosts.filter((host) => host.networks?.includes(network.id)),
-  }));
-  const knownNetworkIds = new Set(networks.map((network) => network.id));
-  const unresolvedNetworkIds = [...new Set(hosts.flatMap((host) => host.networks ?? []).filter((id) => !knownNetworkIds.has(id)))];
-  unresolvedNetworkIds.forEach((id) => grouped.push({
-    network: { id, segment: t("pl.seg.unresolved") },
-    hosts: hosts.filter((host) => host.networks?.includes(id)),
-  }));
-  const withoutSegment = hosts.filter((host) => !host.networks?.length);
-  // A host on several networks is drawn once per network. Say so, so it is not read as several machines.
-  const repeated = hosts.some((host) => new Set(host.networks ?? []).size > 1);
-  if (withoutSegment.length) grouped.push({ network: { id: "__unspecified__", segment: t("pl.seg.none"), internal: false }, hosts: withoutSegment });
-
   return (
     <section className="placement-panel card flush" aria-label={t("pl.aria")}>
       <header className="placement-panel__header">
@@ -202,96 +130,21 @@ export function PlacementPanel({
         </div>
       )}
 
-      <div className="placement-workspace">
-        <main className="placement-map" ref={mapRef}>
-          {edges.length > 0 && (
-            <svg className="placement-edges" aria-hidden="true">
-              <defs>
-                <marker id="pm-arrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-                  <path d="M0,0 L10,5 L0,10 z" />
-                </marker>
-              </defs>
-              {edges.map((e) => (
-                <g key={e.id}>
-                  <path d={e.d} className={`placement-edge ${e.cls}`} markerEnd="url(#pm-arrow)" />
-                  {e.label && (
-                    <g transform={`translate(${e.mx},${e.my})`}>
-                      <rect x={-24} y={-9} width={48} height={18} rx={9} className="placement-edge-chipbg" />
-                      <text className="placement-edge-chip" textAnchor="middle" dominantBaseline="central">{e.label}</text>
-                    </g>
-                  )}
-                </g>
-              ))}
-            </svg>
-          )}
-          {hosts.length === 0 ? <div className="placement-empty">{t("pl.noHosts")}</div> : (
-            <div className="placement-zones">
-              {grouped.map(({ network, hosts: zoneHosts }) => (
-                <section key={network.id} className="placement-zone">
-                  <header className="placement-zone__header">
-                    <div>
-                      <span className="placement-zone__kicker">{t("pl.zone")}</span>
-                      <h4>{network.segment || network.id}</h4>
-                    </div>
-                    {network.id !== "__unspecified__" && <SegmentLabel network={network} />}
-                  </header>
-                  <div className="placement-zone__hosts">
-                    {zoneHosts.length === 0 ? <div className="placement-zone__empty">{t("pl.zoneEmpty")}</div> : zoneHosts.map((host) => {
-                      const container = servicesByHost.get(host.id);
-                      const hostState = container?.state ?? (state === "not_created" ? "not_created" : undefined);
-                      const hostLabel = hostStateLabel(container?.state, state, statusLoading, statusError);
-                      return (
-                        <button key={host.id} type="button"
-                          ref={(el) => { if (el) cardRefs.current.set(host.id, el); else cardRefs.current.delete(host.id); }}
-                          className={`placement-host ${selectedHostId === host.id ? "is-selected" : ""}`}
-                          onClick={() => setSelectedHostId(host.id)} aria-pressed={selectedHostId === host.id}>
-                          <span className={`placement-host__status ${stateClass(hostState)}`} />
-                          <span className="placement-host__body">
-                            <strong>{host.role || host.id}</strong>
-                            <span className="placement-host__service">{host.services?.map((service) => service.name).join(" · ") || host.image_hint || t("pl.noService")}</span>
-                          </span>
-                          <span className={`placement-host__state ${stateClass(hostState)}`}>{hostLabel}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </section>
-              ))}
-            </div>
-          )}
-          {repeated && <p className="placement-map__footnote" data-testid="multi-network-note">{t("pl.multiNet")}</p>}
-        </main>
-
-        <aside className="placement-inspector" aria-live="polite">
-          <h3 className="placement-inspector__title">{t("pl.details")}</h3>
-          {!selectedHost ? <div className="placement-empty">{t("pl.pick")}</div> : (
-            <>
-              <div className="placement-inspector__identity">
-                <span className={`placement-host__status ${stateClass(selectedHostState)}`} />
-                <div><h4>{selectedHost.role || selectedHost.id}</h4><code>{selectedHost.id}</code></div>
-              </div>
-              <dl className="placement-details">
-                <dt>{t("pl.d.state")}</dt><dd className={stateClass(selectedHostState)}>{hostStateLabel(selectedContainer?.state, state, statusLoading, statusError)}</dd>
-                <dt>{t("pl.d.runtime")}</dt><dd>{selectedHost.runtime === "vm" ? t("pl.d.vm") : selectedHost.runtime === "container" ? t("pl.d.container") : t("pl.d.unset")}</dd>
-                <dt>{t("pl.d.image")}</dt><dd>{selectedHost.image_hint ?? selectedHost.guest?.image_ref ?? t("pl.d.unset")}</dd>
-                <dt>{t("pl.d.zone")}</dt><dd>{selectedHost.networks?.length
-                  ? joinList(selectedHost.networks.map((id) => networksById.get(id)?.segment || id))
-                  : t("pl.d.unset")}</dd>
-                {selectedContainer?.health && <><dt>{t("pl.d.health")}</dt><dd>{selectedContainer.health}</dd></>}
-                {selectedHost.guest?.os_family && <><dt>{t("pl.d.os")}</dt><dd>{[selectedHost.guest.os_family, selectedHost.guest.os_release].filter(Boolean).join(" ")}</dd></>}
-              </dl>
-              <div className="placement-services">
-                <h5>{t("pl.d.services")}</h5>
-                {selectedHost.services?.length
-                  ? selectedHost.services.map((service, index) => <div key={`${service.name}-${index}`} className="placement-service-row">
-                    <span>{service.name}</span><code>{service.protocol ?? "tcp"}/{service.port}</code>
-                  </div>)
-                  : <span className="muted">{t("pl.d.noServices")}</span>}
-              </div>
-            </>
-          )}
-        </aside>
-      </div>
+      {hosts.length === 0 ? <div className="placement-empty">{t("pl.noHosts")}</div> : (
+        <div style={{ padding: "0 16px 16px" }}>
+          <ScenarioGraph plan={plan} planKey={`${hosts.length}:${networks.length}:${connections.length}:${blocked.length}`} hostClass="placement-host"
+            hostState={hostState} stateLegend={t("sg.lg.deploy")}
+            detail={(host) => {
+              const container = servicesByHost.get(host.id);
+              return (container?.health || host.guest?.os_family) ? (
+                <dl className="kv">
+                  {container?.health && <><dt>{t("pl.d.health")}</dt><dd>{container.health}</dd></>}
+                  {host.guest?.os_family && <><dt>{t("pl.d.os")}</dt><dd>{[host.guest.os_family, host.guest.os_release].filter(Boolean).join(" ")}</dd></>}
+                </dl>
+              ) : null;
+            }} />
+        </div>
+      )}
 
       {tech.length > 0 && (
         <details className="placement-tech" data-testid="placement-tech">

@@ -254,6 +254,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
   const planHosts: EnvHost[] = (ir.environment_plan as any)?.hosts ?? [];
   const planNetworks: EnvNetwork[] = (ir.environment_plan as any)?.networks ?? [];
   const planConnections: EnvConnection[] = (ir.environment_plan as any)?.connections ?? [];
+  const planBlocked = (ir.environment_plan as any)?.verify_blocked ?? undefined;
   const roleOf = (svc: string): string | undefined => planHosts.find((h) => h.id === svc)?.role;
   const liveContainers = Array.isArray(containers) ? containers.length : 0;
   // Nothing was ever generated and nothing is running: a down would only fail and add a failed record.
@@ -314,6 +315,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
         hosts={planHosts}
         networks={planNetworks}
         connections={planConnections}
+        blocked={planBlocked}
         containers={Array.isArray(containers) ? containers : []}
         target={placementTarget}
         actual={placementActual}
