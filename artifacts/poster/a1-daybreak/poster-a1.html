@@ -278,6 +278,35 @@ section.blk>h2{margin-bottom:5mm}
 #s7 .sm .v{font-size:26pt}
 #s7 .cost{margin-top:1.2mm;font-size:16pt}
 #s7 .lim{margin-top:1.3mm;font-size:14pt;line-height:1.24;padding:1.2mm 3mm}
+
+/* ablation + time + four models */
+#s7 img.ob{height:10mm;margin-bottom:1mm}
+#s7 .sm .v{font-size:24pt;flex-basis:34mm}
+#s7 .sm .t{font-size:16pt}
+#s7 .sub.ab{margin-top:2.2mm;margin-bottom:1mm}
+#s7 table.abl{border-collapse:collapse;width:216mm;font-size:14.5pt;line-height:1.2}
+#s7 table.abl th{background:var(--tealt);color:var(--navy);font-weight:700;text-align:left;padding:1mm 2mm;border-bottom:.5mm solid var(--navy);font-size:13pt}
+#s7 table.abl td{padding:1.1mm 2mm;border-bottom:.3mm solid #c9ced3;vertical-align:middle}
+#s7 table.abl td.bad{color:var(--orange);font-weight:700;white-space:nowrap}
+#s7 table.abl td.ok{color:var(--teal);font-weight:700;white-space:nowrap}
+#s6 .two{display:flex;gap:5mm;margin-top:2.5mm}
+#s6 .hl{flex:1 1 0;display:flex;align-items:center;gap:4mm;border:.6mm solid var(--navy);padding:2.2mm 4mm}
+#s6 .hl .v{flex:0 0 auto;font:700 44pt/1 "Noto Sans",sans-serif;color:var(--teal);white-space:nowrap}
+#s6 .hl .t{font-size:16pt;line-height:1.26}
+#s6 .hl .t b{color:var(--navy)}
+#s6 .hl .den{color:var(--grey);font-size:14pt;white-space:nowrap}
+
+/* fit pass */
+#s6 .nums .num .v{font-size:60pt} #s6 .num .t{font-size:21pt;margin-top:1mm} #s6 .num .d{font-size:16pt;margin-top:1mm;line-height:1.25}
+#s6 .judges{margin-top:1.5mm;padding-top:1.2mm;font-size:15pt}
+#s6 .two{margin-top:2mm;gap:4mm} #s6 .hl{padding:1.6mm 3.5mm;gap:3.5mm} #s6 .hl:last-child{flex:1.25 1 0}
+#s6 .hl .v{font-size:40pt} #s6 .hl .t{font-size:15pt;line-height:1.24}
+#s7 .sub{font-size:19pt;margin-bottom:1mm}
+#s7 img.ob{height:9mm;margin-bottom:.6mm}
+#s7 .sm{margin-bottom:0} #s7 .sm .v{font-size:22pt}
+#s7 .cost{margin-top:.8mm;font-size:15pt}
+#s7 .sub.ab{margin-top:1.6mm;margin-bottom:.8mm}
+#s7 table.abl{font-size:14pt} #s7 table.abl td{padding:.8mm 2mm;white-space:nowrap} #s7 table.abl th{padding:.8mm 2mm}
 </style>
 </head>
 <body>
@@ -367,7 +396,7 @@ section.blk>h2{margin-bottom:5mm}
 </section>
 
 <section id="s6" class="blk">
-  <h2><span class="n">6</span>Results: Keyed Set</h2>
+  <h2><span class="n">6</span>Results: Keyed Set, Time and Models</h2>
   <div class="nums">
     <div class="num"><div class="v">0.87</div><div class="t">recall of attack steps</div>
       <div class="d">16 reports, 3 runs each. Judge A: 0.88. Judge B: 0.87. Run-to-run SD ≤ 0.04.</div></div>
@@ -377,19 +406,28 @@ section.blk>h2{margin-bottom:5mm}
       <div class="d">The system made no deploy file and listed the missing data.</div></div>
   </div>
   <div class="judges">Two AI judges (A: Claude, B: Codex) scored all runs against the answer keys. No person checked the scores.</div>
-  <div class="concl"><b>Conclusion:</b> each step from report to lab has evidence or a downgrade with a reason. Probes observed two web attack techniques in the isolated lab.</div>
+  <div class="two">
+    <div class="hl"><div class="v">77 s</div><div class="t"><b>from report to a reviewable lab plan.</b> Median of 61 reports, longest 178 s. By hand: weeks per scenario [13].</div></div>
+    <div class="hl"><div class="v">4</div><div class="t"><b>LLMs, one pipeline, same guards.</b> Quotes word for word: gpt-4.1-mini 69.8%, gpt-5.6-sol 98.2%, Haiku 5.5 99.4%, Sonnet 5.6 100% <span class="den">4861/4863</span></div></div>
+  </div>
 </section>
 
 <section id="s7" class="blk">
-  <h2><span class="n">7</span>Scale Test</h2>
+  <h2><span class="n">7</span>Scale Test and Guard Ablation</h2>
   <div class="sub">228 real FBI/CISA advisories, 1 run each</div>
   <img class="ob" src="fig-scale-outcomes.svg" alt="Run outcomes">
   <div class="sm"><div class="v">61.4%</div><div class="t">quotes found word for word in the source PDF text <span class="den">1731/2817</span></div></div>
   <div class="sm"><div class="v">98.9%</div><div class="t">valid ATT&amp;CK IDs, of steps that have one <span class="den">454/459</span></div></div>
   <div class="sm"><div class="v">6.1%</div><div class="t">plans pass the deploy check (not deployed) <span class="den">14/228</span></div></div>
-    <div class="sm"><div class="v">2.5&times;</div><div class="t">richer labs with OpenAI’s cyber-tuned <b>Daybreak</b> model, same pipeline: 7.8 vs 3.1 hosts, 6.6 vs 2.8 attack points <span class="den">52/61</span></div></div>
   <div class="cost">Low running cost: under 3 US cents of LLM use per report (median of 228).</div>
-  <div class="lim">Checked by code only (quotes vs PDF text, ATT&amp;CK IDs, deploy check). Step correctness is graded only on the keyed set (§6).</div>
+  <div class="sub ab">Guard ablation: the same LLM without and with the guards</div>
+  <table class="abl">
+    <tr><th>60 real reports, 3 LLMs</th><th>No guards</th><th>With guards</th></tr>
+    <tr><td>Unquoted items shown as fact</td><td class="bad">216/216 · 76/76 · 88/88</td><td class="ok">0/441 · 0/58 · 0/63</td></tr>
+    <tr><td>Lab files pass the safety check</td><td class="bad">0/60 · 0/58 · 0/52</td><td class="ok">14/14 · 11/11 · 19/19</td></tr>
+    <tr><td>Lab file where the system refuses</td><td class="bad">45/45 · 47/49 · 36/41</td><td class="ok">0/45 · 0/49 · 0/41</td></tr>
+    <tr><td>Images pinned by digest</td><td class="bad">0/225 · 0/229 · 0/283</td><td class="ok">44/44 · 32/32 · 59/59</td></tr>
+  </table>
 </section>
 
 <div id="ft" class="blk">
@@ -407,6 +445,7 @@ section.blk>h2{margin-bottom:5mm}
       <li>CVE-Genie: multi-agent CVE reproduction. arXiv:2509.01835, 2025.</li>
       <li>Siracusano et al. aCTIon: LLM extraction of STIX from CTI. arXiv:2307.10214, 2023.</li>
       <li>Mezzi, Massacci, Tuma. LLMs on real CTI reports. arXiv:2503.23175, 2025.</li>
+      <li>Garg et al. Survey of cyber range scenario description, generation and execution. 2025.</li>
     </ol>
   </div>
   <div class="qrbox"><img src="qr-video.svg" alt="Demo video QR code"><div class="cap"><b>Demo video</b></div></div>
