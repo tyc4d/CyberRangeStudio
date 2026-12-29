@@ -653,3 +653,13 @@ PY
 ```
 
 額外補測以同一離線限制從 stdin 載入上述 fixture、TestClient、FlagFarm 和 Mock，資料均為暫存合成資料。各項觀察和觸發條件列在發現中，沒有留下腳本、ZIP、金鑰或真實旗值。正常測試通過不代表這些補測符合規格。未執行真實 DB client、客體 shell、PVE、Docker、瀏覽器或學員取得路徑。
+
+## 複審 62437d2
+
+**Runbook 尚未 OK；原單一講師 PostgreSQL 資料列 lab 的技術有條件 GO 不變，但不能照此版本逐項簽收。** 只核對 `84dd592..62437d2` 文件差異，未跑測試或碰 Docker／PVE。產品負責人授權仍是開始前硬條件（`docs/auto-flag-live-acceptance-runbook.md:20–23`）。絕對且持久的 `CR_PVE_RESERVATION_DB`、單一 writer、同映像非秘密能力證據、應用讀回與獨立讀回的區分、四項 teardown 對帳，以及學員使用前待辦，已按前審補入（`runbook.md:24–58,70–71,90–107,152–170`）。
+
+1. **復原表漏掉兩個正常結果。** `runbook.md:115–120` 只列 13b 的 `200/removed=false` 與 13c 的 `200/removed=true`。但後端無論 `destroy` 參數為何，都先重試程序／VM 消失的證明，然後重算 `removed`（`apps/api/app/deploy/backends/proxmox.py:2965–2980,2989–3001`）；故 13b `{}` 可得 **200/removed=true**（原 VM 已消失），13c `destroy=true` 亦可得 **200/removed=false**（程序剛好證明結束，VM 未刪）。表格應在**兩個呼叫**都依回傳的 `removed` 分流：true 查 §3.1 四項；false 重新 `POST down` 再查 §3.1。現有「200 不是 teardown 證明」總則（`runbook.md:100–111,122–124`）正確，但表格沒有給操作員這兩條完成路徑。
+2. **停損條件誤判講師允許的 ZIP／計畫為洩漏。** `runbook.md:135` 說準確位置一出現在「可觸及的 ZIP 或 API answer」就停；第 8 步卻要求講師建立並下載 ZIP（`runbook.md:94`），講師的計畫／ZIP 本來就可含 `flag_placement`，匿名下載由內容守門（`apps/api/app/main.py:48–94`、`routers/poc.py:117–135`）。將「旗值或 key 出現在不該有的紀錄／事件／ZIP／回答」與「準確位置可被學生或匿名取得，或意外落入自由格式紀錄」分開寫；講師授權取得的 placement 本身不是失敗。第 8 步也應明記檢查 ZIP **無旗值／key**、匿名或學員不能下載含 placement 的 ZIP，勿要求講師 ZIP 完全無 placement。
+3. **新資料目錄的前置證據措辭需放寬而保持持久性。** `runbook.md:39–42` 建議在第 1 步前展示 `flag-keys.json`、`flag-void/`、`.flagops`「重啟後仍存在」；新環境這些檔案可能尚未由首次 round／操作建立（`apps/api/app/flags/keys.py:83–94`、`flags/rounds.py:40–50`、`deploy/backends/proxmox.py:416–426`）。開始前應驗證**設定的絕對路徑、父目錄、本機持久檔案系統及寫入權限**；檔案由程式正常建立後，再核對跨 API 重啟的同一路徑及內容。不要為滿足清單手造 key 或標記。
+
+修正上述三處後，runbook 可作為前審限定範圍的操作指引；仍須先完成產品授權與全部實際前置證據。沒有學生帳號時，三種真機計分、學員取得及其他 profile 均標未驗，§6 不得被本次 GO 覆蓋。`git diff --check 84dd592..62437d2` 無輸出；本次只附加本報告。

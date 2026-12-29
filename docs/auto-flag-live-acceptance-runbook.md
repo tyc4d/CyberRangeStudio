@@ -1,7 +1,7 @@
 # Runbook: one live acceptance of automatic flag planting
 
 For the Lead. Scope and conditions are those of the sixth and seventh reviews (`auto-flag-impl-review.md`,
-sections 「複審 c2ab0f5」 and 「複審 84dd592」) and of `auto-flag-planting-review.md` §7.2. This file adds no claim of its own: nothing in it
+sections 「複審 c2ab0f5」, 「複審 84dd592」 and 「複審 62437d2」) and of `auto-flag-planting-review.md` §7.2. This file adds no claim of its own: nothing in it
 has been run against a real PVE, a real guest or a real database. Where it names an API field or a table, that
 is where the code writes the value; whether the value appears as expected is what the acceptance finds out.
 
@@ -36,10 +36,12 @@ A pre-condition without evidence is not met: stop. Do not tick a capability that
    the backend can read at that moment (bridge, template, pool, capacity). It is **not** evidence about the
    new VM: its ownership, the node-wide egress scan and its isolation after deployment are recorded from the
    real `up` in step 6.
-7. **Durable paths.** `CR_PVE_RESERVATION_DB` (and so `<that path>.flagops`), `CR_DATA_DIR/auth.db`,
-   `CR_DATA_DIR/flag-keys.json` and `CR_DATA_DIR/flag-void/` are on one host, on a local file system,
-   writable, and are the same files at the same paths after an API restart. Not a temporary directory, not a
-   copy. Shown before step 1 (for example: the configured paths, that they exist after a restart of the API).
+7. **Durable paths.** Before step 1, show the **paths**, not the files: `CR_PVE_RESERVATION_DB` is set to an
+   absolute path and `CR_DATA_DIR` is set; their parent directories exist, are on one host and on a local,
+   persistent file system (not a temporary directory, not a copy), and the API user can write there. In a
+   new environment `<reservation db>.flagops`, `flag-keys.json` and `flag-void/` do not exist yet: the program
+   creates them with the first flag round and the first flag operation. Do not create a key or a marker by
+   hand to satisfy this list. The files themselves are checked in step 7b, after the program made them.
 8. **Guest capability, shown before the new worker exists.** The worker of this run is only created by `up`
    in step 6, so its capabilities cannot be tested on it beforehand. What is needed instead is redacted
    evidence from a worker of the **same template and the same images**, or from a separate, authorised
@@ -91,7 +93,8 @@ approval.
 | 6 | `POST /api/deploy/$S/up` `{"test_approved": true}`; watch `/api/deploy/$S/events` with the session | `ok: true`, `state: running`, `flag.state: planted`, `flag.placement_verified: true`; stage `flag` ends `ok` | from the answer: VMID, `generation_id`, Compose digests, the isolation verdict of this VM as the real `up` reports it, `flag.round_id`. From `auth.db` table `flag_rounds` (read-only): `nonce_sha256` (a digest), `compose_sha256`, `ir_version`, `verified_at`, `plant_count`. From `<reservation db>.flagops` table `pve_flag_operations` (read-only): the plant's `operation_id`, `state = done`, `resolution`. **These show what the application says about its own write and read-back. They are not independent evidence of the row in the guest: see 6b.** |
 | 6b | Independent read-back of the real PostgreSQL row, with the read-only guest/database check agreed in pre-condition 11. The comparison is made in process memory. | exit status 0, and the value read equals the round's flag | **only**: the exit status, the boolean "equal", the target container identity and a digest that identifies the row. Never the flag or the text that was read: not on a command line, not in shell history, not in an SQL log, not in an evidence file. If no safe method was agreed, write: "only the application's own read-back was verified; the database row was not verified independently", and do not report the run as a full live verification. |
 | 7 | `GET /api/instructor/exercises/$S/flag` | one round, `state: planted`, `placement_verified: true`, `acquisition_verified: null` | `round_id`, `state`, `verified_at`, `plant_count` |
-| 8 | Secrecy check: `GET /api/deploy/$S/records`, the events replay, the PVE request journal, `POST /api/poc/$S/export` + download as instructor, the same export and plan routes **without** a session | no flag, no key and no placement in records, progress, journal and API errors. Without a session the plan, IaC, record and export routes answer 403; that expectation holds because step 3 showed a `planted` exercise (for a scenario without an exercise those routes only filter the placement out of JSON). A stored export ZIP is refused by what it contains. | per surface: "searched, not found"; the 403 answers |
+| 7b | Durable files, now that the program created them: note path, size and a digest of `<reservation db>.flagops`, `CR_DATA_DIR/auth.db`, `CR_DATA_DIR/flag-keys.json`, and the listing of `CR_DATA_DIR/flag-void/`. Restart the API. Check them again. | the same files at the same paths; `flag-keys.json` unchanged (digest only; never its content); step 7 still answers the same round as `planted` | paths, sizes and digests before and after the restart; the mode of `flag-keys.json` (0600) |
+| 8 | Secrecy check. (a) Surfaces that must not hold them: `GET /api/deploy/$S/records`, the events replay, the PVE request journal, API error answers. (b) As instructor: `POST /api/poc/$S/export` and the download. (c) **Without** a session: the plan, IaC, record and export routes and the export download. | (a) no flag, no key, and no placement in free text. (b) the instructor's ZIP and plan **may** contain the placement: that is the instructor's permitted view and not a finding; the ZIP must hold **no flag and no key**. (c) 403 on every one of them, including the download of a ZIP that contains a placement (it is refused by what it contains). The 403 expectation holds because step 3 showed a `planted` exercise; for a scenario without an exercise those routes only filter the placement out of JSON. | per surface: "searched for flag and key: not found"; for (a) also "no placement"; for (c) the 403 answers |
 | 9 | Scoring | not run | "correct / wrong / old flag: not verified live; offline doubles pass" |
 | 10 | `POST /api/deploy/$S/reset` `{"test_approved": true}` | during the reset the round is void (not `planted`); afterwards `ok: true`, `flag.round_id` unchanged, `flag.state: planted` | before: the round's state while the reset runs. After: same `round_id`, `plant_count` one higher, new `verified_at` |
 | 11 | Controlled failure, only on this disposable worker, only with the method fixed in pre-condition 10 | the deployment stays running; the flag is `failed` or `unknown`, never `planted` | the flag state and reason code; that no guard was relaxed to cause it; that the safe way back was taken. If it was not run: "controlled failure: not verified". Do not report the failure path as passed. |
@@ -110,14 +113,25 @@ After step 12, and again at the end of step 13, check all four. The run is not f
 
 A 200 from the recovery route does **not** mean the lab was torn down. Read `removed` in the answer.
 
-| # | Call | What the answer means | Then |
-| --- | --- | --- | --- |
-| 13a | `GET /api/instructor/flag-operations` | the operations that block the lab | record the operation id; record its VMID, reservation generation and creation-nonce **digest** from `<reservation db>.flagops` (read-only) and compare them with what step 6 recorded for this run's worker |
-| 13b | `POST /api/instructor/flag-operations/{id}/recover` `{}` (no teardown) | **200 with `removed: false`**: the guest command was proven finished and the operation no longer blocks. Nothing was removed: the VM, the deployment and the round are still there. | **send `POST /api/deploy/$S/down` again** (step 12) and check §3.1 |
-| | | **409 `not_released`**: no proof that the command finished | go to 13c only after the check below; do not send `destroy` as a reflex |
-| 13c | Before any `{"destroy": true}`: confirm that the operation's VMID, generation and creation-nonce digest are those of this run's worker (13a), and that an audit intent can be written. Then `POST .../recover` `{"destroy": true}`. The backend removes only a VM that it can prove is the operation's own. | **200 with `removed: true`**: the VM is gone and the records were re-read as closed | check §3.1 all the same |
-| | | **503 `recovery_not_finished` with `remaining`**: the VM is gone but something is still open | send the same request again until 200, then check §3.1 |
-| | | **409** (`not_the_operations_vm`, `removal_not_confirmed`, `no_proof`): nothing was removed | stop; use the manual procedure of pre-condition 9 |
+The backend tries the proof again on **every** call, with or without `destroy`, and then recomputes
+`removed`. So each of the two calls below can answer 200 with `removed: true` or with `removed: false`.
+Branch on `removed` for both.
+
+| # | Call | Before the call |
+| --- | --- | --- |
+| 13a | `GET /api/instructor/flag-operations` | Record the operation id. Record its VMID, reservation generation and creation-nonce **digest** from `<reservation db>.flagops` (read-only) and compare them with what step 6 recorded for this run's worker. |
+| 13b | `POST /api/instructor/flag-operations/{id}/recover` `{}` (no teardown asked) | nothing more |
+| 13c | `POST /api/instructor/flag-operations/{id}/recover` `{"destroy": true}` | Only after 13b answered 409. Not as a reflex: first confirm that the operation's VMID, generation and creation-nonce digest are those of this run's worker (13a) and that an audit intent can be written. The backend removes only a VM that it can prove is the operation's own. |
+
+What an answer to 13b **or** 13c means, and what to do next:
+
+| Answer | Meaning | Then |
+| --- | --- | --- |
+| **200, `removed: false`** | The guest command was proven finished and the operation no longer blocks. Nothing was removed: the VM, the deployment and the round are still there. (From 13c too: the proof succeeded just then, so no teardown was done.) | **Send `POST /api/deploy/$S/down` again** (step 12), then check the four facts of §3.1. |
+| **200, `removed: true`** | The operation's own VM is gone and the records were re-read as closed. (From 13b too: the VM had already been removed, for example by an earlier attempt.) | Check the four facts of §3.1 all the same. |
+| **503 `recovery_not_finished`** with `remaining` | The VM is gone but something is still open. | Send the same request again until 200, then check §3.1. |
+| **409 `not_released`** after 13b | No proof that the command finished. | Go to 13c, with its check first. |
+| **409** after 13c (`not_the_operations_vm`, `removal_not_confirmed`, `no_proof`) | Nothing was removed. | Stop. Use the manual procedure of pre-condition 9. |
 
 Record for step 13: the audit rows in `auth.db` table `flag_audit` (the `intent` row is written before the
 action), the operation id, the proof of release, and the four facts of §3.1. In no branch is a 200 alone the
@@ -132,7 +146,11 @@ exact read-back, the controlled failure and the teardown of only this run's reso
 - any ownership, pool, protected-VMID, isolation or capacity evidence is missing;
 - the guest identity, stdin, or the exact read-back cannot be shown; the round is not `planted`; a write or
   read fails; or the state is `unknown`;
-- the flag, the key or the exact location appears in a record, an event, a ZIP or an API answer that can be reached;
+- the flag value or the key appears anywhere it must not be: a record, a journal, an event, an API answer, an
+  export ZIP (the instructor's included);
+- the exact location can be obtained **without authorisation** (by a student session or without a session:
+  plan, IaC, records, export or a stored ZIP), or turns up in free-text records, journals, events or API
+  errors. The placement in the instructor's own plan view or export ZIP is permitted and is not a reason to stop;
 - a void marker or an audit intent cannot be written;
 - an unresolved operation has neither "process exited and no marker found" nor "its own VM is gone" as positive proof;
 - the reset changed the `round_id`;
