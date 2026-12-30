@@ -145,9 +145,10 @@ async def deployment_events(websocket: WebSocket, scenario_id: str,
     Access is the same as for the REST routes here: the source-address rule (applied to
     WebSockets by ``app.net_guard.WebSocketGuard``) and an instructor session. The session
     is checked when the socket opens, before the replay, before every event, and at a fixed
-    interval while idle. A logout marks the socket revoked, cancels its sender (also in the
-    middle of a send) and waits until the sender has ended before it answers. After a logout,
-    or once the session expires, the socket is closed and gets nothing more.
+    interval while idle. A logout marks the socket revoked, which shuts its gate to the
+    transport at once, then cancels its sender and aborts the connection before it answers.
+    A session that ends with no logout (deleted or expired) is caught by the next check; the
+    one frame that had already passed its check may still go out (see docs/artex-round2-fixes.md).
     """
     session = user.get("session")  # absent only when a test replaced the role check
     try:
@@ -162,6 +163,24 @@ async def deployment_events(websocket: WebSocket, scenario_id: str,
 
     def live() -> bool:
         return not events.is_revoked(queue) and (session is None or instructor_session(session) is not None)
+
+    # The gate to the transport. Every frame this socket sends passes here last. Once the socket
+    # is revoked nothing more is handed over, whatever the sender is doing: a send that was
+    # already waiting, or one that cannot be cancelled, ends here with an error instead.
+    hand_over = websocket._send  # Starlette keeps the ASGI send callable here
+
+    async def gated(message: dict) -> None:
+        if events.is_revoked(queue) and message.get("type") == "websocket.send":
+            raise RuntimeError("the session of this socket was revoked")
+        await hand_over(message)
+
+    websocket._send = gated
+
+    def abort() -> None:
+        """Close the connection hard when the server exposes its transport (uvicorn does)."""
+        transport = getattr(getattr(hand_over, "__self__", None), "transport", None)
+        if transport is not None and hasattr(transport, "abort"):
+            transport.abort()
 
     async def send() -> None:
         # The session is checked before the replay (it may have ended since the handshake), before
@@ -181,7 +200,7 @@ async def deployment_events(websocket: WebSocket, scenario_id: str,
 
     try:
         async with anyio.create_task_group() as tasks:
-            events.on_revoke(queue, tasks.cancel_scope.cancel)
+            events.on_revoke(queue, tasks.cancel_scope.cancel, abort)
 
             async def sender() -> None:
                 try:

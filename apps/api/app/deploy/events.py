@@ -149,9 +149,11 @@ def run(scenario_id: str, action: str, backend: str) -> Iterator[Callable[[dict[
 REVOKED: dict[str, Any] = {"type": "session_revoked"}
 # How often an idle socket checks that its session still stands (a session can expire with no event).
 SESSION_CHECK_SECONDS = 15.0
-# How long a revoke waits for a socket to confirm it has stopped. The socket is cut off from new
-# events and its sender is cancelled BEFORE this wait, so the wait is only for the confirmation.
-REVOKE_CONFIRM_SECONDS = 30.0
+# How long a revoke waits for a socket to confirm that its sender has ended. Nothing depends on the
+# answer: before the wait starts the socket is marked revoked (its gate to the transport refuses
+# every further frame), it is off the subscriber list, its sender is cancelled and its transport
+# is aborted. The wait only lets an orderly close finish first.
+REVOKE_CONFIRM_SECONDS = 2.0
 
 
 class _Socket:
@@ -161,6 +163,7 @@ class _Socket:
         self.loop, self.session = loop, session
         self.revoked = False                 # set first by a revoke: every later send is refused
         self.cancel: Callable[[], None] | None = None   # stops the sender, also in the middle of a send
+        self.abort: Callable[[], None] | None = None    # closes the connection hard, with no graceful send
         self.stopped = threading.Event()     # set by the socket once its sender has ended
 
 
@@ -182,11 +185,14 @@ def subscribe(scenario_id: str, session: str | None = None) -> tuple[asyncio.Que
     return queue, sorted(replay, key=lambda event: event["seq"])
 
 
-def on_revoke(queue: asyncio.Queue, cancel: Callable[[], None]) -> None:
-    """Give the socket's way to stop its sender. ``cancel`` is called on the socket's own event loop."""
+def on_revoke(queue: asyncio.Queue, cancel: Callable[[], None], abort: Callable[[], None] | None = None) -> None:
+    """Give the socket's ways to stop: ``cancel`` its sender and ``abort`` its transport.
+
+    Both are called on the socket's own event loop.
+    """
     record = _sockets.get(id(queue))
     if record is not None:
-        record.cancel = cancel
+        record.cancel, record.abort = cancel, abort
 
 
 def is_revoked(queue: asyncio.Queue) -> bool:
@@ -204,12 +210,13 @@ def stopped(queue: asyncio.Queue) -> None:
 def revoke_session(session: str) -> int:
     """End every socket opened with this session. When this returns, none of them sends anything more.
 
-    Order, for each socket: (1) it is marked revoked and taken off the subscriber list, so no
-    later send is allowed and no new event reaches it; (2) its sender is cancelled on its own
-    event loop, which also interrupts a send that is in flight; (3) this call waits for the
-    socket to confirm that its sender has ended. There is no path on which the call returns
-    and a send then completes: a send can only complete on the socket's loop before the
-    cancel runs there, and the confirmation comes after the cancel.
+    Order, for each socket: (1) it is marked revoked and taken off the subscriber list. From
+    that instant the socket's gate to the transport refuses every frame, so a sender that
+    cannot be cancelled still cannot hand anything over; (2) on the socket's own event loop
+    its sender is cancelled and its transport is aborted (closed hard, no graceful send);
+    (3) this call waits a short time for the sender to confirm it has ended, and returns
+    either way. The result does not depend on that confirmation: step 1 already made a
+    later delivery impossible.
 
     Called when a session ends (logout). A socket also checks its session before the replay,
     before each event and while idle, which covers a session that expires with no logout.
@@ -231,6 +238,8 @@ def revoke_session(session: str) -> int:
         def stop(queue: asyncio.Queue = queue, record: _Socket = record) -> None:
             if record.cancel is not None:
                 record.cancel()
+            if record.abort is not None:
+                record.abort()
             queue.put_nowait(REVOKED)   # wakes a sender that has not registered a cancel yet
         try:
             record.loop.call_soon_threadsafe(stop)

@@ -718,6 +718,42 @@ class AccessTests(TraceFixture):
                     socket.receive_json()
                 self.assertEqual(closed.exception.code, 1008)
 
+    def test_a_send_that_cannot_be_cancelled_still_delivers_nothing_after_a_logout(self):
+        """Second Round 2 review P1: the held send is shielded from cancellation and outlives the revoke wait.
+
+        The logout must still answer promptly, and when the held send finally goes on, the
+        socket's gate to the transport must refuse the frame: the client never sees run_started.
+        """
+        import anyio
+        from starlette.websockets import WebSocket, WebSocketDisconnect
+        from app.deploy import events
+
+        headers = self.login("teach", "teach-pass")
+        token = headers["Authorization"].split()[1]
+        real_send, held, released = WebSocket.send_json, threading.Event(), threading.Event()
+
+        async def uncancellable_send(socket, data, mode="text"):
+            if isinstance(data, dict) and data.get("type") == "run_started":
+                held.set()
+                with anyio.CancelScope(shield=True):          # a cancel cannot reach this wait
+                    while not released.is_set():
+                        await anyio.sleep(0.02)
+            await real_send(socket, data, mode)               # only now is the frame handed over
+
+        with patch.object(WebSocket, "send_json", uncancellable_send), patch.object(events, "REVOKE_CONFIRM_SECONDS", 0.3):
+            with self.client.websocket_connect("/api/deploy/s1/events", subprotocols=["cr-session", token]) as socket:
+                self.assertEqual(socket.receive_json()["type"], "replay")
+                self._publish()
+                self.assertTrue(held.wait(5))
+                began = time.monotonic()
+                self.assertEqual(self.client.post("/api/auth/logout", headers=headers).status_code, 200)
+                self.assertLess(time.monotonic() - began, 2.0)     # no long wait that ends in 200
+                self.assertEqual(events._subscribers, {})           # the subscription is gone already
+                released.set()                                      # the held send goes on AFTER the logout answered
+                with self.assertRaises(WebSocketDisconnect) as closed:
+                    socket.receive_json()                           # the close; run_started was refused at the gate
+                self.assertEqual(closed.exception.code, 1008)
+
     def test_a_revoke_cuts_the_socket_off_before_it_waits(self):
         """A revoked socket is off the subscriber list at once: an event published during the revoke never reaches it."""
         from starlette.websockets import WebSocketDisconnect

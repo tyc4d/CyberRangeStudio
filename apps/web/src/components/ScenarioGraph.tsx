@@ -45,6 +45,22 @@ export function planStatus(h: HostX): { cls: "ok" | "sub" | "no" | "unknown"; ti
   return { cls: "unknown", title: t("tp.st.unknown") };
 }
 
+/** How a host's deployed version, entry point and ports were arrived at, and whether it can be deployed at all.
+ *  The desktop card, the phone row and the detail panel all show these same marks. */
+function BasisMarks({ h }: { h: HostX }) {
+  const moved = (h.services ?? []).map((s) => ({ s, sx: s as { stated_port?: number; port_basis?: string } }))
+    .filter(({ sx }) => sx.port_basis === "substitute_default" && typeof sx.stated_port === "number");
+  return (
+    <>
+      {h.substitute_origin === "machine" && <AutoTag />}
+      {(h as Versioned).version_basis && <><BasisTag of={h as Versioned} />{(h as Versioned).deployed_version && <span className="mono muted" style={{ fontSize: 12 }}>{(h as Versioned).deployed_version}</span>}</>}
+      {h.exposure_basis === "inferred_entry_point" && <span className="tag sub" title={t("tp.entry.hint")}>{t("tp.entry")}</span>}
+      {moved.map(({ s: svc, sx }, i) => <span key={i} className="tag sub">{t("tp.portMoved", { stated: sx.stated_port, port: svc.port })}</span>)}
+      {h.deployable === false && <span className="tag" style={{ color: "var(--err-ink)" }} title={t("tp.notDeployable.hint")}>{t("tp.notDeployable")}</span>}
+    </>
+  );
+}
+
 interface ZoneData { net?: EnvNetwork; w: number; h: number; zoneKey: string; collapsed: boolean; count: number; tones: Tone[]; inside: { allowed: number; blocked: number }; onToggle: (key: string) => void }
 function ZoneNode({ data }: NodeProps<ZoneData>) {
   const n = data.net;
@@ -318,6 +334,8 @@ function HostDetail({ plan, host, state, extra, onClose }: { plan: PlanX; host: 
         <dt>{t("sg.d.runtime")}</dt><dd data-testid="sg-detail-runtime">{t(runtimeKey(host))}</dd>
         <dt>{t("sg.d.component")}</dt><dd className="mono">{host.image_hint ?? host.guest?.image_ref ?? "—"}</dd>
         <dt>{t("sg.d.plan")}</dt><dd>{st.title}{host.substitute_for ? ` ${t("tp.sub", { orig: host.substitute_for })}` : ""}</dd>
+        <dt>{t("sg.d.basis")}</dt><dd data-testid="sg-detail-basis" className="sg-marks"><BasisMarks h={host} />{!host.substitute_origin && !(host as Versioned).version_basis && host.exposure_basis !== "inferred_entry_point" && host.deployable !== false
+          && !(host.services ?? []).some((x) => (x as { port_basis?: string }).port_basis === "substitute_default") && <span className="muted">{t("sg.d.none")}</span>}</dd>
         <dt>{t("sg.d.segments")}</dt><dd>{host.networks?.length ? joinList(host.networks.map((id) => segName.get(id) ?? id)) : "—"}</dd>
         <dt>{t("sg.d.services")}</dt><dd>{host.services?.length ? joinList(host.services.map((s) => `${s.name} ${s.protocol ?? "tcp"}/${s.port}`)) : "—"}</dd>
         <dt>{t("sg.d.in")}</dt><dd>{inbound.length ? joinList(inbound.map((c) => line(c, c.from_host))) : t("sg.d.none")}</dd>
@@ -369,6 +387,7 @@ function PhoneOutline({ plan, allowRules, hostState, edgeState, selected, onSele
                   <span className="sg-outline-host">
                     {h.role || h.id} <span className="tag" data-testid="sg-runtime">{t(runtimeKey(h))}</span>
                     {(h as HostX).substitute_for && <> <span className="tag sub" data-testid="host-substitute">{t("tp.sub", { orig: (h as HostX).substitute_for })}</span></>}
+                    {" "}<BasisMarks h={h as HostX} />
                     {more.length > 0 && <span className="muted" style={{ display: "block", fontSize: 13 }}>{t("sg.alsoOn", { names: joinList(more.map((n) => nets.find((x) => x.id === n)?.segment ?? n)) })}</span>}
                   </span>
                   {state && <span data-testid="sg-host-state" style={{ color: TONE_COLOR[state.tone], flex: "none" }}>{state.label}</span>}
@@ -447,7 +466,7 @@ export function ScenarioGraph({ plan, planKey, allowRules, drawOnce = false, hos
       <div className="legend" data-testid="sg-legend">
         {!phone && (plan.connections?.length ?? 0) > 0 && <span><span className="line" style={{ borderTopColor: ROUTE }} />{t("sg.lg.allowed")}</span>}
         {!phone && (plan.verify_blocked?.length ?? 0) > 0 && <span><span className="line" style={{ borderTop: `2px dashed ${BARRIER}` }} />{t("sg.lg.blocked")}</span>}
-        {multiNet && <span data-testid="multi-network-note">{!phone && <span className="line" style={{ borderTop: `1px dashed ${EDGE}` }} />}{t("sg.lg.member")}</span>}
+        {multiNet && !phone && <span data-testid="multi-network-note"><span className="line" style={{ borderTop: `1px dashed ${EDGE}` }} />{t("sg.lg.member")}</span>}
         {!phone && tones.map((x) => { const [tone, label] = x.split("|"); return <span key={x}><i className="sg-dot" style={{ background: TONE_COLOR[tone as Tone] }} aria-hidden />{label}</span>; })}
         {stateLegend && !phone && <span>{stateLegend}</span>}
         {!phone && (

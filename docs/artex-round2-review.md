@@ -169,3 +169,131 @@ with tempfile.TemporaryDirectory(prefix='artex-r1d-') as d:
     raise SystemExit(subprocess.call(cmd,cwd='apps/web',env=env,timeout=540))
 PY
 ```
+
+## 複審 b1c0024
+
+範圍：`9724a5a..b1c0024`（`636702c` backend、`b1c0024` web），對照 `docs/artex-round2-fixes.md`。仍只讀取原始碼；本節只附加到本 review。沒有真 Docker／Proxmox，也沒有 agent。
+
+**結論：fix first。** Report 的 run 拓樸與路徑檢查綁定、手機可點性、Deploy 規則數、收合計數、狀態更新保留視角都已修好；但 WebSocket 仍在「無法取消的發送超過 30 秒」和「session 直接失效時已有發送在途」兩條路徑外送事件。手機列也漏掉桌面卡上的來源／版本依據。
+
+### P1 — WebSocket 撤銷後仍有可外送的路徑
+
+**30 秒確認等待的結果被忽略。** `apps/api/app/deploy/events.py:152-164,204-241` 在撤銷時標記 revoked、排除訂閱並取消 sender，然後 `record.stopped.wait(REVOKE_CONFIRM_SECONDS)`；無論 `wait` 回傳真或假都返回成功。若傳輸中的 `send_json` 不接受取消，`apps/api/app/routers/deploy.py:166-180` 已進入的發送會繼續。使用原本的 **30 秒** 值，TestClient 內以 `anyio.CancelScope(shield=True)` 模擬不可取消的發送：登出回 **HTTP 200，30.02 秒，session 已失效**；再解除阻塞，socket **收到 `run_started`**。可取消的 `asyncio.sleep` 情形如新增測試所驗證，會及時取消；本反例驗證的是被忽略的 timeout 分支。登出成功前須確定該發送已結束，或確定底層 socket 已關閉且不能再送；等待到期不得當作已確認。
+
+**非 logout 的 session 失效也有在途競態。** `apps/api/app/routers/deploy.py:163-180` 只在 `send_json` 前查 `instructor_session`；直接 `store_auth.delete_session(token)` 不呼叫 `events.revoke_session`（`apps/api/app/routers/auth.py:63-67` 只有 logout 呼叫）。將 `run_started` 暫停在 `send_json`，刪 session 回 `True`、查詢已不存在，再放開發送，socket 收到 `run_started`。這重開了 Round 1 的「刪除／到期後不得送事件」邊界；閒置 15 秒重查和下一筆事件前重查無法攔住已在途的發送。需要讓所有 session 失效途徑終止既有發送，並測這個精確時序。
+
+### P2 — 手機資訊與報告變更提示
+
+1. **手機主機列遺失桌面卡的重要依據，點開細節也看不到。** 桌面 `apps/web/src/components/ScenarioGraph.tsx:104-127` 顯示版本依據 `BasisTag`、實際版本、推定入口、原埠移動、不能部署、機器產生標記及替代依據提示；手機 `PhoneOutline` 的主機列（`ScenarioGraph.tsx:364-375`）只列角色、VM/container、替代原品、另一網段與狀態，`HostDetail`（`ScenarioGraph.tsx:303-327`）也未補版本依據、埠移動等資訊。Equifax 桌面 Topology 的 portal 卡明示「Assumed version」，390px 列和細節沒有。另 `apps/api/app/validator/runner.py:109-123` 的 Report 快照主機白名單沒收 `version_basis`、`deployed_version`、`exposure_basis`，因此 Report 桌面卡也無法顯示當次 run 的這些依據。這些是產品誠實度資訊；手機版與 Report 快照應各保留一處可讀的同義標記／欄位，尤其假設版本與替代埠，不必把桌面所有 tag 原樣複製。
+
+2. **只改網段邊界時，Report 圖不提示「今日 plan 已不同」。** `apps/web/src/pages/ReportPage.tsx:194-199,229-234` 的 `topologyKey` 比主機與路徑，沒有比較 `networks[].segment` 或 `networks[].internal`。瀏覽器把今日 plan 的 `scenario-internal` 改名並改成非隔離，圖正確保留 run 的舊網段，卻沒有 `result-graph-changed` 提示（**0**）。應把網段 ID、名稱、隔離狀態及 gateway allow count 納入差異判斷。圖本身沒有混用今日 plan，這是提示缺口。
+
+### P3 — 尚可減的重複與名稱
+
+- `apps/web/src/components/ScenarioGraph.tsx:450` 的手機圖例仍說「同一主機只畫一次」；手機沒有圖，`ScenarioGraph.tsx:372` 的「同時屬於／Also on」已直接列出另一網段。手機隱藏該圖例文字，保留每台主機的隸屬欄位。中英兩版同一處刪。
+- `apps/web/src/pages/ReportPage.tsx:231-234` 與 `apps/web/src/i18n/en.ts:1665`、`zh-TW.ts:1664` 仍稱「驗證結果圖／Validation result graph」，390px 實際是主機及路徑列。用兩種版面都成立的標題，例如「驗證結果概覽」，合併手機與桌面命名。
+- `apps/web/src/pages/ReportPage.tsx:235-245,253-268` 的主機細節只留下可開 Trace 的檢查名，表格保留狀態和觀察；這個少量重複可接受，因為是依主機找同一筆檢查的入口。Topology 的核准路徑表、Deploy 摺疊技術表、Flow 的 dependency/time order 圖例仍有各自必要資訊，不建議刪。
+
+### 上輪逐項核對
+
+| 上輪項目 | 結果 |
+|---|---|
+| P1 socket 登出後零外送 | **未結案**：一般可取消的發送已修；30 秒等待超時與直接刪除 session 的在途發送仍漏出。 |
+| P1 Report run 拓樸與路徑綁定 | **主體結案**：`apps/api/app/validator/runner.py:109-123,1179-1185` 存 run 快照；`apps/web/src/pages/ReportPage.tsx:206-234` 僅畫快照。把今日 plan 的 portal 換成新 VM replacement 並多加連線，Report 仍只畫舊 portal，變更提示出現；分別改錯 check 的來源、目標、埠、協定，`tcp/8080 · Pass` 均退為無結果的 `tcp/8080`；舊報告沒有快照時不畫圖。網段變更提示缺口見 P2。 |
+| P2 手機圖太小、觸控失敗 | **可點性結案**：390px 沒有 ReactFlow canvas，改為 48px 的網段摘要與主機列；三頁各有 3 主機、2 網段、2 allowed 路徑、1 blocked 路徑，能開細節。桌面與手機資訊等值尚有 P2 缺口。 |
+| P2 Deploy allow 數顯示 0 | **結案**：假 Equifax plan 的 Topology、Deploy、Report 都顯示 **2 allow rules**；`DeployPage.tsx:258,315-320` 有傳數量。 |
+| P2 收合漏路徑、重疊 | **結案（本情境）**：全收合後盒內 1 allowed、0 blocked，跨盒 1 allowed、1 blocked，合計回到 2 allowed、1 blocked；`ScenarioGraph.tsx:195-211,246-298` 也保留第二網段隸屬線並分軌。 |
+| P2 狀態變更重設視角 | **結案**：等縮放動畫穩定後，以假部署事件改狀態，前後 viewport 都是 `translate(-209.818px, -45.4316px) scale(1.26059)`；`ScenarioGraph.tsx:419-431` 只更新節點／線。開關細節會 fit，仍屬布局改變時的預期操作。 |
+| P2 同數量新 plan 沿用舊圖 | **結案**：`PlacementPanel.tsx:75-78,139` 的 key 用主機、網段、路徑內容，不再只用數量。 |
+| 6 項冗贅清理 | **已處理**：Report 重複 line-colour 說明、手機微縮卡、主機細節重複檢查資料、Deploy 描述、全部收合時「選主機」、無用 class/CSS 都已移除或合併。手機另有上述 2 處新剩餘文案。 |
+
+### 系統仍可運作：命令與數量
+
+與本檔上半部「執行命令與結果」的三段完整 wrapper **逐字同一命令**，在 `b1c0024` 重新執行：
+
+- `env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONDONTWRITEBYTECODE=1 python - <<'PY' ... pytest.main(['-q','-rs','-p','no:cacheprovider', '--deselect=…LocalComposeIntegrationTests…', '--deselect=…HostIsolationIntegrationTests…']) ... PY`：**1475 passed、8 skipped、2 deselected、163 subtests passed、2 warnings，128.32s**。8 skip 為 7 真 Docker、1 PVE；無真實後端操作。
+- 同 wrapper 跑 `pytest.main(['-q','-rs','-p','no:cacheprovider','tests/acceptance'])`：**10 passed、2 warnings，11.73s**（與全量重疊）。
+- `python3 -B - <<'PY' ... subprocess.call(['node_modules/.bin/playwright','test','e2e/auth.spec.ts','e2e/inventory-panel.spec.ts','e2e/mobile-rwd.spec.ts','e2e/motion.spec.ts','e2e/qa-fixes.spec.ts','--grep-invert','版本依據與平台閘道','--reporter=list','--output='+str(root/'output')], cwd='apps/web', env=env) ... PY`：**37 passed、7 skipped、0 failed，46.9s**；`/deploy` 390px 觸控檢查已通過。Vite 的開發 WebSocket proxy 曾輸出 `ECONNRESET`（測試換頁時），測試不失敗。
+- `cd apps/web` 後以本檔原 wrapper 執行 `npm run typecheck`、`npm run i18n:check`、`node_modules/.bin/vite build --outDir <temp>/dist`：**3/3 exit 0**；i18n **1815** 鍵、**47** 檔、**0** 硬編碼文案，3 個既有未引用 hint 鍵；Vite **2185** modules、**2.26s**，main JS **900.44 kB**，仍有 chunk size warning。
+- 假環境在 `127.0.0.1` 開 **Topology／Deploy／Report／Flow × zh-TW/en × 1440/390 = 16 視圖**：16/16 開啟、0 JS 例外、0 全頁水平溢出；1440px 3 plan 圖各 3 主機、2 網段、7 條含結構線的邊、0 主機卡重疊，390px 沒有 canvas，主機／路徑數與原 plan 一致；主機細節可開關，手機網段可收合，Flow 2 卡可精簡。Equifax 假 probe 仍是 env/behavior PASS、full_chain PARTIAL，沒有由圖邊推定整鏈 PASS。
+- `git diff --check 9724a5a..b1c0024` 通過；`git diff --name-only 9724a5a..b1c0024` 無 package/lock/vendor 變更。指定 ARTEX commit `5f949de9` 的 32-token 靜態片段比對：本輪 apps/packages 新增 **7,078** 個不同視窗，ARTEX **3,044** 檔／其中 **2,862** 個原始碼或設定檔，**0 命中**。這只能檢查字面片段。
+
+### 後續順序
+
+先修 P1 兩種 socket 在途外送，再重測包含取消無效與直接刪 session 的時序。Round 3 開始時補手機假設版本／替代埠／推定來源的可讀欄位、Report 網段變更提示，並刪手機無圖的多網段圖例與改中性標題；接著依原 brief 做 step provenance、前提／交接與等待原因。
+
+<details>
+<summary>P1 反例的精確命令（僅 TestClient、暫存資料；兩次皆重現）</summary>
+
+登出後 30 秒 timeout 的探針：
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONPATH=apps/api:packages/contracts PYTHONDONTWRITEBYTECODE=1 CR_ADMIN_PASS=temporary python -B - <<'PY'
+import asyncio, os, tempfile, threading, time, anyio
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocket, WebSocketDisconnect
+with tempfile.TemporaryDirectory(prefix='artex-r2b-gate-') as d:
+ os.environ.update(CR_DATA_DIR=d,HOME=d)
+ from app.main import app
+ from app import store_auth
+ from app.deploy import events
+ u=store_auth.create_user('teach','pass','instructor')
+ token=store_auth.create_session(u['id'])['token']
+ c=TestClient(app)
+ entered=threading.Event(); release=threading.Event(); original=WebSocket.send_json
+ async def held_send(self,data,mode='text'):
+  if data.get('type')=='run_started':
+   entered.set()
+   with anyio.CancelScope(shield=True):
+    await asyncio.to_thread(release.wait)
+    return await original(self,data,mode)
+  return await original(self,data,mode)
+ with patch.object(WebSocket,'send_json',held_send):
+  with c.websocket_connect('/api/deploy/s1/events',headers={'Authorization':'Bearer '+token}) as ws:
+   print('initial',ws.receive_json()['type'],flush=True)
+   with events.run('s1','up','local-docker') as done: done({'ok':True,'state':'running'})
+   assert entered.wait(3)
+   t=time.monotonic();out=c.post('/api/auth/logout',headers={'Authorization':'Bearer '+token})
+   print('logout',out.status_code,'elapsed',round(time.monotonic()-t,2),'session',store_auth.get_session_user(token),flush=True)
+   release.set()
+   try: print('after logout',ws.receive_json()['type'],flush=True)
+   except WebSocketDisconnect as e: print('closed',e.code,flush=True)
+PY
+```
+
+直接刪除 session 後的在途探針：
+
+```bash
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONPATH=apps/api:packages/contracts PYTHONDONTWRITEBYTECODE=1 CR_ADMIN_PASS=temporary python -B - <<'PY'
+import asyncio,os,tempfile,threading
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocket,WebSocketDisconnect
+with tempfile.TemporaryDirectory(prefix='artex-r2b-delete-') as d:
+ os.environ.update(CR_DATA_DIR=d,HOME=d)
+ from app.main import app
+ from app import store_auth
+ from app.deploy import events
+ u=store_auth.create_user('teach','pass','instructor')
+ token=store_auth.create_session(u['id'])['token']
+ c=TestClient(app)
+ entered=threading.Event(); release=threading.Event(); original=WebSocket.send_json
+ async def held_send(self,data,mode='text'):
+  if data.get('type')=='run_started':
+   entered.set()
+   await asyncio.to_thread(release.wait)
+  return await original(self,data,mode)
+ with patch.object(WebSocket,'send_json',held_send):
+  with c.websocket_connect('/api/deploy/s1/events',headers={'Authorization':'Bearer '+token}) as ws:
+   print('initial',ws.receive_json()['type'])
+   with events.run('s1','up','local-docker') as done: done({'ok':True,'state':'running'})
+   assert entered.wait(3)
+   print('delete session',store_auth.delete_session(token),'live',store_auth.get_session_user(token))
+   release.set()
+   try: print('after deletion',ws.receive_json()['type'])
+   except WebSocketDisconnect as e: print('closed',e.code)
+PY
+```
+
+</details>

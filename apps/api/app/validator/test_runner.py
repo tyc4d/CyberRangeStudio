@@ -250,6 +250,12 @@ class ValidationRunnerTests(unittest.TestCase):
             [{"from_host": "attacker", "to_host": "db", "port": 5432, "protocol": "tcp",
               "reason": "attacker must not connect directly to the database"}]))
         self.assertNotIn("approval", topology)
+        # How a version or an entry point was arrived at is part of the record (assumed is not stated).
+        plan = copy.deepcopy(IR["environment_plan"])
+        plan["hosts"][1].update(version_basis="assumed", deployed_version="2.3.31", exposure_basis="inferred_entry_point")
+        kept = runner._topology_snapshot(plan)["hosts"][1]
+        self.assertEqual((kept["version_basis"], kept["deployed_version"], kept["exposure_basis"]),
+                         ("assumed", "2.3.31", "inferred_entry_point"))
         # Every path check names its own endpoints, port and protocol: enough to find its line without an index.
         by_id = {check["id"]: check for check in report["checks"]}
         for check_id, path in (("connectivity-1", topology["connections"][0]), ("segmentation-1", topology["verify_blocked"][0])):

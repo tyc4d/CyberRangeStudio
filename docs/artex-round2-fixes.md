@@ -26,3 +26,29 @@ Redundancy items of the review:
 
 Verification: see the report to the Lead for this commit's numbers. The Playwright specs were run with the
 review's wrapper (temporary ports, temporary data directory, fixed fake LLM; no Docker and no Proxmox).
+
+---
+
+# Second review (on b1c0024) — fixes
+
+| Item | Fix | Test |
+|---|---|---|
+| P1 — a send that cannot be cancelled outlived the 30 s wait, and the logout then answered 200 while `run_started` still arrived | Every frame a socket sends passes one gate at the hand-over to the transport. A revoke marks the socket revoked first, and from that instant the gate refuses every frame, whatever the sender is doing. Then the socket is unsubscribed, its sender is cancelled and its transport is aborted (closed hard; uvicorn exposes it, the in-process test client has none). The logout waits at most 2 s for an orderly close and answers either way; the result does not depend on that wait. | `test_a_send_that_cannot_be_cancelled_still_delivers_nothing_after_a_logout` (the held send is shielded from cancellation and is released only after the logout answered: the client gets 1008, never the event) |
+| P2 — phone rows had no version or entry basis | The same marks as on the desktop card (assumed or substituted version with the deployed version, inferred entry point, moved port, cannot deploy, automatic fill) are on the phone row and in the detail panel ("Basis and limits"). | browser check |
+| P2 — the report's recorded range had no basis fields | `topology.hosts` keeps `version_basis`, `deployed_version` and `exposure_basis`; the Report graph shows them for the run. | `test_report_records_the_topology_its_checks_ran_on` |
+| P2 — a segment-only change raised no "plan changed" note | Segment id, name, isolation and the allow-rule count are part of the comparison. | browser cases `same` (no note) and `netOnly` (note) |
+| P3 | The phone legend no longer repeats "a host is drawn once"; the row says "Also on". The card is titled "Validation result overview", which fits a graph and a list. | browser check |
+
+## Accepted limit: a session that ends with no logout
+
+A logout calls the revoke above, so nothing is sent after it. A session can also end with no logout: it
+expires, or it is deleted directly in the store. No code path is told about that. The socket finds out at its
+next check: before the replay, before each event, and every 15 s while idle
+(`events.SESSION_CHECK_SECONDS`). So:
+
+- An idle socket is closed at most 15 s after its session ended.
+- One frame that had already passed its check when the session ended may still be sent. A frame carries
+  deployment stage names, states and result codes only. It carries no source quote, command output, evidence
+  or flag placement.
+
+Every route that ends a session deliberately must call `events.revoke_session`. Today that is the logout route.

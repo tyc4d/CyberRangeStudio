@@ -107,7 +107,9 @@ def _module9_chain_passes(scenario_id: str, ir: dict[str, Any]) -> tuple[bool, s
 
 
 _HOST_FIELDS = ("id", "role", "runtime", "component_mode", "image_hint", "networks", "services",
-                "substitute_for", "substitute_basis", "substitute_origin", "deployable")
+                "substitute_for", "substitute_basis", "substitute_origin", "deployable",
+                # How the deployed version and the entry point were arrived at: stated, assumed, substituted.
+                "version_basis", "deployed_version", "exposure_basis")
 _PATH_FIELDS = ("from_host", "to_host", "port", "protocol", "reason")
 
 

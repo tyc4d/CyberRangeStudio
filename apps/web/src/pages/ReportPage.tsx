@@ -192,7 +192,9 @@ const STEP_STATE: [keyof NonNullable<ValidationReport["fidelity"]>, Tone, MsgKey
   ["not_reproduced", "err", "rp.g.failed"], ["reproduced", "ok", "rp.g.reproduced"], ["partial", "warn", "rp.g.partial"], ["not_tested", "muted", "rp.g.nottested"],
 ];
 /** What makes two plans the same range for a reader of a graph: hosts with their components and segments, and paths. */
-const topologyKey = (p?: { hosts?: any[]; connections?: any[]; verify_blocked?: any[] } | null) => JSON.stringify([
+const topologyKey = (p?: { hosts?: any[]; networks?: any[]; connections?: any[]; verify_blocked?: any[] } | null, allowRules = 0) => JSON.stringify([
+  // Segments are part of the range: a renamed segment, or one that is no longer isolated, is a different plan.
+  (p?.networks ?? []).map((n) => [n.id, n.segment ?? "", n.internal !== false]).sort(), allowRules,
   (p?.hosts ?? []).map((h) => [h.id, h.role ?? "", h.image_hint ?? "", h.runtime ?? "", h.substitute_for ?? "", [...(h.networks ?? [])].sort()]).sort(),
   (p?.connections ?? []).map((c) => [c.from_host, c.to_host, c.port ?? 0, c.protocol ?? "tcp"]).sort(),
   (p?.verify_blocked ?? []).map((c) => [c.from_host, c.to_host, c.port ?? 0, c.protocol ?? "tcp"]).sort(),
@@ -226,7 +228,8 @@ function ResultGraph({ ir, report, actionName, onTrace }: { ir: ScenarioIR; repo
     // An older report: it did not record the range it ran on, so its results cannot be placed on a graph.
     return report.steps || report.criteria_version ? <Notice kind="info"><span data-testid="result-graph-none">{t("rp.g.none")}</span></Notice> : null;
   }
-  const changed = topologyKey(plan) !== topologyKey(ir.environment_plan as PlanX | undefined);
+  const today = ir.environment_plan as PlanX | undefined;
+  const changed = topologyKey(plan, topology?.allow_rules ?? 0) !== topologyKey(today, (today?.access_rules ?? []).filter((r) => r.action === "allow").length);
   return (
     <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }} data-testid="result-graph">
       <h2 style={{ margin: 0 }}>{t("rp.g.title")}</h2>
