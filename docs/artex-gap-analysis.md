@@ -95,3 +95,45 @@ the plan the same way, and each page adds its own state on top, in words and in 
 - `validation-report.schema.json` gets optional fields only. `poc-validation` stays frozen. Trace types are in
   `packages/contracts/src/types.ts`.
 - What changed after the Codex review, the tests, and the verification record: `docs/artex-round1-fixes.md`.
+
+---
+
+## Round 3 — done (step provenance and waiting)
+
+One read-only module, `apps/api/app/poc/provenance.py`, restates facts that the existing rules already
+produced. It adds no rule and changes no verdict. The trace (`GET /api/poc/{id}/trace`, instructor only)
+now carries, for each step:
+
+| Field | Content | Source |
+|---|---|---|
+| `why` | basis in the report, quotes found and missing, `depends_on` (dependency relations with their reason, carried state and whether a quote supports them), `after` (order only) | scenario relations |
+| `preconditions` | required earlier steps, hand-overs, deployed target, registered verifier, ownership — each `met` or `unmet` | plan `required_predecessors`, chain hand-overs, run record |
+| `received` | what each step it depends on handed over; recorded or not, verified or not | chain `transfers` of the current job |
+| `facts` | three separate values: `inferred` (the claim), `deployed`, `tested` | scenario, deployment record, run record |
+| `waiting` | `done`, `waiting`, `blocked`, `failed`, `not_runnable`, `not_planned`, with blockers as keys | chain status + the runner's `blocked_by` |
+
+`chain.why` lists which chain rule does not hold: steps not passed, dependencies with no quote, hand-overs
+not recorded or not verified, order.
+
+Rules kept:
+
+- A temporal relation appears in `after` only. It is never a precondition and never a blocker (test).
+- "Deployed" from the deployment record reads "the record says running (not inspected here)". Only a run's
+  ownership check reads "checked at the run".
+- A passed step with an unverified hand-over stays passed; the hand-over is listed as what the CHAIN lacks.
+
+Where it shows:
+
+| Page | Change |
+|---|---|
+| PoC — plan table | new column "Standing": state and what stops the step |
+| PoC — chain | "Why the chain did not pass" (one box); each row shows the standing in place of the bare "needs" list |
+| PoC — trace dialog | three facts on top; "Why this step exists" (with the quotes, once); "Preconditions and standing" |
+| Report — last level | the steps that did not pass, grouped by the recorded reason |
+| Deploy | "Conditions for a start", each met or not, above the existing notices |
+
+Removed: the "Needs" row and the separate "Source" section of the dialog (both are now part of the two
+new sections), `tr.needs`.
+
+Not done in Round 3: the analysis (ingest) flow has no new waiting display; its existing stage list is
+unchanged.

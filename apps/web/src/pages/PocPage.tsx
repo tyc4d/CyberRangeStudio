@@ -8,7 +8,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   ChainValidation, ExecutionResult, ExportManifest, PocCandidate, PocCheckStatus,
-  PocEvidenceKind, ScenarioIR, ScenarioTrace, StepSnapshot, StepTrace, TraceEvidenceItem, TracePoc, ValidationItem, ValidationPlan,
+  ChainWhy, PocEvidenceKind, ScenarioIR, ScenarioTrace, StepSnapshot, StepTrace, TraceEvidenceItem, TracePoc, ValidationItem, ValidationPlan,
 } from "@contracts";
 import { joinList, t, type MsgKey } from "../i18n";
 import { api, ApiError } from "../lib/api";
@@ -16,6 +16,7 @@ import { useAction, useLoad } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
 import { ApiNotice, Busy, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGate } from "../components/ui";
 import { sameTarget, SubstituteLimit, TargetLine, TargetTag, TraceButton, TraceDialog, TraceQuotes, TraceSection } from "../components/Trace";
+import { Preconditions, ThreeFacts, WaitingLine, WhyStep } from "../components/Waiting";
 
 /* ---------- small shared bits ---------- */
 
@@ -112,7 +113,7 @@ function PlanTable({ plan, actionName, steps, onTrace, selected, onToggle, onAll
         <thead><tr>
           <th style={{ width: 36 }}><span className="sr-only">{t("poc.exec.selectCol")}</span></th>
           <th>{t("poc.col.action")}</th><th>{t("poc.col.strategy")}</th><th>{t("poc.col.cve")}</th>
-          <th>{t("poc.col.target")}</th><th><span className="sr-only">{t("tr.open")}</span></th>
+          <th>{t("poc.col.target")}</th><th>{t("wt.col")}</th><th><span className="sr-only">{t("tr.open")}</span></th>
         </tr></thead>
         <tbody>
           {plan.items.map((it) => {
@@ -129,6 +130,8 @@ function PlanTable({ plan, actionName, steps, onTrace, selected, onToggle, onAll
                 </td>
                 <td className="mono" data-label={t("poc.col.cve")}>{it.cve ?? "—"}</td>
                 <td data-label={t("poc.col.target")}><PlannedTarget step={steps.get(it.action_id)} item={it} /></td>
+                {/* Where the step stands now and what stops it: the missing precondition or evidence, by name. */}
+                <td data-label={t("wt.col")} style={{ fontSize: 14 }}>{steps.get(it.action_id) ? <WaitingLine waiting={steps.get(it.action_id)!.waiting} name={(id) => actionName.get(id) ?? id} status={statusLabel} /> : "—"}</td>
                 <td>{steps.has(it.action_id) && <TraceButton name={name} onClick={() => onTrace(it.action_id)} />}</td>
               </tr>
             );
@@ -297,8 +300,23 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
     && sameTarget(rec.target, step.planned.target) && (rec.service?.id ?? null) === (step.planned.service?.id ?? null);
   // What the run was aimed at is "tested" only when the payload got there.
   const runLabel: MsgKey = run?.tested ? "tr.runTarget.tested" : run?.ownership === "verified" ? "tr.runTarget.owned" : "tr.runTarget.aimed";
+  const name = (id: string) => actionName.get(id) ?? id;
   return (
     <>
+      {/* Three kinds of fact, never one word: what the report claims, what is deployed, what was tested. */}
+      <ThreeFacts facts={step.facts} />
+
+      <TraceSection title={t("wt.h.why")} note={rec ? (run?.scenario_changed ? t("tr.quote.atRun") : undefined) : run ? t("tr.quote.currentOnly") : undefined}>
+        <WhyStep why={step.why} name={name} />
+        {/* Quotes of the run when it recorded them; else today's, and labelled as today's. Never today's quote under an old run. */}
+        <div style={{ marginTop: 8 }}><TraceQuotes quotes={rec ? rec.quotes : step.planned.quotes} /></div>
+      </TraceSection>
+
+      <TraceSection title={t("wt.h.needs")}>
+        <WaitingLine waiting={step.waiting} name={name} status={statusLabel} />
+        <div style={{ marginTop: 6 }}><Preconditions items={step.preconditions} name={name} status={statusLabel} /></div>
+      </TraceSection>
+
       <TraceSection title={t("tr.h.plan")}>
         <dl className="kv">
           <dt>{t("tr.host")}</dt>
@@ -309,7 +327,6 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
           <dt>{t("tr.method")}</dt>
           <dd>{step.strategy ? t(STRATEGY[step.strategy]) : "—"}{step.technique ? <span className="mono muted"> {step.technique}</span> : null}
             {step.not_executable_reason && <div className="muted" style={{ fontSize: 14 }}>{step.not_executable_reason}</div>}</dd>
-          {step.required_predecessors.length > 0 && <><dt>{t("tr.needs")}</dt><dd>{joinList(step.required_predecessors.map((id) => actionName.get(id) ?? id))}</dd></>}
         </dl>
         {/* The plan's own limit and chooser, unless the run below says exactly the same. */}
         {!same && <SubstituteLimit target={step.planned.target} />}
@@ -340,11 +357,6 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
               {run.started_at && <div className="muted" style={{ fontSize: 13 }}>{fmtTime(run.started_at)} – {fmtTime(run.ended_at)}</div>}
             </div>
           )}
-      </TraceSection>
-
-      {/* Quotes of the run when it recorded them; else today's, and labelled as today's. Never today's quote under an old run. */}
-      <TraceSection title={t("tr.h.source")} note={rec ? (run?.scenario_changed ? t("tr.quote.atRun") : undefined) : run ? t("tr.quote.currentOnly") : undefined}>
-        <TraceQuotes quotes={rec ? rec.quotes : step.planned.quotes} />
       </TraceSection>
 
       {run && (run.evidence?.length ?? 0) > 0 && (
@@ -384,13 +396,34 @@ function sameChain(chain: ChainValidation, trace: ScenarioTrace): boolean {
   return key(chain) === key(trace.chain) && chain.per_action.length === steps.size && chain.per_action.every((p) => steps.get(p.action_id) === p.status);
 }
 
-function ChainRows({ ir, chain, plan, actionName, steps, onTrace }: {
-  ir: ScenarioIR; chain: ScenarioTrace["chain"]; plan: ValidationPlan | null; actionName: Map<string, string>;
+/** Why the chain did not pass, in the terms of the rules that decide it: which steps, which dependency, which hand-over. */
+function ChainReasons({ why, name }: { why: ChainWhy; name: (id: string) => string }) {
+  const pair = (p: { from_action: string; to_action: string }) => `${name(p.from_action)} → ${name(p.to_action)}`;
+  const lines: string[] = [];
+  if (why.steps_not_passed.length) lines.push(t("wt.c.steps", { steps: joinList(why.steps_not_passed.map(name)) }));
+  if (why.dependencies === 0) lines.push(t("wt.c.noDeps"));
+  if (why.uncited_dependencies.length) lines.push(t("wt.c.uncited", { pairs: joinList(why.uncited_dependencies.map(pair)) }));
+  // A dependency with no hand-over record that is also uncited is already explained by the line above.
+  const uncited = new Set(why.uncited_dependencies.map(pair));
+  const missing = why.handovers_not_recorded.map(pair).filter((p) => !uncited.has(p));
+  if (missing.length) lines.push(t("wt.c.noHandover", { pairs: joinList(missing) }));
+  if (why.handovers_unverified.length) lines.push(t("wt.c.unverified", { pairs: joinList(why.handovers_unverified.map(pair)) }));
+  if (!why.order_ok && !why.steps_not_passed.length) lines.push(t("wt.c.order"));
+  if (!lines.length) return null;
+  return (
+    <div data-testid="chain-reasons">
+      <Notice kind="warn" title={t("wt.c.title")}><ul className="wt-reasons">{lines.map((x, i) => <li key={i}>{x}</li>)}</ul></Notice>
+    </div>
+  );
+}
+
+function ChainRows({ ir, chain, actionName, steps, onTrace }: {
+  ir: ScenarioIR; chain: ScenarioTrace["chain"]; actionName: Map<string, string>;
   steps: Map<string, StepTrace>; onTrace: (id: string) => void;
 }) {
-  const needs = new Map((plan?.items ?? []).map((it) => [it.action_id, it.required_predecessors]));
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      {!(chain.passes && chain.objective_reached) && <ChainReasons why={chain.why} name={(id) => actionName.get(id) ?? id} />}
       <h3 style={{ margin: 0 }}>{t("poc.chain.perAction")}</h3>
       {ir.actions.map((a) => {
         const step = steps.get(a.id);
@@ -398,7 +431,6 @@ function ChainRows({ ir, chain, plan, actionName, steps, onTrace }: {
         const run = step.poc?.state === "run" ? step.poc : undefined;
         // The host of the run when the payload got there; else the planned host, said to be the plan.
         const tested = run?.tested && run.recorded?.host_ref ? run.recorded : undefined;
-        const pre = (needs.get(a.id) ?? []).map((id) => actionName.get(id) ?? id);
         return (
           <div key={a.id} className="card" style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 14px" }} data-testid="chain-row">
             <div style={{ flex: 1, minWidth: 0 }}>
@@ -408,7 +440,7 @@ function ChainRows({ ir, chain, plan, actionName, steps, onTrace }: {
                 {tested ? <> · {t("tr.ranOn", { host: tested.host_ref })} <TargetTag target={tested.target} /></>
                   : step.planned.host_ref ? <> · {t("tr.plannedOn", { host: step.planned.host_ref })} <TargetTag target={step.planned.target} /></> : null}
               </div>
-              {pre.length > 0 && <div className="muted" style={{ fontSize: 14 }}>{t("tr.needs")}: {joinList(pre)}</div>}
+              <div style={{ fontSize: 14 }}><WaitingLine waiting={step.waiting} name={(id) => actionName.get(id) ?? id} status={statusLabel} /></div>
             </div>
             <PocPill status={step.status} />
             <TraceButton name={a.name} onClick={() => onTrace(a.id)} />
@@ -818,7 +850,7 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
             {chainResp && !chain && !chainAct.busy && !traceAct.busy && (
               <Notice kind="warn" action={<button className="small" onClick={() => chainAct.run()}>{t("tr.ev.reload")}</button>}><span data-testid="chain-mismatch">{t("tr.chain.mismatch")}</span></Notice>
             )}
-            {shownChain && <ChainRows ir={ir} chain={shownChain} plan={plan} actionName={actionName} steps={steps} onTrace={setTraceOpen} />}
+            {shownChain && <ChainRows ir={ir} chain={shownChain} actionName={actionName} steps={steps} onTrace={setTraceOpen} />}
           </Section>
 
           <Section n="4" title={t("poc.s.fidelity")}>

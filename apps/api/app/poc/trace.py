@@ -13,8 +13,9 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app import store
+from app.poc import provenance
 from app.poc.chain.evidence import (
-    _PROOF_KINDS, artifact_bytes, evidence_is_bound, execution_log, registered_verifier,
+    _PROOF_KINDS, artifact_bytes, current_deployment_id, evidence_is_bound, execution_log, registered_verifier,
     scenario_digest,
 )
 from app.poc.chain.validation import _select_runs, latest_execute_job, validate_chain
@@ -178,10 +179,14 @@ def _poc(sel: _Selection, action_id: str) -> dict[str, Any] | None:
 
 def build_trace(scenario_id: str) -> dict[str, Any]:
     """One entry per scenario action. Raises KeyError for an unknown scenario. Writes nothing."""
+    from app.poc import service
+
     ir = _load(scenario_id)
     sel = _Selection(scenario_id, ir)
     items = {str(i.get("action_id")): i for i in sel.plan.get("items", []) if isinstance(i, dict)}
     roles = {str(h.get("id")): h.get("role") for h in ir.get("hosts") or [] if isinstance(h, dict)}
+    # Whether a deployment of this scenario is recorded as running (audit records; nothing is inspected).
+    deployment_recorded = current_deployment_id(scenario_id) is not None
     steps = []
     for action in ir.get("actions") or []:
         if not isinstance(action, dict) or not action.get("id"):
@@ -207,6 +212,16 @@ def build_trace(scenario_id: str) -> dict[str, Any]:
             step["technique"] = str(technique)
         if item.get("not_executable_reason"):
             step["not_executable_reason"] = str(item["not_executable_reason"])
+        # Provenance and waiting (Round 3): why the step exists, what it needs, what it was handed,
+        # and what stops it. Restated from the scenario, the plan and this job's verdicts.
+        handed = provenance.received(ir, action_id, sel.chain)
+        fact = provenance.facts(action, step["planned"], step["poc"], deployment_recorded)
+        exploit = service._is_exploitation(action)
+        conditions = provenance.preconditions(
+            step, sel.statuses, handed, fact,
+            (service._proof_for_service(service._service_by_id(ir, item.get("service_ref"))) is not None) if exploit else None)
+        step.update(why=provenance.why(ir, action, step["planned"]["quotes"]), received=handed, facts=fact,
+                    preconditions=conditions, waiting=provenance.waiting(step, sel.statuses, conditions, fact))
         steps.append(step)
     out: dict[str, Any] = {"scenario_id": scenario_id,
                            "generated_at": datetime.now(timezone.utc).isoformat(), "steps": steps}
@@ -217,6 +232,8 @@ def build_trace(scenario_id: str) -> dict[str, Any]:
     # The chain verdict of this same read. A page shows a chain header and rows from here, so
     # they can never come from another batch than the steps above.
     out["chain"] = {key: sel.chain.get(key) for key in ("passes", "objective_reached", "order_ok", "transfers")}
+    out["chain"]["why"] = provenance.chain_why(ir, sel.chain)
+    out["deployment_recorded"] = deployment_recorded
     return out
 
 

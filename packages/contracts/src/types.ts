@@ -570,6 +570,34 @@ export interface StepTrace {
   status: PocCheckStatus;
   /** null: the current job holds nothing for this step. */
   poc: TracePoc | null;
+  /** Why the step is in the scenario. `depends_on` are declared dependencies; `after` is order only, never a precondition. */
+  why: {
+    epistemic_status?: EpistemicStatus; source?: Source; description?: string;
+    quotes_found: number; quotes_missing: number;
+    depends_on: { action_id: string; relation_id?: string | null; cited: boolean; epistemic_status?: EpistemicStatus | null; rationale?: string; carried?: string }[];
+    after: string[];
+  };
+  /** What each step this one depends on handed over, as the chain judged it for the current job. */
+  received: { from_action: string; carried: string | null; recorded: boolean; verified: boolean; has_evidence?: boolean }[];
+  /** Three kinds of fact, never merged: claimed from the report, deployed, tested. */
+  facts: { inferred: string; deployed: "plan_excludes" | "no_plan_host" | "verified_at_run" | "recorded_running" | "no_deployment"; tested: "not_run" | "ambiguous" | "unverifiable" | "tested" | "not_delivered" };
+  preconditions: TracePrecondition[];
+  /** Where the step stands and what stops it. */
+  waiting: { state: "done" | "waiting" | "blocked" | "failed" | "not_runnable" | "not_planned"; blockers: TraceBlocker[] };
+}
+export interface TracePrecondition {
+  kind: "predecessor" | "handover" | "target" | "verifier" | "ownership";
+  state: "met" | "unmet";
+  action_id?: string; status?: PocCheckStatus; carried?: string | null; recorded?: boolean; detail?: string;
+}
+export interface TraceBlocker { key: string; action_id?: string; status?: PocCheckStatus; carried?: string | null }
+export interface ChainWhy {
+  steps_not_passed: string[];
+  dependencies: number;
+  uncited_dependencies: { from_action: string; to_action: string }[];
+  handovers_not_recorded: { from_action: string; to_action: string }[];
+  handovers_unverified: { from_action: string; to_action: string; carried?: string }[];
+  order_ok: boolean;
 }
 export interface ScenarioTrace {
   scenario_id: string;
@@ -577,7 +605,9 @@ export interface ScenarioTrace {
   scenario_version?: number | string;
   job?: { id: string; state: string };
   /** The chain verdict of this same read: header and rows of a chain view come from here, with the steps. */
-  chain: Pick<ChainValidation, "passes" | "objective_reached" | "order_ok" | "transfers">;
+  chain: Pick<ChainValidation, "passes" | "objective_reached" | "order_ok" | "transfers"> & { why: ChainWhy };
+  /** A deployment of this scenario is recorded as running (from the deployment record; nothing is inspected). */
+  deployment_recorded: boolean;
   steps: StepTrace[];
 }
 export interface TraceEvidenceContent {

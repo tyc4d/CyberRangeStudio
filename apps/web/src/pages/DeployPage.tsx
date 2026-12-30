@@ -10,6 +10,7 @@ import { ApiNotice, Busy, DataView, Empty, fmtTime, NextStep, Notice, PageHead, 
 import { DeployProgress } from "./DeployProgress";
 import { FlagRoundsCard } from "../components/FlagState";
 import { PlacementPanel } from "./PlacementPanel";
+import { Checklist } from "../components/Waiting";
 import { getLocale, live, t, type MsgKey } from "../i18n";
 import type { EnvConnection, EnvHost, EnvNetwork } from "@contracts";
 
@@ -268,6 +269,18 @@ function Body({ ir }: { ir: ScenarioIR }) {
         <button className="danger" disabled={busy || !!downBlock} title={downBlock} onClick={() => { if (window.confirm(t("dp.confirmDown"))) void down.run(); }}>{t("dp.act.down")}</button>
       </PageHead>
 
+      {/* What a start needs, each met or not. An unmet one is explained, with its next step, in the notice below it. */}
+      {state !== "running" && (
+        <div className="card" data-testid="deploy-conditions" style={{ padding: "10px 14px" }}>
+          <div className="muted" style={{ fontSize: 13, marginBottom: 4 }}>{t("dp.cond.title")}</div>
+          <Checklist items={[
+            { label: t("dp.cond.plan"), state: ir.environment_plan ? "met" : "unmet" },
+            { label: t("dp.cond.approved"), state: approved ? "met" : "unmet" },
+            { label: t("dp.cond.files"), state: iac.loading ? "pending" : iacMissing || iacBlocked || !!iac.error ? "unmet" : "met" },
+            ...(isProxmox ? [{ label: t("dp.cond.runtime"), state: (preflight.loading && !pf ? "pending" : pveUnavailable || preflight.error ? "unmet" : "met") as "met" | "unmet" | "pending" }] : []),
+          ]} />
+        </div>
+      )}
       {staleApprovalState && (!staleApprovalRejected || stale409Recovered) && (
         <Notice kind="warn" title={preventiveStaleCopy} action={<Link to="/topology"><button className="primary small">{t("dp.n.toTopology")}</button></Link>}>
           {approvalMessage(authoritativeApproval) ?? t("dp.approval.stalePreventiveBody")}

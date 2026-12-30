@@ -335,6 +335,15 @@ function Body({ ir }: { ir: ScenarioIR }) {
   const count = (cs: ValidationCheck[], s: CheckStatus) => cs.filter((c) => c.status === s).length;
   const f = report?.fidelity;
   const legacy = isLegacyReport(report);
+  // Step roll-ups that did not pass, grouped by the reason the validator recorded.
+  const stepReasons = useMemo(() => {
+    const groups = new Map<string, string[]>();
+    (report?.checks ?? []).forEach((c) => {
+      if (c.kind !== "action" || c.status === "PASS" || !c.result_key || !RESULT_KEYS.includes(c.result_key) || !c.action_ref) return;
+      groups.set(c.result_key, [...(groups.get(c.result_key) ?? []), actionName.get(c.action_ref) ?? c.action_ref]);
+    });
+    return [...groups];
+  }, [report, actionName]);
   const segFailed = (report?.checks ?? []).filter((c) => c.category === "segmentation" && c.status === "FAIL").length;
   // The substitutes are the report's own list. Say so when today's plan differs in ANY host, product or original,
   // also when the report listed none.
@@ -404,6 +413,12 @@ function Body({ ir }: { ir: ScenarioIR }) {
                     {basis.length === 0 ? t("rp.noLevelChecks") : t("rp.counts", { p: count(basis, "PASS"), pa: count(basis, "PARTIAL"), f: count(basis, "FAIL"), n: count(basis, "NOT_TESTED") })}
                   </div>
                   {chain && report.full_chain_capped && <div className="status-PARTIAL" data-testid="chain-capped">{t("rp.chain.capped")}</div>}
+                  {/* What the steps that did not pass are missing, counted by reason, so the gap can be found. */}
+                  {chain && stepReasons.length > 0 && (
+                    <ul className="wt-reasons" data-testid="step-reasons">
+                      {stepReasons.map(([key, names]) => <li key={key}>{t(`rp.why.${key}` as MsgKey, { n: names.length })} <span className="muted">{joinList(names)}</span></li>)}
+                    </ul>
+                  )}
                   {chain && report.chain_validation?.checked && report.chain_validation.passes && (
                     <div className="muted">{t("rp.chain.checkedAt", { time: fmtTime(report.chain_validation.checked_at) })}</div>
                   )}

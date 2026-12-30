@@ -430,6 +430,98 @@ class TraceTests(TraceFixture):
             trace.read_evidence("unknown", "a1", 0, poc["run_id"], "0" * 64)
 
 
+class ProvenanceTests(TraceFixture):
+    """Round 3: why a step exists, what it needs, what it was handed, and what stops it."""
+
+    def steps(self):
+        built = trace.build_trace("s1")
+        return {step["action_id"]: step for step in built["steps"]}, built["chain"]
+
+    def test_a_step_says_why_it_exists_and_keeps_order_apart_from_dependency(self):
+        # a2 depends on a1 (cited, carries a credential). A second relation only says a2 came before a1 in the report.
+        self.ir["relations"].append({"id": "t1", "kind": "temporal", "from_action": "a2", "to_action": "a1"})
+        steps, _ = self.steps()
+        self.assertEqual(steps["a2"]["why"]["depends_on"], [{"action_id": "a1", "relation_id": None, "cited": True,
+                                                              "epistemic_status": None, "carried": "cred"}])
+        self.assertEqual((steps["a1"]["why"]["after"], steps["a1"]["why"]["depends_on"]), (["a2"], []))
+        # Time order is never a precondition: a1 waits on nothing but its own run.
+        self.assertFalse([c for c in steps["a1"]["preconditions"] if c["kind"] in ("predecessor", "handover")])
+        self.assertEqual(steps["a1"]["waiting"], {"state": "waiting", "blockers": [{"key": "not_run_yet"}]})
+        self.assertEqual((steps["a1"]["why"]["quotes_found"], steps["a1"]["why"]["quotes_missing"]), (1, 1))
+
+    def test_a_waiting_step_names_the_step_it_waits_for(self):
+        steps, chain = self.steps()
+        self.assertEqual(steps["a2"]["waiting"], {"state": "waiting", "blockers": [
+            {"key": "predecessor", "action_id": "a1", "status": "NOT_TESTED"}]})
+        self.assertEqual(steps["a2"]["facts"], {"inferred": "unknown", "deployed": "recorded_running", "tested": "not_run"})
+        self.assertEqual(chain["why"]["steps_not_passed"], ["a1", "a2"])
+
+    def test_inferred_deployed_and_tested_stay_three_facts(self):
+        self.ir["actions"][0]["epistemic_status"] = "inferred"
+        self.records.clear()                                   # no deployment is recorded
+        steps, _ = self.steps()
+        self.assertEqual(steps["a1"]["facts"], {"inferred": "inferred", "deployed": "no_deployment", "tested": "not_run"})
+        self.assertEqual(steps["a1"]["waiting"]["blockers"], [{"key": "no_deployment"}])
+        self.records.append({"id": 7, "action": "up", "state": "running", "details": {"backend": "proxmox"}})
+        self.run_in(self.job())
+        steps, _ = self.steps()
+        # Deployed is now what the run's ownership guard saw; tested is that the payload got there. Still "inferred".
+        self.assertEqual(steps["a1"]["facts"], {"inferred": "inferred", "deployed": "verified_at_run", "tested": "tested"})
+
+    def test_a_blocked_step_says_which_predecessor_did_not_pass(self):
+        self.run_in(self.job(), "a2")                          # a2 ran alone; a1 never ran in this job
+        steps, _ = self.steps()
+        self.assertEqual(steps["a2"]["waiting"], {"state": "blocked", "blockers": [
+            {"key": "predecessor", "action_id": "a1", "status": "NOT_TESTED"}]})
+        self.assertEqual([c["state"] for c in steps["a2"]["preconditions"] if c["kind"] == "predecessor"], ["unmet"])
+
+    def test_a_passed_step_with_an_unverified_hand_over_still_shows_what_the_chain_lacks(self):
+        job = self.job()
+        self.run_in(job)
+        self.run_in(job, "a2")
+        steps, chain = self.steps()
+        self.assertEqual((steps["a2"]["status"], chain["passes"]), ("PASS", False))
+        # What a1 handed to a2: a credential was expected; no receipt verifies it.
+        self.assertEqual(steps["a2"]["received"], [{"from_action": "a1", "carried": "cred", "recorded": True,
+                                                    "verified": False, "has_evidence": False}])
+        self.assertEqual(steps["a2"]["waiting"], {"state": "done", "blockers": [
+            {"key": "handover", "action_id": "a1", "carried": "cred"}]})
+        self.assertEqual(chain["why"]["handovers_unverified"], [{"from_action": "a1", "to_action": "a2", "carried": "cred"}])
+        self.assertEqual((chain["why"]["steps_not_passed"], chain["why"]["dependencies"]), ([], 1))
+
+    def test_a_verified_hand_over_is_what_makes_the_chain_pass(self):
+        job = self.job()
+        first, second = self.run_in(job), self.run_in(job, "a2")
+        self.state_pair(first, second)
+        steps, chain = self.steps()
+        self.assertTrue(chain["passes"])
+        self.assertEqual((steps["a2"]["received"][0]["verified"], steps["a2"]["received"][0]["has_evidence"]), (True, True))
+        self.assertEqual(steps["a2"]["waiting"], {"state": "done", "blockers": []})
+        self.assertEqual(chain["why"], {"steps_not_passed": [], "dependencies": 1, "uncited_dependencies": [],
+                                        "handovers_not_recorded": [], "handovers_unverified": [], "order_ok": True})
+
+    def test_an_uncited_dependency_is_named_as_the_reason(self):
+        self.ir["relations"][0]["evidence_refs"] = []          # the dependency cites no quote
+        job = self.job()
+        self.run_in(job)
+        self.run_in(job, "a2")
+        steps, chain = self.steps()
+        self.assertEqual(chain["why"]["uncited_dependencies"], [{"from_action": "a1", "to_action": "a2"}])
+        self.assertEqual(chain["why"]["handovers_not_recorded"], [{"from_action": "a1", "to_action": "a2"}])
+        self.assertEqual(steps["a2"]["received"][0], {"from_action": "a1", "carried": "cred", "recorded": False,
+                                                      "verified": False, "has_evidence": False})
+        self.assertFalse(chain["passes"])
+
+    def test_failed_and_not_runnable_steps_say_so(self):
+        self.run_in(self.job(), status="FAIL")
+        self.plan["items"][1].update(strategy="not_executable", not_executable_reason="no image")
+        steps, _ = self.steps()
+        self.assertEqual(steps["a1"]["waiting"], {"state": "failed", "blockers": [{"key": "no_effect"}]})
+        self.assertEqual(steps["a2"]["waiting"], {"state": "not_runnable", "blockers": [{"key": "not_executable"}]})
+        self.plan["items"][1].update(strategy="config_check")
+        self.assertEqual(self.steps()[0]["a2"]["waiting"]["blockers"], [{"key": "validation_only"}])
+
+
 class ReadOnlyTests(TraceFixture):
     def snapshot_db(self):
         poc_store.init()
@@ -445,7 +537,8 @@ class ReadOnlyTests(TraceFixture):
         runs = [self.run_in(self.job()), self.run_in(JOB_A, "a2")]
         built = trace.build_trace("s1")
         chain = self.validate(runs)
-        self.assertEqual(built["chain"], {key: chain[key] for key in ("passes", "objective_reached", "order_ok", "transfers")})
+        self.assertEqual({key: built["chain"][key] for key in ("passes", "objective_reached", "order_ok", "transfers")},
+                         {key: chain[key] for key in ("passes", "objective_reached", "order_ok", "transfers")})
         self.assertEqual([step["status"] for step in built["steps"]], [p["status"] for p in chain["per_action"]])
         self.assertEqual(built["job"]["id"], JOB_A)
 
