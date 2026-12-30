@@ -135,5 +135,7 @@ Where it shows:
 Removed: the "Needs" row and the separate "Source" section of the dialog (both are now part of the two
 new sections), `tr.needs`.
 
-Not done in Round 3: the analysis (ingest) flow has no new waiting display; its existing stage list is
-unchanged.
+After the Round 3 review (see `docs/artex-round3-fixes.md`): `facts.deployed` has the value
+`scenario_record_only` in place of `recorded_running`; `waiting.state` has `not_run`; `chain.why` is the
+rule-by-rule record of the chain decision itself; analysis and validation record the stages they reach
+(`app/progress.py`) and both pages show them.

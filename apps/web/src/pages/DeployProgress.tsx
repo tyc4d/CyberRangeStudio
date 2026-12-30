@@ -21,7 +21,7 @@ function Mark({ s, live }: { s: StageView; live: boolean }) {
 }
 
 /** The stages of one deployment run, exactly as the server reported them. No percentage: the server does not know one. */
-export function DeployProgress({ run, connected, elapsed }: { run: RunView; connected: boolean; elapsed?: number }) {
+export function DeployProgress({ run, connected, elapsed, details = {} }: { run: RunView; connected: boolean; elapsed?: number; details?: Record<string, string> }) {
   const title: MsgKey = run.active ? (run.action === "up" ? "dp.busyUp" : "dp.run.resetting")
     : run.action === "up" ? "dp.run.lastUp" : "dp.run.lastReset";
   const result: MsgKey | null = run.active ? null : run.alreadyRunning ? "dp.run.already" : run.planned ? "dp.run.planned" : run.ok ? "dp.run.ok" : "dp.run.failed";
@@ -41,8 +41,8 @@ export function DeployProgress({ run, connected, elapsed }: { run: RunView; conn
             <span className="deploy-steps__mark" aria-hidden><Mark s={s} live={connected} /></span>
             <span className="deploy-steps__name">{LABEL[s.id] ? t(LABEL[s.id]) : s.id}</span>
             <span className="deploy-steps__state">{t(STATE[s.state])}{s.seconds !== undefined && s.seconds > 0 && ` · ${t("dp.stage.seconds", { n: s.seconds })}`}</span>
-            {s.state === "failed" && s.detail && (
-              <details className="tech-details"><summary>{t("notice.techDetails")}</summary><div className="mono muted" style={{ overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>{s.detail}</div></details>
+            {s.state === "failed" && details[s.id] && (
+              <details className="tech-details"><summary>{t("notice.techDetails")}</summary><div className="mono muted" style={{ overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>{details[s.id]}</div></details>
             )}
           </li>
         ))}

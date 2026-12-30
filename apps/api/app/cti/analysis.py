@@ -7,6 +7,7 @@ import json
 import re
 from typing import Any
 
+from app import progress
 from app.cti.attack import lookup as lookup_attack_technique
 from app.cti.citations import evidence_record, grade_quote, strip_attack_tags
 from app.cti.missing import calculate_missing_items, is_communication_description
@@ -697,28 +698,34 @@ def analyze_source(
         raise AnalysisError(f"Unsupported analysis method: {method!r}.")
     source_payload = [{"source_ref": unit.id, "locator": unit.locator, "text": unit.text} for unit in units]
     if method == "single_pass":
+        progress.stage("analyze")
         result = _call_json(
             _messages("Analyze the report", source_payload),
             purpose="cti_analysis_single_pass",
         )
     else:
+        progress.stage("extract")
         extracted = _call_json(
             _messages("Extract candidate facts with verbatim quotes and source_ref values", source_payload, extraction=True),
             purpose="cti_analysis_extract",
         )
+        progress.stage("synthesis")
         draft = _call_json(
             _messages("Build a Scenario IR analysis using only the cited extracted facts", source_payload, extracted=extracted),
             purpose="cti_analysis_synthesis",
         )
         if method == "staged_review":
+            progress.stage("review")
             result = _call_json(
                 _messages("Review and correct this draft for unsupported claims, citation accuracy, and relation semantics", source_payload, extracted=extracted, draft=draft, review=True),
                 purpose="cti_analysis_review",
             )
         else:
             result = draft
+    progress.stage("context")
     _merge_target_context(result, source_payload)
     _merge_relations(result, source_payload)
+    progress.stage("build")
     return _build_ir(
         result, input_kind=input_kind, content=content, source_name=source_name,
         units=units, parsed_source=parsed_source, method=method, name=name,

@@ -580,24 +580,37 @@ export interface StepTrace {
   /** What each step this one depends on handed over, as the chain judged it for the current job. */
   received: { from_action: string; carried: string | null; recorded: boolean; verified: boolean; has_evidence?: boolean }[];
   /** Three kinds of fact, never merged: claimed from the report, deployed, tested. */
-  facts: { inferred: string; deployed: "plan_excludes" | "no_plan_host" | "verified_at_run" | "recorded_running" | "no_deployment"; tested: "not_run" | "ambiguous" | "unverifiable" | "tested" | "not_delivered" };
+  facts: { inferred: string; deployed: "plan_excludes" | "no_plan_host" | "verified_at_run" | "scenario_record_only" | "no_deployment"; tested: "not_run" | "ambiguous" | "unverifiable" | "tested" | "not_delivered" };
   preconditions: TracePrecondition[];
   /** Where the step stands and what stops it. */
-  waiting: { state: "done" | "waiting" | "blocked" | "failed" | "not_runnable" | "not_planned"; blockers: TraceBlocker[] };
+  /** `waiting` only while the batch is recorded as pending or running; `not_run` when nothing is in progress. */
+  waiting: { state: "done" | "waiting" | "not_run" | "blocked" | "failed" | "not_runnable" | "not_planned"; blockers: TraceBlocker[] };
 }
 export interface TracePrecondition {
   kind: "predecessor" | "handover" | "target" | "verifier" | "ownership";
-  state: "met" | "unmet";
+  /** `unknown`: no record confirms it and none denies it. */
+  state: "met" | "unmet" | "unknown";
   action_id?: string; status?: PocCheckStatus; carried?: string | null; recorded?: boolean; detail?: string;
 }
-export interface TraceBlocker { key: string; action_id?: string; status?: PocCheckStatus; carried?: string | null }
+export interface TraceBlocker { key: string; action_id?: string; status?: PocCheckStatus; carried?: string | null; job_state?: string }
+type StepPair = { from_action: string; to_action: string };
+/** Each rule of the chain decision with what makes it not hold. The chain passes exactly when all are empty or false. */
 export interface ChainWhy {
-  steps_not_passed: string[];
-  dependencies: number;
-  uncited_dependencies: { from_action: string; to_action: string }[];
-  handovers_not_recorded: { from_action: string; to_action: string }[];
-  handovers_unverified: { from_action: string; to_action: string; carried?: string }[];
-  order_ok: boolean;
+  no_steps: boolean; duplicate_step_ids: boolean; dependencies: number;
+  steps_not_passed: string[]; cyclic_steps: string[]; disconnected_steps: string[];
+  unknown_step_dependencies: StepPair[]; uncited_dependencies: StepPair[]; undeclared_predecessors: StepPair[];
+  /** From the recorded run times only. */
+  out_of_order: StepPair[];
+  no_state_declared: StepPair[];
+  handovers_unverified: (StepPair & { carried?: string })[];
+  /** The reasons account for the verdict. */
+  complete: boolean;
+}
+/** Stages a long request reached (analysis, validation). `not_reached` is never shown as done. */
+export interface FlowRecord {
+  state: "none" | "running" | "done" | "failed";
+  stages: { id: string; state: "done" | "running" | "failed" | "not_reached" }[];
+  failed_stage?: string; error_code?: string; started_at?: string; ended_at?: string;
 }
 export interface ScenarioTrace {
   scenario_id: string;

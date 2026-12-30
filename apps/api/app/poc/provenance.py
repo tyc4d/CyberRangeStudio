@@ -17,19 +17,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.poc.chain.validation import _CARRIED, _CAUSAL_KINDS, _relation_has_causal_support
+from app.poc.chain.validation import _CAUSAL_KINDS, _carried_of as _carried, _relation_has_causal_support
 
 
 def _relations(ir: dict[str, Any], action_id: str, kinds: set[str]) -> list[dict[str, Any]]:
     return [r for r in ir.get("relations") or []
             if isinstance(r, dict) and r.get("kind") in kinds and str(r.get("to_action")) == action_id]
-
-
-def _carried(rel: dict[str, Any]) -> str | None:
-    carried = rel.get("carried") or rel.get("transfer")
-    if isinstance(carried, dict):
-        carried = carried.get("type") or carried.get("kind")
-    return carried if isinstance(carried, str) and carried in _CARRIED else None
 
 
 def why(ir: dict[str, Any], action: dict[str, Any], quotes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -57,41 +50,44 @@ def why(ir: dict[str, Any], action: dict[str, Any], quotes: list[dict[str, Any]]
 
 
 def received(ir: dict[str, Any], action_id: str, chain: dict[str, Any]) -> list[dict[str, Any]]:
-    """What each step this one depends on handed over, as the chain judged it for the current job.
+    """What each dependency of this step handed over, as the chain judged it for the current job.
 
-    A dependency that declares a carried state appears here even when the chain has no
-    hand-over record for it (for example because the relation cites no quote): it is then
-    ``recorded: false``, so a missing hand-over is visible and not merely absent.
+    One entry per dependency relation. A hand-over is matched by the step it comes from, the
+    step it goes to AND the state it carries, so two states between the same two steps (a
+    credential and a token) keep their own verdicts; one never stands in for the other. A
+    dependency with no hand-over record (it cites no quote, or it names no state) is listed
+    as ``recorded: false``.
     """
-    by_pair = {(str(t.get("from_action")), str(t.get("to_action"))): t for t in chain.get("transfers") or []}
+    left = [t for t in chain.get("transfers") or [] if str(t.get("to_action")) == action_id]
     out = []
     for rel in _relations(ir, action_id, _CAUSAL_KINDS):
-        source = str(rel.get("from_action"))
-        transfer = by_pair.get((source, action_id))
-        carried = _carried(rel)
-        if transfer is None and carried is None:
-            # A dependency with no declared state: the chain rules need a hand-over for every
-            # dependency, so this one cannot be verified. Say so.
-            out.append({"from_action": source, "carried": None, "recorded": False, "verified": False})
-        else:
-            out.append({"from_action": source, "carried": (transfer or {}).get("carried") or carried,
-                        "recorded": transfer is not None, "verified": bool((transfer or {}).get("verified")),
-                        "has_evidence": bool((transfer or {}).get("evidence_ref"))})
+        source, carried = str(rel.get("from_action")), _carried(rel)
+        match = next((t for t in left if str(t.get("from_action")) == source and t.get("carried") == carried), None)
+        if match is not None:
+            left.remove(match)          # one record answers one relation
+        out.append({"from_action": source, "carried": carried, "recorded": match is not None,
+                    "verified": bool(match and match.get("verified")),
+                    "has_evidence": bool(match and match.get("evidence_ref"))})
     return out
 
 
 def facts(action: dict[str, Any], planned: dict[str, Any], poc: dict[str, Any] | None,
           deployment_recorded: bool) -> dict[str, Any]:
-    """The three kinds of fact about one step, never merged."""
+    """The three kinds of fact about one step, never merged.
+
+    ``deployed`` has one source per value. Only a run's ownership check saw this step's
+    target. A deployment record is for the scenario: it does not say that this host of
+    today's plan is in it, so it reads ``scenario_record_only`` and confirms nothing.
+    """
     target = (planned.get("target") or {}).get("kind")
     if target == "not_deployed":
         deployed = "plan_excludes"            # the plan leaves this host out
     elif planned.get("host_ref") is None:
         deployed = "no_plan_host"             # the step maps to no single plan host
-    elif (poc or {}).get("ownership") == "verified":
+    elif (poc or {}).get("state") == "run" and (poc or {}).get("ownership") == "verified":
         deployed = "verified_at_run"          # the run's ownership guard saw the running target
     elif deployment_recorded:
-        deployed = "recorded_running"         # a deployment record says running; not inspected here
+        deployed = "scenario_record_only"     # a record for the scenario; this host is not confirmed
     else:
         deployed = "no_deployment"
     if poc is None:
@@ -115,8 +111,9 @@ def preconditions(step: dict[str, Any], statuses: dict[str, str], handed: list[d
     for item in handed:
         out.append({"kind": "handover", "action_id": item["from_action"], "carried": item.get("carried"),
                     "state": "met" if item.get("verified") else "unmet", "recorded": item.get("recorded", False)})
-    out.append({"kind": "target", "state": "met" if fact["deployed"] in {"verified_at_run", "recorded_running"} else "unmet",
-                "detail": fact["deployed"]})
+    # "unknown": a record exists for the scenario, but nothing confirms this host. Not met, not unmet.
+    out.append({"kind": "target", "detail": fact["deployed"],
+                "state": {"verified_at_run": "met", "scenario_record_only": "unknown"}.get(fact["deployed"], "unmet")})
     if has_verifier is not None:
         out.append({"kind": "verifier", "state": "met" if has_verifier else "unmet"})
     if step.get("strategy") == "poc_exec":
@@ -126,9 +123,16 @@ def preconditions(step: dict[str, Any], statuses: dict[str, str], handed: list[d
     return out
 
 
+_ACTIVE_JOB = {"pending", "running"}
+
+
 def waiting(step: dict[str, Any], statuses: dict[str, str], conditions: list[dict[str, Any]],
-            fact: dict[str, Any]) -> dict[str, Any]:
-    """Where the step stands and what stops it. Blockers are keys with parameters, most direct first."""
+            fact: dict[str, Any], job_state: str | None = None) -> dict[str, Any]:
+    """Where the step stands and what stops it. Blockers are keys with parameters, most direct first.
+
+    ``waiting`` is used only while the current batch is recorded as pending or running. With no
+    batch, or a batch that has ended, a step with no run is ``not_run``: nothing is in progress.
+    """
     strategy, poc, status = step.get("strategy"), step.get("poc"), step.get("status")
     unmet_pre = [c for c in conditions if c["kind"] == "predecessor" and c["state"] == "unmet"]
     unmet_hand = [c for c in conditions if c["kind"] == "handover" and c["state"] == "unmet"]
@@ -138,7 +142,8 @@ def waiting(step: dict[str, Any], statuses: dict[str, str], conditions: list[dic
     if strategy is None:
         return {"state": "not_planned", "blockers": [{"key": "no_plan"}]}
     if strategy == "not_executable":
-        return {"state": "not_runnable", "blockers": [{"key": "not_executable"}]}
+        # The plan row already gives the specific reason; a generic sentence would only repeat it.
+        return {"state": "not_runnable", "blockers": [] if step.get("not_executable_reason") else [{"key": "not_executable"}]}
     if strategy != "poc_exec":
         # Checked by the validation run only (a benign check); no PoC run exists for it by design.
         return {"state": "not_runnable", "blockers": [{"key": "validation_only"}]}
@@ -146,7 +151,12 @@ def waiting(step: dict[str, Any], statuses: dict[str, str], conditions: list[dic
         blockers = list(pre)
         if fact["deployed"] in {"no_deployment", "plan_excludes", "no_plan_host"}:
             blockers.append({"key": fact["deployed"]})
-        return {"state": "waiting", "blockers": blockers or [{"key": "not_run_yet"}]}
+        if job_state in _ACTIVE_JOB:
+            return {"state": "waiting", "blockers": blockers or [{"key": "batch_running"}]}
+        if job_state is not None:
+            # The batch ended and this step was never attempted in it.
+            return {"state": "not_run", "blockers": [{"key": "batch_ended", "job_state": job_state}, *blockers]}
+        return {"state": "not_run", "blockers": blockers or [{"key": "not_run_yet"}]}
     if poc.get("state") != "run":
         return {"state": "blocked", "blockers": [{"key": str(poc.get("state"))}]}
     if status == "PASS":
@@ -172,23 +182,19 @@ def waiting(step: dict[str, Any], statuses: dict[str, str], conditions: list[dic
             "blockers": [{"key": "no_effect" if poc.get("tested") else "not_delivered"}]}
 
 
-def chain_why(ir: dict[str, Any], chain: dict[str, Any]) -> dict[str, Any]:
-    """Why the chain does or does not pass, in the terms of the rules that decide it.
+def chain_why(explain: dict[str, Any], chain: dict[str, Any]) -> dict[str, Any]:
+    """Why the chain does not pass: the rule outcomes of the chain decision itself.
 
-    The chain passes only when every step is PASS, the dependencies connect all steps, each
-    dependency cites a quote, the runs are in order, and each dependency has a verified
-    hand-over. This lists which of those does not hold. It adds no rule.
+    ``explain`` is filled by ``validate_chain`` in the same call that produced ``chain``. Nothing
+    is worked out again here, so the reasons cannot disagree with the verdict. ``complete`` says
+    the reasons account for the verdict; a page must not show "no reason" for a chain that failed.
     """
-    relations = [r for r in ir.get("relations") or [] if isinstance(r, dict) and r.get("kind") in _CAUSAL_KINDS]
-    recorded = {(str(t.get("from_action")), str(t.get("to_action"))): t for t in chain.get("transfers") or []}
-    pair = lambda r: {"from_action": str(r.get("from_action")), "to_action": str(r.get("to_action"))}
-    return {
-        "steps_not_passed": [str(p.get("action_id")) for p in chain.get("per_action") or [] if p.get("status") != "PASS"],
-        "dependencies": len(relations),
-        "uncited_dependencies": [pair(r) for r in relations if not _relation_has_causal_support(r, ir.get("evidence") or [])],
-        "handovers_not_recorded": [pair(r) for r in relations
-                                   if (str(r.get("from_action")), str(r.get("to_action"))) not in recorded],
-        "handovers_unverified": [{"from_action": k[0], "to_action": k[1], "carried": t.get("carried")}
-                                 for k, t in recorded.items() if not t.get("verified")],
-        "order_ok": bool(chain.get("order_ok")),
-    }
+    lists = ("steps_not_passed", "unknown_step_dependencies", "uncited_dependencies", "cyclic_steps",
+             "disconnected_steps", "undeclared_predecessors", "out_of_order", "no_state_declared", "handovers_unverified")
+    out = {key: list(explain.get(key) or []) for key in lists}
+    out.update(no_steps=bool(explain.get("no_steps")), duplicate_step_ids=bool(explain.get("duplicate_step_ids")),
+               dependencies=int(explain.get("dependencies") or 0))
+    any_reason = (out["no_steps"] or out["duplicate_step_ids"] or out["dependencies"] == 0
+                  or any(out[key] for key in lists))
+    out["complete"] = bool(chain.get("passes")) != any_reason
+    return out

@@ -4,6 +4,7 @@ import { api, ApiError, extractIr, extractScenarioId } from "../lib/api";
 import { useAction } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
 import { ApiNotice, Busy, Notice, PageHead } from "../components/ui";
+import { FlowStages, useFlowProgress } from "../components/Waiting";
 import { PdfViewer, usePdfSource } from "../components/PdfViewer";
 import { SourceTextViewer, type TextLocateResult, type TextTarget } from "./MissingPage";
 import { live, t, useT } from "../i18n";
@@ -133,8 +134,13 @@ export function ImportPage() {
     return () => { live = false; };
   }, []);
 
+  const [progressId, setProgressId] = useState<string | null>(null);
   const analyze = useAction(async () => {
-    const resp = await api.analyze({ input_kind: kind, content, method, name: name.trim() || undefined, upload_token: uploadToken ?? undefined });
+    // A word made up here, so the stages of THIS analysis can be read while the request runs.
+    // getRandomValues, not randomUUID: the latter does not exist on a plain-http page (a range on a LAN address).
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    setProgressId(id);
+    const resp = await api.analyze({ input_kind: kind, content, method, name: name.trim() || undefined, upload_token: uploadToken ?? undefined, progress_id: id });
     const sid = extractScenarioId(resp);
     if (!sid) throw new ApiError(0, "no scenario id in analyze response", "POST", "/api/ingest/analyze", "error");
     importDraft = null;
@@ -193,6 +199,7 @@ export function ImportPage() {
     }
   }
   const canSubmit = content.trim().length > 0 && !analyze.busy && !(kind === "stix2.1" && stixInvalid);
+  const flow = useFlowProgress(progressId ? () => api.analyzeProgress(progressId) : null, analyze.busy);
 
   if (reviewing) {
     const title = source?.source_name || ir?.name || id || t("imp.current");
@@ -361,13 +368,15 @@ export function ImportPage() {
         {stixProblem && <Notice kind="warn">{stixProblem}</Notice>}
 
         {analyze.busy ? (
-          <Busy label={t("imp.busy")} elapsed={analyze.elapsed} />
+          <div><Busy label={t("imp.busy")} elapsed={analyze.elapsed} />{flow && <div style={{ marginTop: 10 }}><FlowStages record={flow} /></div>}</div>
         ) : (
           <div className="row">
             <button className="primary" disabled={!canSubmit} onClick={() => analyze.run()}>{t("imp.start")}</button>
             {!content.trim() && <span className="muted" style={{ fontSize: 13 }}>{t("imp.needContent")}</span>}
           </div>
         )}
+        {/* An analysis that failed: the stage it stopped at, from the server's record of that request. */}
+        {!analyze.busy && analyze.error && flow?.state === "failed" && <FlowStages record={flow} />}
         {isExpiredAnalysisCredential(analyze.error)
           ? <Notice kind="err" title={t("notice.failed", { what: t("imp.what") })}>
               {t("imp.authExpired")}

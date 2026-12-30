@@ -16,7 +16,7 @@ from app.auth import STAFF_ONLY
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from app import config, store
+from app import config, progress, store
 from app.cti import web_lookup
 from app.cti.answers import AUTOMATIC, MACHINE, WEB, retract_machine_answer, set_field_origin, snapshot
 from app.cti.analysis import AnalysisError, analyze_source
@@ -39,6 +39,8 @@ class AnalyzeRequest(BaseModel):
     name: str | None = None
     # Token from /extract for an uploaded PDF; binds the original file to the new scenario.
     upload_token: str | None = None
+    # A word the caller makes up, to read the stages of this analysis with GET /analyze/progress/{id}.
+    progress_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,64}$")
 
 
 class SupplementRequest(BaseModel):
@@ -63,11 +65,29 @@ class SupplementRequest(BaseModel):
         return self.missing_item_id or self.targets_missing_item
 
 
+_ANALYSIS_STAGES = {"single_pass": ["analyze"], "staged": ["extract", "synthesis"],
+                    "staged_review": ["extract", "synthesis", "review"]}
+
+
+@router.get("/analyze/progress/{progress_id}")
+def analyze_progress(progress_id: str):
+    """The stages an analysis reached, by the id the caller gave it. Fixed words only."""
+    return progress.read(f"analysis:{progress_id}" if progress.valid_key(progress_id) else "")
+
+
 @router.post("/analyze")
 def analyze(request: AnalyzeRequest):
+    key = f"analysis:{request.progress_id}" if request.progress_id else None
+    with progress.track(key, ["parse", *_ANALYSIS_STAGES[request.method], "context", "build", "check", "store"]):
+        return _analyze(request)
+
+
+def _analyze(request: AnalyzeRequest):
+    progress.stage("parse")
     try:
         units, parsed_source = parse_source(request.input_kind, request.content)
     except SourceParseError as exc:
+        progress.fail("source_unreadable")
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     scenario_name = (request.name or "").strip() or "Untitled scenario"
@@ -82,18 +102,24 @@ def analyze(request: AnalyzeRequest):
             name=scenario_name,
         )
     except AnalysisError as exc:
+        progress.fail("analysis_refused")
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
         # Preserve the LLM/budget exception so a caller can retry or diagnose it.
+        progress.fail("model_call_failed")
         raise HTTPException(status_code=502, detail=f"CTI analysis failed: {type(exc).__name__}: {exc}") from exc
 
+    progress.stage("check")
     ir["id"] = store.new_id()
     errors = iter_errors("scenario-ir", ir)
     if errors:
+        progress.fail("result_not_valid")
         raise HTTPException(status_code=502, detail={"message": "Generated Scenario IR failed contract validation.", "errors": errors})
+    progress.stage("store")
     saved = store.create(ir)
     saved_errors = iter_errors("scenario-ir", saved)
     if saved_errors:
+        progress.fail("stored_result_not_valid")
         raise HTTPException(status_code=500, detail={"message": "Stored Scenario IR failed contract validation.", "errors": saved_errors})
     # Keep the original report verbatim so the Import page can show it back for review.
     store.set_source(saved["id"], request.input_kind, request.content, request.name)

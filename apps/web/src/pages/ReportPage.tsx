@@ -12,6 +12,7 @@ import { isLegacyReport } from "../lib/report";
 import { useScenario } from "../lib/scenario";
 import { ApiNotice, Busy, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGate, StatusPill } from "../components/ui";
 import { SubstituteLimit, TargetLine, TargetTag, TraceButton, TraceDialog, TraceQuotes, TraceSection } from "../components/Trace";
+import { FlowStages, useFlowProgress } from "../components/Waiting";
 
 type Level = "env_build" | "behavior_repro" | "full_chain";
 /** `categories`: the checks listed under a level. `basis`: the ones its verdict is really made from, which is what the count shows. */
@@ -299,11 +300,15 @@ function Body({ ir }: { ir: ScenarioIR }) {
   const deployState = typeof deploy.data?.state === "string" ? (deploy.data.state as string) : undefined;
   const notDeployed = deployState !== undefined && deployState !== "running";
   const remote = useLoad(() => api.getReport(ir.id), [ir.id]);
+  const [ran, setRan] = useState(false);   // a run was started from this page: its stage record is worth reading
   const run = useAction(async () => {
+    setRan(true);
     const resp = await api.runValidation(ir.id);
     if (isReport(resp)) remote.setData(resp); else await remote.reload(true);
     void reloadIr();
   });
+
+  const flow = useFlowProgress(ran || run.busy ? () => api.validationProgress(ir.id) : null, run.busy);
 
   // Prefer the validation endpoint; fall back to the report stored in the IR (also real backend data).
   const fromRemote = isReport(remote.data) ? remote.data : null;
@@ -370,7 +375,9 @@ function Body({ ir }: { ir: ScenarioIR }) {
         </Notice>
       )}
 
-      {run.busy && <div className="card"><Busy label={t("rp.busy")} elapsed={run.elapsed} /></div>}
+      {run.busy && <div className="card"><Busy label={t("rp.busy")} elapsed={run.elapsed} />{flow && <div style={{ marginTop: 10 }}><FlowStages record={flow} /></div>}</div>}
+      {/* A run that failed: the stage it stopped at, from the server's record of this run. */}
+      {!run.busy && run.error && flow?.state === "failed" && <div className="card" data-testid="validation-stopped"><FlowStages record={flow} /></div>}
       <ApiNotice error={run.error} what={t("rp.runWhat")} />
       {remote.error && !noReportYet && <ApiNotice error={remote.error} what={t("rp.readWhat")} onRetry={() => remote.reload()} />}
       {remote.error && !noReportYet && report && <div className="muted" style={{ fontSize: 13, marginTop: -8 }}>{t("rp.savedReport")}</div>}
@@ -413,10 +420,10 @@ function Body({ ir }: { ir: ScenarioIR }) {
                     {basis.length === 0 ? t("rp.noLevelChecks") : t("rp.counts", { p: count(basis, "PASS"), pa: count(basis, "PARTIAL"), f: count(basis, "FAIL"), n: count(basis, "NOT_TESTED") })}
                   </div>
                   {chain && report.full_chain_capped && <div className="status-PARTIAL" data-testid="chain-capped">{t("rp.chain.capped")}</div>}
-                  {/* What the steps that did not pass are missing, counted by reason, so the gap can be found. */}
+                  {/* What the steps that did not pass are missing, counted by reason. The table below names each step once. */}
                   {chain && stepReasons.length > 0 && (
                     <ul className="wt-reasons" data-testid="step-reasons">
-                      {stepReasons.map(([key, names]) => <li key={key}>{t(`rp.why.${key}` as MsgKey, { n: names.length })} <span className="muted">{joinList(names)}</span></li>)}
+                      {stepReasons.map(([key, names]) => <li key={key}>{t(`rp.why.${key}` as MsgKey, { n: names.length })}</li>)}
                     </ul>
                   )}
                   {chain && report.chain_validation?.checked && report.chain_validation.passes && (

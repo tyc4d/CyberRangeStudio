@@ -231,7 +231,7 @@ def test_websocket_replays_then_streams_from_another_thread(local):
     manager.do_up(SCENARIO)
     before = history()
     with TestClient(main.app).websocket_connect(URL) as socket:
-        assert socket.receive_json() == {"type": "replay", "events": before}
+        assert socket.receive_json() == {"type": "replay", "events": [events.wire(e) for e in before]}
         local.live, local.up = "not_created", [{"returncode": 0, "stdout": "", "stderr": ""}]
         worker = threading.Thread(target=manager.do_up, args=(SCENARIO,))
         worker.start()
@@ -239,8 +239,94 @@ def test_websocket_replays_then_streams_from_another_thread(local):
         while live[-1]["type"] != "run_finished":
             live.append(socket.receive_json())
         worker.join()
-    assert live == history() and live[0]["run_id"] != before[0]["run_id"]
+    assert live == [events.wire(e) for e in history()] and live[0]["run_id"] != before[0]["run_id"]
     assert events._subscribers == {}
+
+
+SECRET = "stderr: pull access denied, password=hunter2"
+
+
+def test_a_socket_frame_carries_state_and_codes_only_and_the_detail_is_read_over_http(local):
+    local.up = [{"returncode": 1, "stdout": "", "stderr": SECRET}]
+    manager.do_up(SCENARIO)
+    stored = next(e for e in history() if e.get("status") == "failed")
+    assert stored["detail"] == SECRET                       # kept in the process
+    with TestClient(main.app).websocket_connect(URL) as socket:
+        raw = socket.receive_text()                         # the replay, exactly as sent
+    assert "hunter2" not in raw and "detail\"" not in raw.replace("has_detail", "")
+    failed = next(e for e in json.loads(raw)["events"] if e.get("status") == "failed")
+    assert failed["has_detail"] is True and set(failed) <= set(events._WIRE)
+    assert events.is_wire_frame(json.loads(raw))
+    read = TestClient(main.app).get(f"/api/deploy/{SCENARIO}/stage-details").json()["details"]
+    assert [d["detail"] for d in read] == [SECRET] and read[0]["stage"] == stored["stage"]
+
+
+def test_the_frame_check_refuses_free_text_and_unknown_fields():
+    good = {"type": "stage", "seq": 3, "run_id": "abc123", "action": "up", "backend": "local-docker",
+            "ts": "2026-12-30T08:00:00.000+00:00", "stage": "compose_up", "status": "failed", "has_detail": True}
+    assert events.is_wire_frame(good) and events.is_wire_frame({"type": "replay", "events": [good]})
+    for bad in ({**good, "detail": "x"}, {**good, "stage": "stderr: boom"}, {**good, "error": "x"},
+                {**good, "state": "pull access denied"}, {**good, "status": "exploded"}, {**good, "seq": "3"},
+                {k: v for k, v in good.items() if k != "run_id"}, {**good, "stages": ["ok", "has space"]},
+                {"type": "replay", "events": [good], "note": "x"}, {"type": "replay", "events": [{**good, "detail": "x"}]},
+                "text", None, [good]):
+        assert not events.is_wire_frame(bad), bad
+    # wire() never produces a frame the check refuses, whatever the stored event holds
+    assert events.is_wire_frame(events.wire({**good, "detail": SECRET, "state": SECRET, "extra": {"a": 1}}))
+
+
+def test_the_gate_hands_over_no_frame_that_fails_the_check(local, monkeypatch):
+    """Even if the code that builds frames is wrong, the single gate refuses the frame and the socket ends."""
+    local.up = [{"returncode": 1, "stdout": "", "stderr": SECRET}]
+    manager.do_up(SCENARIO)
+    monkeypatch.setattr(events, "wire", lambda event: event)      # a builder that leaks the stored event
+    with TestClient(main.app).websocket_connect(URL) as socket:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            socket.receive_text()
+    assert closed.value.code == 1011
+    assert events._subscribers == {}
+
+
+def test_a_session_deleted_in_the_store_can_at_most_let_a_frame_of_state_and_codes_out(local, monkeypatch):
+    """The accepted limit: no logout, so no revoke. A frame already past its session check may go out.
+    That frame holds no detail."""
+    import asyncio as aio
+    from starlette.websockets import WebSocket as Socket
+
+    monkeypatch.setattr(events, "SESSION_CHECK_SECONDS", 0.2)
+    state = {"live": True}
+    monkeypatch.setattr("app.routers.deploy.instructor_session", lambda token: {"role": "instructor"} if state["live"] else None)
+    from app.auth import require_instructor_socket
+    before = main.app.dependency_overrides.get(require_instructor_socket)
+    main.app.dependency_overrides[require_instructor_socket] = lambda: {"role": "instructor", "session": "tok"}
+    real, held = Socket.send_json, threading.Event()
+
+    async def held_send(self, data, mode="text"):
+        if isinstance(data, dict) and data.get("status") == "failed":
+            held.set()                                   # the failed stage passed its check; now the session ends
+            while state["live"]:
+                await aio.sleep(0.01)
+        await real(self, data, mode)
+
+    monkeypatch.setattr(Socket, "send_json", held_send)
+    try:
+        with TestClient(main.app).websocket_connect(URL) as socket:
+            assert socket.receive_json()["type"] == "replay"
+            local.up = [{"returncode": 1, "stdout": "", "stderr": SECRET}]
+            worker = threading.Thread(target=manager.do_up, args=(SCENARIO,))
+            worker.start()
+            assert held.wait(5)
+            state["live"] = False                        # deleted in the store: nothing calls revoke
+            got = []
+            with pytest.raises(WebSocketDisconnect):
+                while True:
+                    got.append(socket.receive_text())
+            worker.join()
+    finally:
+        main.app.dependency_overrides[require_instructor_socket] = before
+    assert got and all("hunter2" not in frame and events.is_wire_frame(json.loads(frame)) for frame in got)
+    # at most the one held frame got out after the session ended
+    assert json.loads(got[-1]).get("status") == "failed"
 
 
 def test_websocket_only_carries_its_own_scenario(local):

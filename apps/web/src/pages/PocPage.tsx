@@ -16,7 +16,7 @@ import { useAction, useLoad } from "../lib/hooks";
 import { useScenario } from "../lib/scenario";
 import { ApiNotice, Busy, Empty, fmtTime, NextStep, Notice, PageHead, ScenarioGate } from "../components/ui";
 import { sameTarget, SubstituteLimit, TargetLine, TargetTag, TraceButton, TraceDialog, TraceQuotes, TraceSection } from "../components/Trace";
-import { Preconditions, ThreeFacts, WaitingLine, WhyStep } from "../components/Waiting";
+import { HANDOVERS, IN_CHECKLIST, Preconditions, ThreeFacts, WaitingLine, WhyStep } from "../components/Waiting";
 
 /* ---------- small shared bits ---------- */
 
@@ -313,7 +313,8 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
       </TraceSection>
 
       <TraceSection title={t("wt.h.needs")}>
-        <WaitingLine waiting={step.waiting} name={name} status={statusLabel} />
+        {/* The list below states each precondition once; the line above it adds only what the list cannot say. */}
+        <WaitingLine waiting={step.waiting} name={name} status={statusLabel} omit={IN_CHECKLIST} />
         <div style={{ marginTop: 6 }}><Preconditions items={step.preconditions} name={name} status={statusLabel} /></div>
       </TraceSection>
 
@@ -332,9 +333,9 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
         {!same && <SubstituteLimit target={step.planned.target} />}
       </TraceSection>
 
-      <TraceSection title={t("tr.h.run")}>
-        {!p ? <div className="muted" data-testid="trace-run-target">{t("tr.run.none")}</div>
-          : !run ? <div className="status-PARTIAL" data-testid="trace-run-target">{t(p.state === "ambiguous" ? "tr.run.ambiguous" : "tr.run.unverifiable")}</div>
+      {/* No run: "Tested: not run" above already says so, and there is nothing else to show. */}
+      {p && <TraceSection title={t("tr.h.run")}>
+        {!run ? <div className="status-PARTIAL" data-testid="trace-run-target">{t(p.state === "ambiguous" ? "tr.run.ambiguous" : "tr.run.unverifiable")}</div>
           : (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               {run.scenario_changed && <div className="status-PARTIAL">{t("tr.run.changed")}</div>}
@@ -357,7 +358,7 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
               {run.started_at && <div className="muted" style={{ fontSize: 13 }}>{fmtTime(run.started_at)} – {fmtTime(run.ended_at)}</div>}
             </div>
           )}
-      </TraceSection>
+      </TraceSection>}
 
       {run && (run.evidence?.length ?? 0) > 0 && (
         <TraceSection title={t("tr.h.evidence")}>
@@ -396,20 +397,27 @@ function sameChain(chain: ChainValidation, trace: ScenarioTrace): boolean {
   return key(chain) === key(trace.chain) && chain.per_action.length === steps.size && chain.per_action.every((p) => steps.get(p.action_id) === p.status);
 }
 
-/** Why the chain did not pass, in the terms of the rules that decide it: which steps, which dependency, which hand-over. */
+/** Why the chain did not pass: every rule of the chain decision that does not hold, as that decision recorded it. */
 function ChainReasons({ why, name }: { why: ChainWhy; name: (id: string) => string }) {
   const pair = (p: { from_action: string; to_action: string }) => `${name(p.from_action)} → ${name(p.to_action)}`;
+  const pairs = (list: { from_action: string; to_action: string }[]) => joinList(list.map(pair));
+  const steps = (list: string[]) => joinList(list.map(name));
   const lines: string[] = [];
-  if (why.steps_not_passed.length) lines.push(t("wt.c.steps", { steps: joinList(why.steps_not_passed.map(name)) }));
-  if (why.dependencies === 0) lines.push(t("wt.c.noDeps"));
-  if (why.uncited_dependencies.length) lines.push(t("wt.c.uncited", { pairs: joinList(why.uncited_dependencies.map(pair)) }));
-  // A dependency with no hand-over record that is also uncited is already explained by the line above.
-  const uncited = new Set(why.uncited_dependencies.map(pair));
-  const missing = why.handovers_not_recorded.map(pair).filter((p) => !uncited.has(p));
-  if (missing.length) lines.push(t("wt.c.noHandover", { pairs: joinList(missing) }));
-  if (why.handovers_unverified.length) lines.push(t("wt.c.unverified", { pairs: joinList(why.handovers_unverified.map(pair)) }));
-  if (!why.order_ok && !why.steps_not_passed.length) lines.push(t("wt.c.order"));
-  if (!lines.length) return null;
+  if (why.no_steps) lines.push(t("wt.c.noSteps"));
+  if (why.duplicate_step_ids) lines.push(t("wt.c.duplicate"));
+  if (why.steps_not_passed.length) lines.push(t("wt.c.steps", { steps: steps(why.steps_not_passed) }));
+  if (why.dependencies === 0 && !why.no_steps) lines.push(t("wt.c.noDeps"));
+  if (why.unknown_step_dependencies.length) lines.push(t("wt.c.unknownStep", { pairs: pairs(why.unknown_step_dependencies) }));
+  if (why.uncited_dependencies.length) lines.push(t("wt.c.uncited", { pairs: pairs(why.uncited_dependencies) }));
+  if (why.cyclic_steps.length) lines.push(t("wt.c.cycle", { steps: steps(why.cyclic_steps) }));
+  if (why.disconnected_steps.length) lines.push(t("wt.c.disconnected", { steps: steps(why.disconnected_steps) }));
+  if (why.undeclared_predecessors.length) lines.push(t("wt.c.undeclared", { pairs: pairs(why.undeclared_predecessors) }));
+  if (why.out_of_order.length) lines.push(t("wt.c.order", { pairs: pairs(why.out_of_order) }));
+  if (why.no_state_declared.length) lines.push(t("wt.c.noState", { pairs: pairs(why.no_state_declared) }));
+  if (why.handovers_unverified.length) lines.push(t("wt.c.unverified", {
+    pairs: joinList(why.handovers_unverified.map((h) => `${pair(h)} (${h.carried && h.carried in CARRIED ? t(CARRIED[h.carried as keyof typeof CARRIED]) : h.carried ?? "—"})`)) }));
+  // A chain that did not pass always gets a reason. If the record has none, say that; never show nothing.
+  if (!lines.length || !why.complete) lines.push(t("wt.c.unrecorded"));
   return (
     <div data-testid="chain-reasons">
       <Notice kind="warn" title={t("wt.c.title")}><ul className="wt-reasons">{lines.map((x, i) => <li key={i}>{x}</li>)}</ul></Notice>
@@ -440,7 +448,7 @@ function ChainRows({ ir, chain, actionName, steps, onTrace }: {
                 {tested ? <> · {t("tr.ranOn", { host: tested.host_ref })} <TargetTag target={tested.target} /></>
                   : step.planned.host_ref ? <> · {t("tr.plannedOn", { host: step.planned.host_ref })} <TargetTag target={step.planned.target} /></> : null}
               </div>
-              <div style={{ fontSize: 14 }}><WaitingLine waiting={step.waiting} name={(id) => actionName.get(id) ?? id} status={statusLabel} /></div>
+              <div style={{ fontSize: 14 }}><WaitingLine waiting={step.waiting} name={(id) => actionName.get(id) ?? id} status={statusLabel} omit={HANDOVERS} /></div>
             </div>
             <PocPill status={step.status} />
             <TraceButton name={a.name} onClick={() => onTrace(a.id)} />
@@ -839,7 +847,9 @@ function Body({ ir }: { ir: ScenarioIR & { __execStarted?: number; __execDone?: 
                   agrees with it in every part. Otherwise nothing is claimed about "this batch". */}
               {shownChain && (
                 <>
-                  <span className="row" style={{ gap: 6, fontSize: 14 }}><Bool v={shownChain.order_ok} /> {t("poc.chain.order")}</span>
+                  {/* order_ok is false for several reasons (no dependency, no quote, a missing run). Only a true value is a statement
+                      about order; when it is false the reasons below say which rule does not hold. */}
+                  {shownChain.order_ok && <span className="row" style={{ gap: 6, fontSize: 14 }}><Bool v /> {t("poc.chain.order")}</span>}
                   <span className="row" style={{ marginLeft: "auto", gap: 6 }} data-testid="chain-verdict"><span className="muted" style={{ fontSize: 14 }}>{t("poc.chain.passes")}</span>
                     {shownChain.passes && shownChain.objective_reached ? <PocPill status="PASS" /> : <span className="pill" style={{ color: "var(--partial)" }}>{t("poc.chain.notPassed")}</span>}</span>
                 </>

@@ -1,3 +1,4 @@
+import json
 """Module 7: controlled local Docker Compose lifecycle."""
 from typing import Any
 
@@ -137,6 +138,15 @@ def deployment_records(scenario_id: str, limit: int = 100):
     return {"scenario_id": scenario_id, "records": manager.records(scenario_id, limit)}
 
 
+@router.get("/{scenario_id}/stage-details")
+def stage_details(scenario_id: str):
+    """The detail text of the stages of the current or last run (it can hold command output).
+
+    The events socket sends state and codes only; this is where the text is read.
+    """
+    return {"scenario_id": _validate(scenario_id), "details": events.details(_validate(scenario_id))}
+
+
 @socket_router.websocket("/{scenario_id}/events")
 async def deployment_events(websocket: WebSocket, scenario_id: str,
                             user: dict = Depends(require_instructor_socket)):
@@ -149,6 +159,9 @@ async def deployment_events(websocket: WebSocket, scenario_id: str,
     transport at once, then cancels its sender and aborts the connection before it answers.
     A session that ends with no logout (deleted or expired) is caught by the next check; the
     one frame that had already passed its check may still go out (see docs/artex-round2-fixes.md).
+
+    A frame carries state and codes only (``events.wire``); the gate refuses anything else. The
+    detail of a stage is read with ``GET /{scenario_id}/stage-details``.
     """
     session = user.get("session")  # absent only when a test replaced the role check
     try:
@@ -169,9 +182,22 @@ async def deployment_events(websocket: WebSocket, scenario_id: str,
     # already waiting, or one that cannot be cancelled, ends here with an error instead.
     hand_over = websocket._send  # Starlette keeps the ASGI send callable here
 
+    refused: list[bool] = []   # a frame failed the state-and-codes check: the socket ends
+
     async def gated(message: dict) -> None:
-        if events.is_revoked(queue) and message.get("type") == "websocket.send":
-            raise RuntimeError("the session of this socket was revoked")
+        if message.get("type") == "websocket.send":
+            if events.is_revoked(queue):
+                raise RuntimeError("the session of this socket was revoked")
+            # State and codes only. A frame with any other field or any free text is not handed over,
+            # whoever built it. So the one frame that can be in flight when a session ends holds no
+            # command output, no quote and no evidence.
+            try:
+                frame = json.loads(message.get("text") or "")
+            except ValueError:
+                frame = None
+            if not events.is_wire_frame(frame):
+                refused.append(True)
+                raise RuntimeError("a deploy-events frame may carry state and codes only")
         await hand_over(message)
 
     websocket._send = gated
@@ -187,7 +213,7 @@ async def deployment_events(websocket: WebSocket, scenario_id: str,
         # every event, and at a fixed interval while idle. A revoke cancels this task, also in the
         # middle of a send, so a send never completes after the revoke has been confirmed.
         if live():
-            await websocket.send_json({"type": "replay", "events": replay})
+            await websocket.send_json({"type": "replay", "events": [events.wire(event) for event in replay]})
         while live():
             event = None
             with anyio.move_on_after(events.SESSION_CHECK_SECONDS):
@@ -196,7 +222,7 @@ async def deployment_events(websocket: WebSocket, scenario_id: str,
                 continue    # idle check, or woken by a revoke: the loop condition decides
             if not live():
                 break
-            await websocket.send_json(event)
+            await websocket.send_json(events.wire(event))
 
     try:
         async with anyio.create_task_group() as tasks:
@@ -206,7 +232,9 @@ async def deployment_events(websocket: WebSocket, scenario_id: str,
                 try:
                     await send()
                 except (WebSocketDisconnect, RuntimeError):
-                    return      # the client has gone; the receive loop ends for the same reason
+                    if refused:
+                        tasks.cancel_scope.cancel()   # never keep a socket open after a refused frame
+                    return      # else the client has gone; the receive loop ends for the same reason
                 tasks.cancel_scope.cancel()   # the session ended: stop receiving too
 
             tasks.start_soon(sender)
@@ -218,8 +246,8 @@ async def deployment_events(websocket: WebSocket, scenario_id: str,
         ended = not live()
         events.stopped(queue)
         events.unsubscribe(scenario_id, queue)
-        if ended:
+        if ended or refused:
             try:
-                await websocket.close(code=1008, reason="session ended")
+                await websocket.close(code=1008 if ended else 1011, reason="session ended" if ended else "frame refused")
             except RuntimeError:
                 pass  # already closed

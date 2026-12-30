@@ -190,6 +190,10 @@ function Body({ ir }: { ir: ScenarioIR }) {
     else if (e.type === "stage" && e.status !== "started") void status.reload(true);
   });
   const run = currentRun(events);
+  // The text of a failed stage is not on the socket (state and codes only). Read it when a stage says it has one.
+  const failedWithText = run?.stages.filter((s) => s.state === "failed" && s.hasDetail).map((s) => s.id).join(",") ?? "";
+  const stageText = useLoad(() => (failedWithText ? api.deployStageDetails(ir.id) : Promise.resolve({ details: [] })), [ir.id, run?.runId, failedWithText]);
+  const stageDetails = Object.fromEntries((stageText.data?.details ?? []).filter((d) => d.run_id === run?.runId && d.status === "failed").map((d) => [d.stage, d.detail]));
 
   // Live status: poll while the tab is visible. Stop when the endpoint is not there, to avoid hammering a 404.
   const pollable = auto && status.error?.kind !== "unimplemented";
@@ -222,6 +226,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
   const staleApprovalState = approvalRefusal && refusalCode !== "no_plan" && refusalCode !== "not_approved" ? approvalRefusal : undefined;
   const authoritativeApproval = approvalRefusal ?? statusApproval ?? preflightApproval;
   const approvalBackendRefused = !!approvalRefusal;
+  const gateRead = statusApproval !== undefined || preflightApproval !== undefined;   // the backend has answered about approval
   const backend = s && typeof s === "object" ? s.backend : pf?.backend;
   const isProxmox = backend === "proxmox" || pf?.backend === "proxmox";
   // Proxmox only: a preflight that loaded (no request error) and explicitly reports not-ready. A failed or pending request
@@ -274,8 +279,9 @@ function Body({ ir }: { ir: ScenarioIR }) {
         <div className="card" data-testid="deploy-conditions" style={{ padding: "10px 14px" }}>
           <div className="muted" style={{ fontSize: 13, marginBottom: 4 }}>{t("dp.cond.title")}</div>
           <Checklist items={[
-            { label: t("dp.cond.plan"), state: ir.environment_plan ? "met" : "unmet" },
-            { label: t("dp.cond.approved"), state: approved ? "met" : "unmet" },
+            // The same gate that enables Start: the backend's refusal first, the plan's own mark only when the backend agrees.
+            { label: t("dp.cond.plan"), state: refusalCode === "no_plan" || !ir.environment_plan ? "unmet" : "met" },
+            { label: t("dp.cond.approved"), state: approvalBackendRefused || staleApprovalRejected || !approved ? "unmet" : gateRead ? "met" : "pending" },
             { label: t("dp.cond.files"), state: iac.loading ? "pending" : iacMissing || iacBlocked || !!iac.error ? "unmet" : "met" },
             ...(isProxmox ? [{ label: t("dp.cond.runtime"), state: (preflight.loading && !pf ? "pending" : pveUnavailable || preflight.error ? "unmet" : "met") as "met" | "unmet" | "pending" }] : []),
           ]} />
@@ -289,13 +295,11 @@ function Body({ ir }: { ir: ScenarioIR }) {
       {(refusalCode === "no_plan" || refusalCode === "not_approved" || (!approved && !approvalBackendRefused)) && (
         <Notice kind="warn" title={refusalCode === "no_plan" || (!ir.environment_plan && !approvalBackendRefused) ? t("dp.n.noPlan") : t("dp.n.notApproved")}
           action={<Link to="/topology"><button className="primary small">{t("dp.n.toTopology")}</button></Link>}>
-          {t("dp.n.approveBody")}
         </Notice>
       )}
       {approved && iacMissing && (
         <Notice kind="warn" title={t("dp.n.noFiles")}
           action={<Link to="/iac"><button className="primary small">{t("dp.n.toFiles")}</button></Link>}>
-          {t("dp.n.noFilesBody")}
         </Notice>
       )}
       {approved && iacBlocked && (
@@ -318,7 +322,7 @@ function Body({ ir }: { ir: ScenarioIR }) {
       {isProxmox && preflight.error && (
         <><ApiNotice error={preflight.error} what={t("dp.n.preflightWhat")} onRetry={() => preflight.reload()} /><div className="muted" style={{ fontSize: 13, marginTop: -8 }}>{t("dp.n.preflightNote")}</div></>
       )}
-      {run && <DeployProgress run={run} connected={connected} elapsed={up.busy ? up.elapsed : undefined} />}
+      {run && <DeployProgress run={run} connected={connected} elapsed={up.busy ? up.elapsed : undefined} details={stageDetails} />}
       {up.busy && !run?.active && <div className="card"><Busy label={t("dp.busyUp")} elapsed={up.elapsed} /></div>}
       {down.busy && <div className="card"><Busy label={t("dp.busyDown")} elapsed={down.elapsed} /></div>}
       {up.error && !(staleApprovalRejected && stale409Recovered) && <CommandFailure error={up.error} what={t("dp.upWhat")} />}

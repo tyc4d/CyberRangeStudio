@@ -2,7 +2,7 @@ import { t } from "../i18n";
 // Thin API client. All backend calls go through here. Never touches API keys.
 // Endpoint paths other than health/budget/_routers, /scenario/list, /scenario/{id} and /ingest/analyze
 // are the frontend's working assumption (see apps/web/README.md). They live only in this file.
-import type {
+import type { FlowRecord,
   AnswerOrigin, ScenarioIR, ValidationReport, InventoryOverride, FlagPlacement, FlagState, ObjectiveKind,
   ValidationPlan, PocManifest, ExecutionResult, ChainValidation, ExportManifest, ScenarioTrace, TraceEvidenceContent,
 } from "@contracts";
@@ -329,7 +329,11 @@ export const api = {
   },
 
   // module 1-2 ingest / supplement
-  analyze: (body: { input_kind: string; content: string; method?: string; name?: string; upload_token?: string }) =>
+  analyzeProgress: (progressId: string) => req<FlowRecord>(`/api/ingest/analyze/progress/${enc(progressId)}`),
+  validationProgress: (id: string) => req<FlowRecord>(`/api/validate/${enc(id)}/progress`),
+  /** The text of failed deployment stages. The events socket carries state and codes only. */
+  deployStageDetails: (id: string) => req<{ details: { run_id: string; stage: string; status: string; detail: string }[] }>(`/api/deploy/${enc(id)}/stage-details`),
+  analyze: (body: { input_kind: string; content: string; method?: string; name?: string; upload_token?: string; progress_id?: string }) =>
     post<any>("/api/ingest/analyze", body),
   /** Upload a file (PDF/text/STIX) and get its readable text back for review. Does not analyze or store. */
   extract: async (file: File) => {

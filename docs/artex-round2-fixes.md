@@ -51,4 +51,14 @@ next check: before the replay, before each event, and every 15 s while idle
   deployment stage names, states and result codes only. It carries no source quote, command output, evidence
   or flag placement.
 
+  This was not true when first written: a stage event carried a `detail` text of up to 500 characters, and
+  a failed start put the end of the command's stderr there (Round 3 review, item 3). It is true now and it
+  is enforced. `events.wire` builds every frame from a fixed list of fields whose values must be a fixed
+  word, a short identifier, a number, a boolean or a time. The socket's single gate applies
+  `events.is_wire_frame` to every frame and refuses any other; a refused frame also ends the socket (1011).
+  The detail text stays in the server process and is read with `GET /api/deploy/{id}/stage-details`
+  (instructor session, no-store). Tests: `test_a_socket_frame_carries_state_and_codes_only_and_the_detail_is_read_over_http`,
+  `test_the_frame_check_refuses_free_text_and_unknown_fields`, `test_the_gate_hands_over_no_frame_that_fails_the_check`,
+  `test_a_session_deleted_in_the_store_can_at_most_let_a_frame_of_state_and_codes_out`.
+
 Every route that ends a session deliberately must call `events.revoke_session`. Today that is the logout route.

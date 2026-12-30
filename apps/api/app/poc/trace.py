@@ -51,7 +51,9 @@ class _Selection:
         self.plan = service.build_plan(scenario_id, ir)
         executions = [r for r in poc_store.get_runs(scenario_id) if isinstance(r, dict) and r.get("action_id")]
         self.job = latest_execute_job(scenario_id)
-        self.chain = validate_chain(scenario_id, ir, self.plan, executions, execution_job=self.job)
+        # The rule outcomes of this same decision, for "why the chain did not pass".
+        self.explain: dict[str, Any] = {}
+        self.chain = validate_chain(scenario_id, ir, self.plan, executions, execution_job=self.job, explain=self.explain)
         selected, ambiguous = _select_runs(executions, job=self.job)
         self.ambiguous = {str(a) for a in ambiguous}
         self.runs: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
@@ -221,7 +223,8 @@ def build_trace(scenario_id: str) -> dict[str, Any]:
             step, sel.statuses, handed, fact,
             (service._proof_for_service(service._service_by_id(ir, item.get("service_ref"))) is not None) if exploit else None)
         step.update(why=provenance.why(ir, action, step["planned"]["quotes"]), received=handed, facts=fact,
-                    preconditions=conditions, waiting=provenance.waiting(step, sel.statuses, conditions, fact))
+                    preconditions=conditions,
+                    waiting=provenance.waiting(step, sel.statuses, conditions, fact, (sel.job or {}).get("state")))
         steps.append(step)
     out: dict[str, Any] = {"scenario_id": scenario_id,
                            "generated_at": datetime.now(timezone.utc).isoformat(), "steps": steps}
@@ -232,7 +235,7 @@ def build_trace(scenario_id: str) -> dict[str, Any]:
     # The chain verdict of this same read. A page shows a chain header and rows from here, so
     # they can never come from another batch than the steps above.
     out["chain"] = {key: sel.chain.get(key) for key in ("passes", "objective_reached", "order_ok", "transfers")}
-    out["chain"]["why"] = provenance.chain_why(ir, sel.chain)
+    out["chain"]["why"] = provenance.chain_why(sel.explain, sel.chain)
     out["deployment_recorded"] = deployment_recorded
     return out
 

@@ -14,6 +14,7 @@ import contextvars
 import functools
 import itertools
 import logging
+import re
 import threading
 import uuid
 from collections import OrderedDict
@@ -154,6 +155,61 @@ SESSION_CHECK_SECONDS = 15.0
 # every further frame), it is off the subscriber list, its sender is cancelled and its transport
 # is aborted. The wait only lets an orderly close finish first.
 REVOKE_CONFIRM_SECONDS = 2.0
+
+
+# ---- what a socket may carry -------------------------------------------------------------
+# A frame on the deploy-events socket carries state and codes ONLY: fixed words, short
+# identifiers, numbers, booleans and a time. It never carries free text (a failure detail can
+# hold command output). The detail of a stage stays in this process and is read over HTTP by a
+# signed-in instructor (``details``). ``wire`` builds such a frame from a stored event and
+# ``is_wire_frame`` is the check the socket's single gate applies to every frame it hands over.
+_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})\Z")
+_token = lambda v: isinstance(v, str) and _TOKEN.match(v) is not None
+_flag = lambda v: isinstance(v, bool)
+_WIRE: dict[str, Callable[[Any], bool]] = {
+    "type": lambda v: v in ("run_started", "stage", "run_finished"),
+    "seq": lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0,
+    "run_id": _token, "action": _token, "backend": _token, "stage": _token, "state": _token,
+    "ts": lambda v: isinstance(v, str) and _TIME.match(v) is not None,
+    "status": lambda v: v in ("started", "ok", "failed"),
+    "stages": lambda v: isinstance(v, list) and len(v) <= 64 and all(_token(item) for item in v),
+    "ok": _flag, "already_running": _flag, "has_detail": _flag,
+}
+_WIRE_REQUIRED = ("type", "seq", "run_id", "action", "backend", "ts")
+
+
+def wire(event: dict[str, Any]) -> dict[str, Any]:
+    """The part of a stored event a socket may send: state and codes only.
+
+    A field that is not on the list, or whose value is not a fixed word, a short identifier, a
+    number, a boolean or a time, is left out. The detail is replaced by ``has_detail``.
+    """
+    out = {key: value for key, value in event.items() if key in _WIRE and _WIRE[key](value)}
+    if event.get("type") == "stage":
+        out["has_detail"] = bool(event.get("detail"))
+    return out
+
+
+def _is_wire_event(event: Any) -> bool:
+    return (isinstance(event, dict) and all(key in event for key in _WIRE_REQUIRED)
+            and all(key in _WIRE and _WIRE[key](value) for key, value in event.items()))
+
+
+def is_wire_frame(frame: Any) -> bool:
+    """True for a frame that holds state and codes only: one event, or the replay list of events."""
+    if isinstance(frame, dict) and frame.get("type") == "replay":
+        return set(frame) == {"type", "events"} and isinstance(frame["events"], list) and all(
+            _is_wire_event(event) for event in frame["events"])
+    return _is_wire_event(frame)
+
+
+def details(scenario_id: str) -> list[dict[str, Any]]:
+    """The stage details kept for a scenario's runs, for an HTTP read by a signed-in instructor."""
+    with _lock:
+        stored = [event for item in _runs.get(scenario_id, []) for event in item.events]
+    return [{"run_id": e["run_id"], "seq": e["seq"], "stage": e.get("stage"), "status": e.get("status"), "detail": e["detail"]}
+            for e in sorted(stored, key=lambda e: e["seq"]) if e.get("type") == "stage" and e.get("detail")]
 
 
 class _Socket:

@@ -198,10 +198,71 @@ def _dag(action_ids: list[str], edges: list[dict[str, Any]]) -> tuple[list[str],
     return ordered, set(action_ids) - set(ordered), bool(edges) and reached == set(action_ids)
 
 
+def _explain(action_ids: list[str], statuses: dict[str, str], relations: list[dict[str, Any]],
+             edges: list[dict[str, Any]], cited: list[dict[str, Any]], cyclic: set[str], connected: bool,
+             unique_actions: bool, runs: dict[str, Any], items: dict[str, Any], declared: set[tuple[str, str]],
+             transfers: list[dict[str, Any]]) -> dict[str, Any]:
+    """Each rule of ``validate_chain`` with what makes it not hold. Values of that one decision; no new rule.
+
+    The chain passes exactly when every list here is empty and every flag is false.
+    """
+    pair = lambda r: {"from_action": str(r.get("from_action")), "to_action": str(r.get("to_action"))}
+    known = {id(r) for r in edges}
+    supported = {id(r) for r in cited}
+    # Steps that no dependency joins to the first step (the same walk as ``_dag``).
+    joined: dict[str, set[str]] = {aid: set() for aid in action_ids}
+    for edge in edges:
+        src, dst = str(edge.get("from_action")), str(edge.get("to_action"))
+        joined[src].add(dst)
+        joined[dst].add(src)
+    reached: set[str] = set()
+    pending = action_ids[:1]
+    while pending:
+        aid = pending.pop()
+        if aid not in reached:
+            reached.add(aid)
+            pending.extend(joined[aid] - reached)
+    # Order is stated from the recorded run times only, and only where both runs exist.
+    out_of_order = [pair(e) for e in edges
+                    if runs.get(str(e["from_action"])) and runs.get(str(e["to_action"]))
+                    and not _ordered(runs.get(str(e["from_action"])), runs.get(str(e["to_action"])))]
+    with_state = {(t["from_action"], t["to_action"], t["carried"]) for t in transfers}
+    return {
+        "no_steps": not action_ids,
+        "duplicate_step_ids": not unique_actions,
+        "steps_not_passed": [aid for aid in action_ids if statuses[aid] != "PASS"],
+        "dependencies": len(relations),
+        "unknown_step_dependencies": [pair(r) for r in relations if id(r) not in known],
+        "uncited_dependencies": [pair(r) for r in edges if id(r) not in supported],
+        "cyclic_steps": [aid for aid in action_ids if aid in cyclic],
+        # Only meaningful when there is at least one dependency; "no dependency" is its own reason.
+        "disconnected_steps": [aid for aid in action_ids if aid not in reached] if edges and not connected else [],
+        "undeclared_predecessors": [{"from_action": str(src), "to_action": aid} for aid, item in items.items()
+                                    for src in (item.get("required_predecessors") or []) if (str(src), aid) not in declared],
+        "out_of_order": out_of_order,
+        # A cited dependency that names no carried state has nothing a hand-over could verify.
+        "no_state_declared": [pair(r) for r in cited
+                              if (str(r.get("from_action")), str(r.get("to_action")), _carried_of(r)) not in with_state],
+        "handovers_unverified": [{"from_action": t["from_action"], "to_action": t["to_action"], "carried": t["carried"]}
+                                 for t in transfers if not t["verified"]],
+    }
+
+
+def _carried_of(rel: dict[str, Any]) -> str | None:
+    carried = rel.get("carried") or rel.get("transfer")
+    if isinstance(carried, dict):
+        carried = carried.get("type") or carried.get("kind")
+    return carried if isinstance(carried, str) and carried in _CARRIED else None
+
+
 def validate_chain(scenario_id: str, ir: dict[str, Any], plan: dict[str, Any],
                    executions: list[dict[str, Any]], *,
-                   execution_job: dict[str, Any] | None = None) -> dict[str, Any]:
+                   execution_job: dict[str, Any] | None = None,
+                   explain: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return the frozen ChainValidation shape with a separate full-chain outcome.
+
+    ``explain``, when given, is filled with the outcome of each rule of this same decision
+    (see ``_explain``). It changes nothing in the result.
 
     Only declared IR dependencies affect propagation. Citations are additionally required
     to verify a causal transfer; temporal/textual coincidences never create dependencies.
@@ -252,6 +313,9 @@ def validate_chain(scenario_id: str, ir: dict[str, Any], plan: dict[str, Any],
     transfers_ok = bool(transfers) and len(transfers) == len(relations) and all(t["verified"] for t in transfers)
     objective_reached = bool(action_ids) and connected and order_ok and transfers_ok and all(
         statuses[aid] == "PASS" for aid in action_ids)
+    if explain is not None:
+        explain.update(_explain(action_ids, statuses, relations, edges, cited, cyclic, connected, unique_actions,
+                                runs, items, declared, transfers))
     return {"scenario_id": scenario_id, "objective_reached": objective_reached, "passes": objective_reached,
             "transfers": transfers, "order_ok": order_ok,
             "per_action": [{"action_id": aid, "status": statuses[aid]} for aid in action_ids]}

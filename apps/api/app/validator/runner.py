@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from cr_contracts import iter_errors
 
-from app import config, store
+from app import config, progress, store
 from app.deploy import manager
 from app.iac.generator import PlanError, get_generated, inspect_plan, validate_id
 from app.traceability import _normal as _fold_host
@@ -598,6 +598,7 @@ def run(scenario_id: str) -> dict[str, Any]:
     hosts = normalized["hosts"]
     component_by_id = normalized["components"]
     plan_connections = plan.get("connections", [])
+    progress.stage("environment")
     # Hosts the plan says NOT to deploy (infra report). Their service, their behavior,
     # and any action/path targeting them must be NOT_TESTED-not-deployed, and env_build
     # must not read as a clean PASS while a host is missing.
@@ -750,6 +751,7 @@ def run(scenario_id: str) -> dict[str, Any]:
                 checks.append(check)
 
     connectivity_by_index: dict[int, dict[str, Any]] = {}
+    progress.stage("behavior")
     # service_behavior = benign liveness (HTTP 200 / pg_isready): LIVENESS evidence only.
     # attack_behavior  = action-specific attack probes: these alone drive behavior_repro.
     service_behavior_by_index: dict[int, dict[str, Any]] = {}
@@ -766,6 +768,7 @@ def run(scenario_id: str) -> dict[str, Any]:
             for host in hosts:
                 if _host_ref_eq(tref, host["id"]):
                     actions_by_host.setdefault(host["id"], []).append(action["id"])
+    progress.stage("paths")
     for index, connection in enumerate(plan_connections, start=1):
         source, target = connection["from_host"], connection["to_host"]
         port = connection.get("port")
@@ -1005,6 +1008,7 @@ def run(scenario_id: str) -> dict[str, Any]:
         checks.append(check)
         blocked_checks.append(check)
 
+    progress.stage("rollup")
     # Attribute each PASSed attack probe to the ONE action it actually reproduces, by
     # ATT&CK technique. A probe reproduces only an action whose technique matches it
     # (both probes are T1190 Exploit Public-Facing Application); other actions that

@@ -6,7 +6,7 @@ export type StageStatus = "started" | "ok" | "failed";
 interface Base { seq: number; run_id: string; action: "up" | "reset"; backend: string; ts: string }
 export type DeployEvent =
   | (Base & { type: "run_started"; stages: string[] })
-  | (Base & { type: "stage"; stage: string; status: StageStatus; detail?: string | null })
+  | (Base & { type: "stage"; stage: string; status: StageStatus; has_detail?: boolean })
   | (Base & { type: "run_finished"; ok: boolean; state: string; already_running?: boolean });
 
 const RETRY_MIN = 2000, RETRY_MAX = 30000;
@@ -63,8 +63,9 @@ const unfinished = (events: DeployEvent[]) => {
   return events.filter((e) => !ended.has(e.run_id));
 };
 
-export interface StageView { id: string; state: "waiting" | "running" | "ok" | "failed" | "skipped"; detail?: string; seconds?: number }
-export interface RunView { action: "up" | "reset"; startedAt: string; active: boolean; ok?: boolean; planned: boolean; alreadyRunning: boolean; stages: StageView[] }
+/** `hasDetail`: the server keeps a text for this stage; it is read over HTTP, never from the socket. */
+export interface StageView { id: string; state: "waiting" | "running" | "ok" | "failed" | "skipped"; hasDetail?: boolean; seconds?: number }
+export interface RunView { runId: string; action: "up" | "reset"; startedAt: string; active: boolean; ok?: boolean; planned: boolean; alreadyRunning: boolean; stages: StageView[] }
 
 /** The run to show: the oldest unfinished one (a second run waits for it), otherwise the last. */
 export function currentRun(events: DeployEvent[]): RunView | null {
@@ -84,9 +85,9 @@ export function currentRun(events: DeployEvent[]): RunView | null {
     if (last.status === "started") return { id, state: "running" };
     const began = own.filter((s) => s.status === "started").pop();
     return {
-      id, state: last.status, detail: last.detail ?? undefined,
+      id, state: last.status, hasDetail: last.has_detail === true,
       seconds: began ? Math.max(0, Math.round((Date.parse(last.ts) - Date.parse(began.ts)) / 1000)) : undefined,
     };
   });
-  return { action: start.action, startedAt: start.ts, active: !end, ok: end?.ok, planned: end?.state === "planned", alreadyRunning: end?.already_running === true, stages };
+  return { runId: start.run_id, action: start.action, startedAt: start.ts, active: !end, ok: end?.ok, planned: end?.state === "planned", alreadyRunning: end?.already_running === true, stages };
 }
