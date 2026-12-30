@@ -330,7 +330,8 @@ export const api = {
 
   // module 1-2 ingest / supplement
   analyzeProgress: (progressId: string) => req<FlowRecord>(`/api/ingest/analyze/progress/${enc(progressId)}`),
-  validationProgress: (id: string) => req<FlowRecord>(`/api/validate/${enc(id)}/progress`),
+  /** The stages of ONE validation run: the one started with this progress id. */
+  validationProgress: (id: string, progressId: string) => req<FlowRecord>(`/api/validate/${enc(id)}/progress/${enc(progressId)}`),
   /** The text of failed deployment stages. The events socket carries state and codes only. */
   deployStageDetails: (id: string) => req<{ details: { run_id: string; stage: string; status: string; detail: string }[] }>(`/api/deploy/${enc(id)}/stage-details`),
   analyze: (body: { input_kind: string; content: string; method?: string; name?: string; upload_token?: string; progress_id?: string }) =>
@@ -397,7 +398,7 @@ export const api = {
 
   // module 8 validation
   getReport: (id: string) => req<ValidationReport | any>(`/api/validate/${enc(id)}/report`),
-  runValidation: (id: string) => post<ValidationReport | any>(`/api/validate/${enc(id)}/run`),
+  runValidation: (id: string, progressId?: string) => post<ValidationReport | any>(`/api/validate/${enc(id)}/run${progressId ? `?progress_id=${enc(progressId)}` : ""}`),
 
   // module 9 — PoC discovery, exploit validation & environment export (CONTRACT.md §HTTP API, prefix /api/poc).
   // All six frozen routes. The /report response shape is not yet a @contracts type (m9-chain owns it), so it is

@@ -6,6 +6,10 @@ answer cannot say what is in progress or where it stopped. The code that does th
 record. A stage is recorded when the code reaches it, never from a timer or from an expected
 order, and a stage that was not reached stays "not reached".
 
+One record belongs to one run: the caller gives each request its own id, a record is written
+only by the request that opened it, and an id that was used before records nothing. So two
+runs of the same scenario at the same time never share or overwrite stages.
+
 The record holds fixed words only (stage ids, a state, an error code). It is kept in this
 process, for the newest runs only. It decides nothing.
 """
@@ -42,11 +46,20 @@ def track(key: str | None, planned: list[str]) -> Iterator[None]:
         yield
         return
     with _lock:
-        _records[key] = {"state": "running", "planned": list(planned), "reached": [], "stage": None,
-                         "failed_stage": None, "error_code": None, "started_at": _now(), "ended_at": None}
-        _records.move_to_end(key)
-        while len(_records) > _MAX:
-            _records.popitem(last=False)
+        if key in _records:
+            key = None      # this id already names a run: its record is never overwritten or shared
+        else:
+            _records[key] = {"state": "running", "planned": list(planned), "reached": [], "stage": None,
+                             "failed_stage": None, "error_code": None, "started_at": _now(), "ended_at": None}
+            while len(_records) > _MAX:
+                _records.popitem(last=False)
+    if key is None:
+        token = _current.set(None)      # also keeps this run from writing to a record an outer run opened
+        try:
+            yield
+        finally:
+            _current.reset(token)
+        return
     token = _current.set(key)
     try:
         yield

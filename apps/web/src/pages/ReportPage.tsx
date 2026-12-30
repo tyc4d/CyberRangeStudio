@@ -300,15 +300,17 @@ function Body({ ir }: { ir: ScenarioIR }) {
   const deployState = typeof deploy.data?.state === "string" ? (deploy.data.state as string) : undefined;
   const notDeployed = deployState !== undefined && deployState !== "running";
   const remote = useLoad(() => api.getReport(ir.id), [ir.id]);
-  const [ran, setRan] = useState(false);   // a run was started from this page: its stage record is worth reading
+  // Each run gets its own id, so this page reads the stages of the run it started and of no other.
+  const [progressId, setProgressId] = useState<string | null>(null);
   const run = useAction(async () => {
-    setRan(true);
-    const resp = await api.runValidation(ir.id);
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    setProgressId(id);
+    const resp = await api.runValidation(ir.id, id);
     if (isReport(resp)) remote.setData(resp); else await remote.reload(true);
     void reloadIr();
   });
 
-  const flow = useFlowProgress(ran || run.busy ? () => api.validationProgress(ir.id) : null, run.busy);
+  const flow = useFlowProgress(progressId ? () => api.validationProgress(ir.id, progressId) : null, run.busy);
 
   // Prefer the validation endpoint; fall back to the report stored in the IR (also real backend data).
   const fromRemote = isReport(remote.data) ? remote.data : null;

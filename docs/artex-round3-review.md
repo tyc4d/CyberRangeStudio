@@ -73,3 +73,52 @@ node_modules/.bin/playwright test e2e/auth.spec.ts e2e/inventory-panel.spec.ts e
 ## 結案前必修與後續
 
 必修：按交付物綁定 hand-over；補全 chain.why 對真實規則的原因；處理 socket detail 的可洩內容與限制文字；修正 per-host deployed、terminal job waiting、Deploy checklist 的真假；補 analysis/ingest 與 validation 長流程的等待／阻塞。上述驗收後才能重判 `done`。可後續精簡的項目為 P3 五項；沒有需要新增依賴或引入 ARTEX 原碼的理由。
+
+---
+
+## 複審 332a280
+
+範圍：`git diff cd393f0..332a280`、`docs/artex-round3-fixes.md`。仍僅讀來源；本檔是唯一修改的 repository 檔案。**整個 ARTEX rework 的 FINAL verdict：fix first。** 上輪三個 P1 的直接反例已修，但新進度功能有兩處會把另一個／尚未完成的工作標成完成，與 Round 3 的核心要求相反。
+
+### P1 — 新增且阻擋結案
+
+1. **驗證「行為檢查完成」早於真正的攻擊行為探測。** `apps/api/app/validator/runner.py:754,771,899-919` 在初始化幾個字典後，把 stage 從 `behavior` 改為 `paths`；真正決定 `behavior_repro` 的 `_ATTACK_PROBES` 卻在後面的 connection loop 裡執行。受控 Equifax Struts 假探測函式在被呼叫當下讀 `GET /api/validate/{id}/progress` 所用的同一進度紀錄，得到 `behavior=done, paths=running`，但此時 probe 尚未回傳結果；同批最終 `behavior_repro=PASS`。使用者會在證據尚未產生時看見「行為檢查完成」。請按真實程式範圍標階段；行為與路徑若交錯進行，合併或拆成實際可觀察的工作單位，不能用預設階段順序推成完成。原有驗證 verdict 未因此改變。
+
+2. **同情境重疊驗證共享一筆進度，會把仍在執行的批次顯示成已完成。** `apps/api/app/routers/validate.py:25-46` 的鍵固定為 `validation:{scenario_id}`；`apps/api/app/progress.py:44-57,62-71,83-91` 只以該鍵更新／結束，`apps/web/src/pages/ReportPage.tsx:303-311,378-380` 也未持有 run id。兩個允許並行的驗證請求 A、B 同情境：B 後啟動且先結束；在 A 仍處於 `precondition` 時 GET 回 `state=done`，A 真正進到 `environment` 後該紀錄仍是 done，因 `stage()` 不再更新已結束的 B 紀錄。受控雙執行緒重現了這兩次讀值。請為每次驗證產生身份並讓前端只讀自己那批，或以明確互斥／拒絕並行維持一筆真實工作；進度紀錄與收尾須綁同一 run。也要防止下一次開始前讀到上次的 done。
+
+### P2 — 使用者提示位置
+
+- `apps/web/src/i18n/en.ts:1686`、`zh-TW.ts:1685` 的通用失敗文案叫人「看**上方**訊息」；實際 `apps/web/src/pages/ImportPage.tsx:378-389` 與 `ReportPage.tsx:379-381` 都先畫 stage card，後畫錯誤 Notice。390px 失敗畫面實見說明在上、錯誤在下。改成不指定方向的「查看錯誤訊息」，或調整顯示順序；兩語同步。
+
+### 上輪各項結案核對
+
+| 上輪項目 | 複審結果 |
+|---|---|
+| P1-1 hand-over 同 pair 不同 carried | **已修**。`apps/api/app/poc/provenance.py:50-74` 按 `(from,to,carried)` 逐條取出並消耗記錄；舊反例輸出 `cred: verified=false`、`token: verified=true`，沒有承襲 token 的證實。兩條相同 pair 的 hand-over 同時會出現在 chain.why 的未驗證列表。 |
+| P1-2 chain.why 漏連通／誤稱順序 | **已修**。`apps/api/app/poc/chain/validation.py:201-248,305-321` 在判 verdict 的同一次呼叫填 `explain`；舊三步反例 `passes=false`、`disconnected_steps=['a3']`、`complete=true`。無 dependency 時不再說執行時間錯；`out_of_order` 僅針對兩筆現存 run 的時間，`PocPage.tsx:400-424,847-853` 有完整原因及兜底。未加新通過規則。 |
+| P1-3 socket detail 洩漏 | **已修到記載的限制**。`apps/api/app/deploy/events.py:160-212` 的 `wire` 不帶 detail；`routers/deploy.py:187-225` 的單一 hand-over gate 逐 frame 審查。以含 `stderr: secret command output` 的失敗事件重測：WebSocket replay 沒有 secret，只含 `has_detail=true`；直接刪 session 後放行的在途 frame 亦只有階段、狀態與 has_detail。新 `GET /api/deploy/s1/stage-details`：instructor **200/no-store** 並有 detail，student **403**，未登入 **401**。Logout 遮蔽在途 frame 的既有測試仍通過。到期／直接刪除後最多一筆已過檢查的**無自由文字** frame 是已記載的限制，可接受。 |
+| P2-4 per-host deployed | **已修**。`provenance.py:79-114`：新 plan 主機＋舊 scenario running 紀錄 → `scenario_record_only`、target precondition `unknown`（非 met）；`verified_at_run` 只來自選定 run 的 ownership。 |
+| P2-5 terminal waiting | **已修**。`provenance.py:125-160`：無 job、done、failed、cancelled 且無 run 均為 `not_run`；只有 pending/running 為 `waiting`，ended batch 帶實際 job state。 |
+| P2-6 Deploy approval | **已修**。`DeployPage.tsx:224-241,277-287` 清單與 Start 使用 backend refusal。假回 `approved=true, deployable=false, code=scenario_changed` 時，zh-TW/en × 1440/390 均顯示「拓樸已核准 ✗」，不再全 ✓。 |
+| P2-7 analysis/validation waiting | **有實際進度 UI，但未結案**。`app/progress.py`、`ImportPage.tsx:137-149,370-389`、`ReportPage.tsx:303-311,378-380` 會顯示工作中／失敗階段與未到達；假模型拒絕、假驗證例外兩語兩尺寸共 8 個失敗畫面正確顯示到達／未到達且無水平溢出。然而上述兩個新 P1 使驗證進度仍可說錯。 |
+| P3 五項 | **主要刪併已套用**：不可執行的通用 blocker 刪除；trace 無 run 區塊刪除、checklist blocker 不再在 Standing 重述；chain row 不再重述 hand-over；Report 原因 group 留理由與數量、名稱留表格；Deploy 無計畫／無檔 notice 留原因與下一步。見 `provenance.py:141-149`、`PocPage.tsx:315-318,335-360,448-455`、`ReportPage.tsx:343-351,421-437`、`DeployPage.tsx:277-309`。 |
+
+### 最後的冗贅盤點（不影響 verdict）
+
+1. PoC trace `apps/web/src/pages/PocPage.tsx:304-318`：標題 status「未測」、三種事實中的 Tested「未執行」、Standing「未執行」仍重述同一狀態；保留三事實，但無 run 時可省略 Standing 的純狀態，或讓標題 pill 不重複它。Deployed fact 的「沒有執行中的部署紀錄」又在 Target precondition 的 detail 重述；保留後者做待處理依據，前者只顯示「主機未確認」等不同層級的資訊。
+2. PoC plan 表 `PocPage.tsx:125-135` 的 Strategy「不可執行」與 Standing「這裡不執行」對同一步仍近義；具體不可執行原因已留在 Strategy，可只在 Standing 顯示需要使用者處理的不同 blocker。
+3. Deploy `DeployPage.tsx:277-309` 的未核准／缺檔 checklist 行與緊接 notice 標題仍有少量近義重複；notice 的行動按鈕有用，可把按鈕接在未成立的清單行並移除同義標題。Report 的 reason count 與明細表各有用途；Round 2 手機清單、圖例及 Topology/Flow 已合併的項目未再看到新的重複實作。
+4. Import/Report 新進度 `ImportPage.tsx:370-389`、`ReportPage.tsx:378-381` 的 Busy spinner 與目前階段 spinner 會同時顯示；保留 elapsed timer 與階段名稱，只需一個動態指示。
+
+### DOES IT WORK：指令、數量、介面與界線
+
+- 全量 pytest：**1500 passed、8 skipped、2 deselected、166 subtests passed、2 warnings**（126.88s）。執行本檔前段「測試指令」的完整 `env -i ... python - <<'PY' ... pytest.main(['-q','-rs','-p','no:cacheprovider', '--deselect='+f+'LocalComposeIntegrationTests::test_two_container_up_status_validate_down', '--deselect='+f+'HostIsolationIntegrationTests::test_container_on_generated_lab_network_cannot_reach_a_host_service']) ... PY`，原指令與 Docker 拒絕 wrapper 不變；8 skipped 包含 7 真 Docker、1 PVE。
+- Acceptance：同一 `env -i`／Docker 拒絕 wrapper，`pytest.main(['-q','-rs','-p','no:cacheprovider','tests/acceptance'])`：**10 passed、2 warnings**（11.74s）。
+- Playwright：本檔前段的暫存目錄＋固定假 LLM wrapper，`node_modules/.bin/playwright test e2e/auth.spec.ts e2e/inventory-panel.spec.ts e2e/mobile-rwd.spec.ts e2e/motion.spec.ts e2e/qa-fixes.spec.ts --grep-invert '版本依據與平台閘道' --reporter=list --output=<temporary>/output`：**37 passed、7 skipped、0 failed**（44 個，46.8s）。7 跳過的固定平台狀態案例未冒充成功；含 360/390/430px 手機檢查。
+- `cd apps/web` 後 `npm run typecheck`、`npm run i18n:check`、`node_modules/.bin/vite build --outDir <temporary>/dist`：**3/3 exit 0**；i18n **1941 keys／48 source files／0 hard-coded strings**，3 個既有 hint 鍵可能未引用；Vite **2186 modules**，只有既有大型 chunk 警告。
+- 暫存 FastAPI＋build 後靜態 Web，固定 Equifax 假環境：**Import、PoC、Report、Deploy × zh-TW/en × 1440/390 = 16 頁面視圖**，另 PoC trace dialog 4 視圖，0 JS exception、0 全頁水平 overflow；dialog 手機 `scrollWidth=clientWidth=350`。Import/Report 的假失敗各 4 視圖，stage/card 0 水平 overflow；Deploy stale approval 4 視圖。暫存服務停止、假 lab 清空；未連真 Docker/PVE。新增英中訊息相互對應，未見缺鍵。
+- 在記憶體執行 `git show cd393f0:apps/api/app/validator/runner.py` 與舊 trace 模組，對同一假 Equifax 資料比新舊 report levels／14 check verdicts／fidelity 類別及 trace 的 chain／步驟 verdict：**全相同**；兩版均 `env_build=PASS, behavior_repro=PASS, full_chain=PARTIAL`。新 `validate_chain(explain=...)` 只填原因，原判定回傳碼與不帶 explain 的呼叫一致；`progress.stage()` 無改 verdict 分支。來源 `git diff --check cd393f0..332a280` 通過，無 package/lock/requirements 變更。固定 ARTEX 版 `5f949de9` 的 32-token 靜態比對：本 diff 新增程式片段 **12,959** 個視窗、ARTEX 選取檔 **2,862** 個、**0 命中**（字面抽樣，非法律鑑定）。
+
+### 後續
+
+先修兩個進度 P1 並補「攻擊 probe 尚未結束」與「兩次同情境重疊」的驗收測試，再改錯誤提示方向。其後可做上列 P3 文案精簡。**可帶入部署維運的 follow-up**：`app/progress.py:23-26,95-117` 的 stage records 只存在單一 server process、最多 200 筆；重啟／多 worker 查不到舊紀錄時須顯示「無紀錄」，不得補造已完成階段。這個保存界線本身可接受，但每批身份與讀取一致性必須先修。

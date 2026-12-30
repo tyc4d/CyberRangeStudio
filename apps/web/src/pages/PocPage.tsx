@@ -131,7 +131,9 @@ function PlanTable({ plan, actionName, steps, onTrace, selected, onToggle, onAll
                 <td className="mono" data-label={t("poc.col.cve")}>{it.cve ?? "—"}</td>
                 <td data-label={t("poc.col.target")}><PlannedTarget step={steps.get(it.action_id)} item={it} /></td>
                 {/* Where the step stands now and what stops it: the missing precondition or evidence, by name. */}
-                <td data-label={t("wt.col")} style={{ fontSize: 14 }}>{steps.get(it.action_id) ? <WaitingLine waiting={steps.get(it.action_id)!.waiting} name={(id) => actionName.get(id) ?? id} status={statusLabel} /> : "—"}</td>
+                <td data-label={t("wt.col")} style={{ fontSize: 14 }}>{/* "Not executable" is already in the Method column with its reason. */}
+                  {steps.get(it.action_id) && !(it.strategy === "not_executable" && !steps.get(it.action_id)!.waiting.blockers.length)
+                    ? <WaitingLine waiting={steps.get(it.action_id)!.waiting} name={(id) => actionName.get(id) ?? id} status={statusLabel} /> : "—"}</td>
                 <td>{steps.has(it.action_id) && <TraceButton name={name} onClick={() => onTrace(it.action_id)} />}</td>
               </tr>
             );
@@ -314,7 +316,8 @@ function StepTraceBody({ scenarioId, step, actionName, onReload }: { scenarioId:
 
       <TraceSection title={t("wt.h.needs")}>
         {/* The list below states each precondition once; the line above it adds only what the list cannot say. */}
-        <WaitingLine waiting={step.waiting} name={name} status={statusLabel} omit={IN_CHECKLIST} />
+        {/* With no run, "Tested: not run" above is the state; only what stops the step is added here. */}
+        <WaitingLine waiting={step.waiting} name={name} status={statusLabel} omit={IN_CHECKLIST} bare={!p} />
         <div style={{ marginTop: 6 }}><Preconditions items={step.preconditions} name={name} status={statusLabel} /></div>
       </TraceSection>
 

@@ -78,24 +78,61 @@ def test_a_validation_with_no_deployment_stops_at_its_precondition(monkeypatch):
     client = TestClient(main.app)
     monkeypatch.setattr(validate.store, "get", lambda sid: {"id": sid})
     monkeypatch.setattr(validate.manager, "do_status", lambda sid: {"state": "not_created"})
-    assert client.post("/api/validate/s1/run").status_code == 400
-    record = client.get("/api/validate/s1/progress").json()
-    assert states(record)[:2] == [("precondition", "failed"), ("environment", "not_reached")]
+    assert client.post("/api/validate/s1/run?progress_id=run00001").status_code == 400
+    record = client.get("/api/validate/s1/progress/run00001").json()
+    assert states(record) == [("precondition", "failed"), ("environment", "not_reached"), ("probes", "not_reached"),
+                              ("rollup", "not_reached")]
     assert record["error_code"] == "not_deployed"
-    # a run that gets through records every stage it reached, from the runner itself
+    # a run with no id records nothing, and no id reads another run
+    assert client.post("/api/validate/s1/run").status_code == 400
+    assert client.get("/api/validate/s1/progress/run00002").json() == {"state": "none", "stages": []}
+    assert client.get("/api/validate/s1/progress/x").status_code == 422
+
+
+def test_two_overlapping_runs_of_one_scenario_keep_their_own_stages(monkeypatch):
+    """Review P1: B starts after A and ends first. A must still read as running, at its own stage."""
+    import threading
+    from app.routers import validate
+
+    client = TestClient(main.app)
+    monkeypatch.setattr(validate.store, "get", lambda sid: {"id": sid})
     monkeypatch.setattr(validate.manager, "do_status", lambda sid: {"state": "running"})
+    a_in_environment, release_a = threading.Event(), threading.Event()
+    calls = []
 
     def fake_run(sid):
-        for name in ("environment", "behavior"):
-            progress.stage(name)
-        mid.update(progress.read(f"validation:{sid}"))
-        for name in ("paths", "rollup"):
-            progress.stage(name)
+        first = not calls
+        calls.append(1)
+        progress.stage("environment")
+        if first:                      # run A stops here until B has started and ended
+            a_in_environment.set()
+            assert release_a.wait(5)
+        progress.stage("probes")
+        progress.stage("rollup")
         return {"ok": True}
 
-    mid: dict = {}
     monkeypatch.setattr(validate.runner, "run", fake_run)
-    assert client.post("/api/validate/s1/run").status_code == 200
-    assert states(mid) == [("precondition", "done"), ("environment", "done"), ("behavior", "running"),
-                           ("paths", "not_reached"), ("rollup", "not_reached")]
-    assert {s["state"] for s in client.get("/api/validate/s1/progress").json()["stages"]} == {"done"}
+    a = threading.Thread(target=lambda: client.post("/api/validate/s1/run?progress_id=runAAAAA"))
+    a.start()
+    assert a_in_environment.wait(5)
+    assert client.post("/api/validate/s1/run?progress_id=runBBBBB").status_code == 200     # B, whole run
+    read = lambda run: client.get(f"/api/validate/s1/progress/{run}").json()
+    assert read("runBBBBB")["state"] == "done"
+    during = read("runAAAAA")
+    assert during["state"] == "running" and states(during) == [
+        ("precondition", "done"), ("environment", "running"), ("probes", "not_reached"), ("rollup", "not_reached")]
+    release_a.set()
+    a.join()
+    assert read("runAAAAA")["state"] == "done" and {s["state"] for s in read("runAAAAA")["stages"]} == {"done"}
+    # An id that was used before is never written again: the old record stays as it ended.
+    monkeypatch.setattr(validate.manager, "do_status", lambda sid: {"state": "not_created"})
+    assert client.post("/api/validate/s1/run?progress_id=runAAAAA").status_code == 400
+    assert read("runAAAAA")["state"] == "done"
+
+
+def test_a_reused_key_records_nothing_and_touches_no_other_record():
+    with progress.track("outer", ["a", "b"]):
+        progress.stage("a")
+        with progress.track("outer", ["x"]):     # the same id again
+            progress.stage("x")
+        assert states(progress.read("outer")) == [("a", "running"), ("b", "not_reached")]

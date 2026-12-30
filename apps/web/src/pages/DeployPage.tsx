@@ -267,6 +267,11 @@ function Body({ ir }: { ir: ScenarioIR }) {
   // Nothing was ever generated and nothing is running: a down would only fail and add a failed record.
   const downBlock = iacMissing && liveContainers === 0 && state !== "running" ? t("dp.block.down") : undefined;
 
+  const noPlan = refusalCode === "no_plan" || (!ir.environment_plan && !approvalBackendRefused);
+  // Not approved in the plain sense (never approved), as distinct from an approval that went stale.
+  const notApprovedPlain = refusalCode === "no_plan" || refusalCode === "not_approved" || (!approved && !approvalBackendRefused);
+  const toTopology = <Link to="/topology"><button className="primary small">{t("dp.n.toTopology")}</button></Link>;
+
   return (
     <div className="page">
       <PageHead title={t("dp.title")} desc={t("dp.desc")}>
@@ -280,9 +285,12 @@ function Body({ ir }: { ir: ScenarioIR }) {
           <div className="muted" style={{ fontSize: 13, marginBottom: 4 }}>{t("dp.cond.title")}</div>
           <Checklist items={[
             // The same gate that enables Start: the backend's refusal first, the plan's own mark only when the backend agrees.
-            { label: t("dp.cond.plan"), state: refusalCode === "no_plan" || !ir.environment_plan ? "unmet" : "met" },
-            { label: t("dp.cond.approved"), state: approvalBackendRefused || staleApprovalRejected || !approved ? "unmet" : gateRead ? "met" : "pending" },
-            { label: t("dp.cond.files"), state: iac.loading ? "pending" : iacMissing || iacBlocked || !!iac.error ? "unmet" : "met" },
+            // An unmet row says why and carries its next step; no notice repeats it below.
+            noPlan ? { label: t("dp.n.noPlan"), state: "unmet", action: toTopology } : { label: t("dp.cond.plan"), state: "met" },
+            notApprovedPlain && !noPlan ? { label: t("dp.n.notApproved"), state: "unmet", action: toTopology }
+              : { label: t("dp.cond.approved"), state: noPlan || approvalBackendRefused || staleApprovalRejected || !approved ? "unmet" : gateRead ? "met" : "pending" },
+            approved && iacMissing ? { label: t("dp.n.noFiles"), state: "unmet", action: <Link to="/iac"><button className="primary small">{t("dp.n.toFiles")}</button></Link> }
+              : { label: t("dp.cond.files"), state: iac.loading ? "pending" : iacMissing || iacBlocked || !!iac.error ? "unmet" : "met" },
             ...(isProxmox ? [{ label: t("dp.cond.runtime"), state: (preflight.loading && !pf ? "pending" : pveUnavailable || preflight.error ? "unmet" : "met") as "met" | "unmet" | "pending" }] : []),
           ]} />
         </div>
@@ -292,12 +300,13 @@ function Body({ ir }: { ir: ScenarioIR }) {
           {approvalMessage(authoritativeApproval) ?? t("dp.approval.stalePreventiveBody")}
         </Notice>
       )}
-      {(refusalCode === "no_plan" || refusalCode === "not_approved" || (!approved && !approvalBackendRefused)) && (
-        <Notice kind="warn" title={refusalCode === "no_plan" || (!ir.environment_plan && !approvalBackendRefused) ? t("dp.n.noPlan") : t("dp.n.notApproved")}
+      {/* With the list on screen its rows say this. The notices are for a running range, where the list is not drawn. */}
+      {state === "running" && (noPlan || notApprovedPlain) && (
+        <Notice kind="warn" title={noPlan ? t("dp.n.noPlan") : t("dp.n.notApproved")}
           action={<Link to="/topology"><button className="primary small">{t("dp.n.toTopology")}</button></Link>}>
         </Notice>
       )}
-      {approved && iacMissing && (
+      {state === "running" && approved && iacMissing && (
         <Notice kind="warn" title={t("dp.n.noFiles")}
           action={<Link to="/iac"><button className="primary small">{t("dp.n.toFiles")}</button></Link>}>
         </Notice>

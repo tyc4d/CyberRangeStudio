@@ -751,7 +751,10 @@ def run(scenario_id: str) -> dict[str, Any]:
                 checks.append(check)
 
     connectivity_by_index: dict[int, dict[str, Any]] = {}
-    progress.stage("behavior")
+    # Connection, behavior and isolation probes run interleaved in the loops below (an attack probe
+    # runs inside the loop over the plan's connections). They are one stage: it ends only when the
+    # last probe has returned, so "behavior done" is never shown before the attack probe ran.
+    progress.stage("probes")
     # service_behavior = benign liveness (HTTP 200 / pg_isready): LIVENESS evidence only.
     # attack_behavior  = action-specific attack probes: these alone drive behavior_repro.
     service_behavior_by_index: dict[int, dict[str, Any]] = {}
@@ -768,7 +771,6 @@ def run(scenario_id: str) -> dict[str, Any]:
             for host in hosts:
                 if _host_ref_eq(tref, host["id"]):
                     actions_by_host.setdefault(host["id"], []).append(action["id"])
-    progress.stage("paths")
     for index, connection in enumerate(plan_connections, start=1):
         source, target = connection["from_host"], connection["to_host"]
         port = connection.get("port")

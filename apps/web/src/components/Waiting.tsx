@@ -36,17 +36,18 @@ export const IN_CHECKLIST = ["predecessor", "handover", "handover_not_recorded",
 export const HANDOVERS = ["handover", "handover_not_recorded"];
 
 /** State and what stops the step, for a table cell or a row. `omit` leaves out blockers that are stated next to it. */
-export function WaitingLine({ waiting, name, status, omit = [] }: { waiting: StepTrace["waiting"]; name: (id: string) => string; status: (s: PocCheckStatus) => string; omit?: string[] }) {
+export function WaitingLine({ waiting, name, status, omit = [], bare = false }: { waiting: StepTrace["waiting"]; name: (id: string) => string; status: (s: PocCheckStatus) => string; omit?: string[]; bare?: boolean }) {
   return (
     <div className="wt-line">
-      <WaitingState waiting={waiting} />
+      {/* bare: the state word is already on screen right beside this line; only what stops the step is added. */}
+      {!bare && <WaitingState waiting={waiting} />}
       {waiting.blockers.filter((b) => !omit.includes(b.key)).map((b, i) => <div key={i} className="muted" data-testid="wt-blocker">{blockerText(b, name, status)}</div>)}
     </div>
   );
 }
 
 /** A list of conditions, each met or not, in words. Used for a step's preconditions and for a page's start conditions. */
-export function Checklist({ items }: { items: { label: ReactNode; state: "met" | "unmet" | "pending" | "unknown"; note?: ReactNode }[] }) {
+export function Checklist({ items }: { items: { label: ReactNode; state: "met" | "unmet" | "pending" | "unknown"; note?: ReactNode; action?: ReactNode }[] }) {
   return (
     <ul className="wt-list" data-testid="wt-checklist">
       {items.map((item, i) => (
@@ -54,6 +55,7 @@ export function Checklist({ items }: { items: { label: ReactNode; state: "met" |
           <span className="wt-mark" aria-hidden>{item.state === "met" ? "✓" : item.state === "pending" ? "…" : item.state === "unknown" ? "?" : "✗"}</span>
           <span className="sr-only">{t(item.state === "met" ? "wt.met" : item.state === "pending" ? "wt.pending" : item.state === "unknown" ? "wt.unknown" : "wt.unmet")}</span>
           <span style={{ flex: 1, minWidth: 0 }}>{item.label}{item.note && <span className="muted"> {item.note}</span>}</span>
+          {item.action}
         </li>
       ))}
     </ul>
@@ -71,7 +73,8 @@ export function Preconditions({ items, name, status }: { items: TracePreconditio
       label: t(PRECONDITION[c.kind], { step: c.action_id ? name(c.action_id) : "", carried: carriedText(c.carried) }),
       note: c.kind === "predecessor" && c.status ? status(c.status)
         : c.kind === "handover" ? t(c.state === "met" ? "wt.h.verified" : c.recorded ? "wt.h.unverified" : "wt.h.notRecorded")
-        : c.detail && DETAIL.includes(c.detail) ? t(`wt.d.${c.detail}` as MsgKey) : undefined,
+        // The target's detail is the "Deployed" fact shown above the list; it is not said twice.
+        : c.kind !== "target" && c.detail && DETAIL.includes(c.detail) ? t(`wt.d.${c.detail}` as MsgKey) : undefined,
     }))} />
   );
 }
@@ -133,10 +136,10 @@ export function useFlowProgress(read: (() => Promise<FlowRecord>) | null, busy: 
 }
 
 const FLOW_STATE: Record<FlowRecord["stages"][number]["state"], { key: MsgKey; mark: string; css: string }> = {
-  done: { key: "fl.s.done", mark: "✓", css: "ok" }, running: { key: "fl.s.running", mark: "", css: "running" },
+  done: { key: "fl.s.done", mark: "✓", css: "ok" }, running: { key: "fl.s.running", mark: "▸", css: "running" },   // no second spinner: the elapsed timer beside it moves
   failed: { key: "fl.s.failed", mark: "✗", css: "failed" }, not_reached: { key: "fl.s.not_reached", mark: "–", css: "skipped" },
 };
-const FLOW_STAGES = ["parse", "analyze", "extract", "synthesis", "review", "context", "build", "check", "store", "precondition", "environment", "behavior", "paths", "rollup"];
+const FLOW_STAGES = ["parse", "analyze", "extract", "synthesis", "review", "context", "build", "check", "store", "precondition", "environment", "probes", "rollup"];
 const FLOW_ERRORS = ["source_unreadable", "analysis_refused", "model_call_failed", "result_not_valid", "stored_result_not_valid", "not_deployed", "scenario_missing", "plan_not_deployable", "error"];
 
 /** The stages of a long request, as the server recorded them: finished, in progress, failed, or not reached. No percentage. */
@@ -148,7 +151,7 @@ export function FlowStages({ record }: { record: FlowRecord }) {
       <ol className="deploy-steps">
         {record.stages.map((s) => (
           <li key={s.id} data-state={FLOW_STATE[s.state].css} data-stage={s.id} aria-current={s.state === "running" ? "step" : undefined}>
-            <span className="deploy-steps__mark" aria-hidden>{s.state === "running" ? <span className="spinner" /> : FLOW_STATE[s.state].mark}</span>
+            <span className="deploy-steps__mark" aria-hidden>{FLOW_STATE[s.state].mark}</span>
             <span className="deploy-steps__name">{label(s.id)}</span>
             <span className="deploy-steps__state">{t(FLOW_STATE[s.state].key)}</span>
           </li>

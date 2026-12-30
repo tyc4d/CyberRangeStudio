@@ -17,7 +17,7 @@ Review: `docs/artex-round3-review.md` (on 78e0143 + cd393f0). Every item, with i
 | 4 | "Deployed" was taken from a scenario-level record for any host of today's plan | One source per value. `verified_at_run`: only the ownership check of a run that is this job's selected run. A scenario record alone gives `scenario_record_only` ("on record for the scenario; no record confirms this host") and the target precondition is `unknown` (shown as "?"), not met. | `test_a_host_added_to_the_plan_after_the_deployment_is_not_called_deployed`, `test_a_waiting_step_names_the_step_it_waits_for` |
 | 5 | A step of an ended batch read "Waiting" | `waiting()` gets the job state. `waiting` only while the batch is pending or running; an ended batch gives `not_run` with `batch_ended` and the state (done, cancelled, error); no batch gives `not_run`. | `test_a_step_of_an_ended_batch_is_not_waiting` |
 | 6 | Deploy list ticked "approved" from plan metadata while the backend refused | The row uses the same gate as the Start button: the backend refusal first; "met" only when the backend has answered and does not refuse; "being checked" before it answers. | browser case `deploy-stale` (plan says approved, backend says `scenario_changed`) × zh-TW/en × 1440/390 |
-| 7 | No waiting display for analysis and validation | `app/progress.py` records the stage a request is in at the points where the code reaches it (never from a timer or an expected order): analysis `parse → analyze | extract → synthesis → review → context → build → check → store`, validation `precondition → environment → behavior → paths → rollup`. A failure records the stage and a fixed code. Read with `GET /api/ingest/analyze/progress/{id}` and `GET /api/validate/{id}/progress` (instructor only). Import and Report show the stages while the request runs and, after a failure, the stage it stopped at and why; a stage not reached reads "Not reached". | `apps/api/app/test_progress.py` (5 tests); browser cases `analysis-stopped`, `validation-stopped` |
+| 7 | No waiting display for analysis and validation | `app/progress.py` records the stage a request is in at the points where the code reaches it (never from a timer or an expected order): analysis `parse → analyze | extract → synthesis → review → context → build → check → store`, validation `precondition → environment → probes → rollup` (see the second review below). A failure records the stage and a fixed code. Read with `GET /api/ingest/analyze/progress/{id}` and `GET /api/validate/{id}/progress/{progress_id}` (instructor only). Import and Report show the stages while the request runs and, after a failure, the stage it stopped at and why; a stage not reached reads "Not reached". | `apps/api/app/test_progress.py` (5 tests); browser cases `analysis-stopped`, `validation-stopped` |
 
 A defect found by the browser case and fixed: the request id used `crypto.randomUUID`, which does not exist on a plain-http page.
 
@@ -38,3 +38,28 @@ A defect found by the browser case and fixed: the request id used `crypto.random
 - The stages inside one model call are not visible; a stage is as fine as the code's own steps.
 
 Also: the chain header shows "Order correct" only when the flag is true. A false flag has several causes, so it is not drawn as a wrong order; the reasons box names the rule.
+
+---
+
+# Second review (on 332a280) — fixes
+
+Review: section '複審 332a280' in `docs/artex-round3-review.md`.
+
+| Item | Fix | Test |
+|---|---|---|
+| P1 — "behavior done" was shown before the attack probe ran | The attack probe runs inside the loop over the plan's connections, so connection, behavior and isolation probes are interleaved. They are now ONE stage, `probes`, which is "running" until the last probe returned. No stage claims behavior apart from its probes. Verdicts are untouched. | `test_no_stage_reads_done_while_the_attack_probe_is_still_running` (the fake probe reads the record from inside its own call: `probes` is running, `rollup` not reached) |
+| P1 — overlapping runs of one scenario shared one record | Each run has its own id, made by the page that starts it: `POST /api/validate/{id}/run?progress_id=…`, read with `GET /api/validate/{id}/progress/{progress_id}`. There is no "latest run of the scenario" read. A record is written only by the request that opened it; an id that was used before records nothing and is never overwritten. A run with no id records nothing. The Report page reads only the id of the run it started, so it cannot show an earlier run's "done". | `test_two_overlapping_runs_of_one_scenario_keep_their_own_stages` (B starts after A and ends first; A still reads running at its own stage), `test_a_reused_key_records_nothing_and_touches_no_other_record`; browser case `validation-stopped` (another run reads "done"; the page shows its own failed run) |
+| P2 — the generic failure text said "above", the message is below | The text names no direction: "See the error message." Both languages. | browser check |
+
+Redundancy list of the second review:
+
+| # | Change |
+|---|---|
+| 1 | Trace dialog with no run: the standing line shows only what stops the step, not the state word again ("Tested: not run" is the state). The target precondition no longer repeats the "Deployed" fact as its note. |
+| 2 | Plan table: a not-executable step shows "—" under Standing; the Method column has the state and its reason. |
+| 3 | Deploy: an unmet row of the list says why and carries its button (no plan, not approved, no files). The notices for these three are drawn only when the list is not (a running range). The stale-approval, failed-check and runtime notices stay: each has its own reason text. |
+| 4 | Stage list: the stage in progress has a static mark; the only moving indicator is the one beside the elapsed time. |
+
+Follow-up for operations (not a defect of this change): stage records live in one server process, newest 200.
+With several worker processes a read can reach a process that does not hold the record; the answer is then
+`state: none` and the page shows no stages. It never shows stages that were not recorded.

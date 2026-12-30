@@ -1,5 +1,5 @@
 """Module 8: harmless local service, network, dependency, and behavior checks."""
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 
 from app import progress, store
 from app.auth import STAFF_ONLY
@@ -18,21 +18,25 @@ def _validate(scenario_id: str) -> str:
         raise HTTPException(status_code=422, detail=exc.errors)
 
 
-VALIDATION_STAGES = ["precondition", "environment", "behavior", "paths", "rollup"]
+VALIDATION_STAGES = ["precondition", "environment", "probes", "rollup"]
+_PROGRESS_ID = r"^[A-Za-z0-9_-]{8,64}$"
 
 
-@router.get("/{scenario_id}/progress")
-def validation_progress(scenario_id: str):
-    """The stages the current or last validation run of this scenario reached. Fixed words only."""
-    return progress.read(f"validation:{_validate(scenario_id)}")
+@router.get("/{scenario_id}/progress/{progress_id}")
+def validation_progress(scenario_id: str, progress_id: str = Path(pattern=_PROGRESS_ID)):
+    """The stages ONE validation run reached: the run started with this ``progress_id``. Fixed words only.
+
+    There is no "latest run of the scenario" read: two runs can overlap, and a page must see its own.
+    """
+    return progress.read(f"validation:{_validate(scenario_id)}:{progress_id}")
 
 
 @router.post("/{scenario_id}/run")
-def run_validation(scenario_id: str):
+def run_validation(scenario_id: str, progress_id: str | None = Query(default=None, pattern=_PROGRESS_ID)):
     scenario_id = _validate(scenario_id)
     if store.get(scenario_id) is None:
         raise HTTPException(status_code=404, detail="找不到情境")
-    with progress.track(f"validation:{scenario_id}", VALIDATION_STAGES):
+    with progress.track(f"validation:{scenario_id}:{progress_id}" if progress_id else None, VALIDATION_STAGES):
         progress.stage("precondition")
         # `compose ps` reports `not_created` when no successful deployment exists;
         # check this before the validator can mislabel it as an environment failure.

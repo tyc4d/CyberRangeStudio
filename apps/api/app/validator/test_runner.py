@@ -120,7 +120,7 @@ class ValidationRunnerTests(unittest.TestCase):
         self.assertEqual(by_id["service-up-db"]["target"]["kind"], "original")
         self.assertEqual(by_id["service-up-db"]["target"]["deployed"], "oss-postgres")
 
-    def _fake_probe_report(self, actions, relations=(), reason="a1", chain_passes=False, web=None):
+    def _fake_probe_report(self, actions, relations=(), reason="a1", chain_passes=False, web=None, probe=None):
         """Module 8 with one FAKE attack probe that always passes. It checks the roll-up only;
         nothing is attacked and a PASS here is not a real test result."""
         temporary = tempfile.TemporaryDirectory(prefix="cr-validator-unit-")
@@ -146,11 +146,33 @@ class ValidationRunnerTests(unittest.TestCase):
                     "returncode": 0, "stdout": "python-runtime-ok accepting connections 16.16", "stderr": ""}), \
                 patch.object(runner, "_attack_isolation_ok", return_value=(True, "QA fake")), \
                 patch.object(runner, "_ATTACK_PROBES",
-                             {"vuln-struts2-s2-045": lambda *a: ("PASS", "QA", "fake observation", True)}), \
+                             {"vuln-struts2-s2-045": probe or (lambda *a: ("PASS", "QA", "fake observation", True))}), \
                 patch.object(runner, "_ATTACK_PROBE_TECHNIQUE", {"vuln-struts2-s2-045": "T1190"}), \
                 patch.object(runner, "_module9_chain_passes", return_value=(chain_passes, "j" * 32)) as module9:
             report = runner.run("runner-test")
         return report, {check["id"]: check for check in report["checks"]}, module9
+
+    def test_no_stage_reads_done_while_the_attack_probe_is_still_running(self):
+        """Round 3 second review P1: the stage that holds the attack probe is 'running' until the probe returned."""
+        from app import progress
+
+        seen = {}
+
+        def probe(*args):
+            seen.update(progress.read("validation:probe-test"))     # read while the probe has not returned
+            return "PASS", "QA", "fake observation", True
+
+        one = [{"id": "a1", "name": "QA-one", "target_host_ref": "web", "attack_technique": "T1190"}]
+        with patch.object(progress, "_records", type(progress._records)()):
+            with progress.track("validation:probe-test", ["precondition", "environment", "probes", "rollup"]):
+                progress.stage("precondition")
+                report, checks, _ = self._fake_probe_report(one, probe=probe)
+            after = progress.read("validation:probe-test")
+        self.assertEqual([(s["id"], s["state"]) for s in seen["stages"]],
+                         [("precondition", "done"), ("environment", "done"), ("probes", "running"), ("rollup", "not_reached")])
+        self.assertNotIn("behavior", [s["id"] for s in after["stages"]])     # no stage claims behavior apart from its probes
+        self.assertEqual({s["state"] for s in after["stages"]}, {"done"})
+        self.assertEqual((checks["attack-1"]["status"], report["levels"]["behavior_repro"]), ("PASS", "PASS"))
 
     def test_one_probe_never_makes_the_whole_chain_pass(self):
         """Review 07: module 8 alone cannot say the chain passed; module 9's rules decide."""
