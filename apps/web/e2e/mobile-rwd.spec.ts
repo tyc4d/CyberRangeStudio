@@ -162,7 +162,7 @@ test.describe("phone layout (read-only)", () => {
     const writes = await openReadOnly(page, "/deploy");
     await expect(page.getByTestId("multi-network-note")).toHaveText(L("sg.lg.member"));
     // The host is drawn once, in its first segment; a thin line links it to its other segment.
-    await expect(page.locator(".placement-host", { hasText: plan.hosts[0].role || plan.hosts[0].id })).toHaveCount(1);
+    await expect(page.locator(".placement-panel [data-testid='sg-host']", { hasText: plan.hosts[0].role || plan.hosts[0].id })).toHaveCount(1);
     expect(writes).toEqual([]);
   });
 

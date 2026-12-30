@@ -47,6 +47,7 @@ export function PlacementPanel({
   containers,
   connections = NO_CONNECTIONS,
   blocked = NO_BLOCKED,
+  allowRules,
   target,
   actual,
   backend,
@@ -60,6 +61,8 @@ export function PlacementPanel({
   connections?: EnvConnection[];
   /** Paths the plan requires blocked, drawn like on the Topology page. */
   blocked?: BlockedPath[];
+  /** How many allow rules the plan has (the access boundary on the graph shows this number). */
+  allowRules?: number;
   target?: PlacementTarget;
   actual?: ActualPlacement;
   backend?: string;
@@ -71,6 +74,8 @@ export function PlacementPanel({
     .map((container) => [container.service!, container])), [containers]);
   // The same scenario graph as the Topology page, with what the runtime reports for each host on top of it.
   const plan = useMemo<PlanX>(() => ({ hosts, networks, connections, verify_blocked: blocked }), [hosts, networks, connections, blocked]);
+  // The graph is rebuilt when the CONTENT of the plan changes (a renamed host, a moved service), not only its size.
+  const planKey = useMemo(() => JSON.stringify([hosts, networks, connections, blocked]), [hosts, networks, connections, blocked]);
   const hostState = useMemo(() => (h: HostX): Overlay => {
     if (statusLoading && !containers.length && !state) return { tone: "muted", label: t("pl.st.loading") };
     if (statusError && !containers.length) return { tone: "muted", label: t("pl.st.failed") };
@@ -109,7 +114,6 @@ export function PlacementPanel({
       <header className="placement-panel__header">
         <div>
           <h2>{t("pl.title")}</h2>
-          <p>{t("pl.desc")}</p>
         </div>
         <div className="placement-chips">
           <span className="placement-live-state">
@@ -132,7 +136,7 @@ export function PlacementPanel({
 
       {hosts.length === 0 ? <div className="placement-empty">{t("pl.noHosts")}</div> : (
         <div style={{ padding: "0 16px 16px" }}>
-          <ScenarioGraph plan={plan} planKey={`${hosts.length}:${networks.length}:${connections.length}:${blocked.length}`} hostClass="placement-host"
+          <ScenarioGraph plan={plan} planKey={planKey} allowRules={allowRules}
             hostState={hostState} stateLegend={t("sg.lg.deploy")}
             detail={(host) => {
               const container = servicesByHost.get(host.id);

@@ -45,7 +45,7 @@ export function planStatus(h: HostX): { cls: "ok" | "sub" | "no" | "unknown"; ti
   return { cls: "unknown", title: t("tp.st.unknown") };
 }
 
-interface ZoneData { net?: EnvNetwork; w: number; h: number; zoneKey: string; collapsed: boolean; count: number; tones: Tone[]; onToggle: (key: string) => void }
+interface ZoneData { net?: EnvNetwork; w: number; h: number; zoneKey: string; collapsed: boolean; count: number; tones: Tone[]; inside: { allowed: number; blocked: number }; onToggle: (key: string) => void }
 function ZoneNode({ data }: NodeProps<ZoneData>) {
   const n = data.net;
   const Chevron = data.collapsed ? ChevronRight : ChevronDown;
@@ -62,6 +62,11 @@ function ZoneNode({ data }: NodeProps<ZoneData>) {
         {data.collapsed && <span data-testid="sg-zone-count">{t("sg.hosts", { n: data.count })}</span>}
         {data.collapsed && data.tones.map((tone, i) => <i key={i} className="sg-dot" style={{ background: TONE_COLOR[tone] }} aria-hidden />)}
       </div>
+      {/* Paths with both ends inside a collapsed segment have no line to show. They are counted here, so a path
+          that still has to be reviewed is never simply gone. */}
+      {data.collapsed && (data.inside.allowed > 0 || data.inside.blocked > 0) && (
+        <div className="tzone-inside" data-testid="sg-zone-inside">{t("sg.inside", { allowed: data.inside.allowed, blocked: data.inside.blocked })}</div>
+      )}
     </div>
   );
 }
@@ -89,14 +94,14 @@ function OutsideNode() {
   );
 }
 
-function HostNode({ data, selected }: NodeProps<{ host: EnvHost; state?: Overlay; hostClass?: string }>) {
+function HostNode({ data, selected }: NodeProps<{ host: EnvHost; state?: Overlay }>) {
   const h = data.host as HostX;
   const Icon = hostIcon(h);
   const st = planStatus(h);
   return (
     <div className="thost-wrap">
       <Handle type="target" position={Position.Left} id="l" className="thandle" isConnectable={false} />
-      <article className={`thost ${data.hostClass ?? ""} ${selected ? "is-selected" : ""}`} data-testid="sg-host" style={data.state ? { borderLeft: `4px solid ${TONE_COLOR[data.state.tone]}` } : undefined}>
+      <article className={`thost ${selected ? "is-selected" : ""}`} data-testid="sg-host" style={data.state ? { borderLeft: `4px solid ${TONE_COLOR[data.state.tone]}` } : undefined}>
         <div className="thost-icon"><Icon size={20} strokeWidth={2} /><span className={`tdot ${st.cls}`} title={st.title} aria-label={st.title} role="img" /></div>
         <div className="thost-body">
           <div className="thost-name">{h.role}<span className="thost-id">({h.id})</span></div>
@@ -129,8 +134,12 @@ function HostNode({ data, selected }: NodeProps<{ host: EnvHost; state?: Overlay
 }
 const nodeTypes = { zone: ZoneNode, gateway: GatewayNode, outside: OutsideNode, host: HostNode };
 
-function PlannedEdge({ id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, style, markerEnd, label, data }: EdgeProps<{ draw?: boolean; tone?: string; color?: string }>) {
-  const [d, lx, ly] = getBezierPath({ sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition });
+function PlannedEdge({ id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, style, markerEnd, label, data }: EdgeProps<{ draw?: boolean; tone?: string; color?: string; track?: number }>) {
+  // Lines between the same two boxes each get their own track (curvature and label height), so a blocked path
+  // never lies on top of an allowed one.
+  const track = data?.track ?? 0;
+  const [d, lx, ly0] = getBezierPath({ sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition, curvature: 0.25 + track * 0.3 });
+  const ly = ly0 + track * 18;
   return (
     <>
       <path id={id} d={d} fill="none" className="react-flow__edge-path" style={style} markerEnd={markerEnd} pathLength={data?.draw ? 1 : undefined} />
@@ -153,16 +162,23 @@ function cardHeight(h: EnvHost, withState: boolean): number {
   return 24 + lines(`${h.role}(${h.id})`, 24) * 19 + (withState ? 22 : 0) + (hx.ip ? 26 : 0) + (h.image_hint ? lines(h.image_hint, 32) * 17 + 3 : 0) + lines(tags.join("  "), 30) * 26 + 8;
 }
 
+type Path = Conn | BlockedPath;
+/** A page's result for one allowed connection or blocked path. The page finds it from the path itself (its two
+ *  hosts, port and protocol), never from the path's position in a list. */
+export type EdgeState = (kind: "allowed" | "blocked", path: Path) => Overlay | undefined;
 interface Build {
-  plan: PlanX; drawOnce: boolean; collapsed: Set<string>; onToggle: (key: string) => void; hostClass?: string;
+  plan: PlanX; allowRules: number; drawOnce: boolean; collapsed: Set<string>; onToggle: (key: string) => void;
   hostState?: (h: HostX) => Overlay | undefined;
-  edgeState?: (kind: "allowed" | "blocked", index: number) => Overlay | undefined;
+  edgeState?: EdgeState;
 }
-function buildGraph({ plan, drawOnce, collapsed, onToggle, hostClass, hostState, edgeState }: Build): { nodes: Node[]; edges: Edge[] } {
+const portText = (c: Path) => (c.port ? `${c.protocol ?? "tcp"}/${c.port}` : "");
+
+function buildGraph({ plan, allowRules, drawOnce, collapsed, onToggle, hostState, edgeState }: Build): { nodes: Node[]; edges: Edge[] } {
   const nets = plan.networks ?? [];
   const hosts = plan.hosts ?? [];
   const netIds = new Set(nets.map((n) => n.id));
-  const paths = [...(plan.connections ?? []), ...(plan.verify_blocked ?? [])].map((c) => ({ from: c.from_host, to: c.to_host }));
+  const allowed = plan.connections ?? [], blocked = plan.verify_blocked ?? [];
+  const paths = [...allowed, ...blocked].map((c) => ({ from: c.from_host, to: c.to_host }));
   // Each host sits in the zone of its first known network; any further networks are drawn as thin links to those zones.
   const home = (h: EnvHost) => h.networks?.find((n) => netIds.has(n)) ?? "";
   const zones: { key: string; net?: EnvNetwork; hosts: EnvHost[] }[] = [...nets]
@@ -171,19 +187,27 @@ function buildGraph({ plan, drawOnce, collapsed, onToggle, hostClass, hostState,
   const loose = hosts.filter((h) => home(h) === "");
   if (loose.length) zones.push({ key: "", hosts: loose });
   const zoneOf = new Map(hosts.map((h) => [h.id, home(h)]));
+  const hostIds = new Set(hosts.map((h) => h.id));
+  const shut = (hostId: string) => collapsed.has(zoneOf.get(hostId) ?? "");
   // Where a line to or from a host ends: the host, or its zone box when the zone is collapsed.
-  const end = (hostId: string) => (collapsed.has(zoneOf.get(hostId) ?? "") ? `zone:${zoneOf.get(hostId) ?? ""}` : `host:${hostId}`);
+  const end = (hostId: string) => (shut(hostId) ? `zone:${zoneOf.get(hostId) ?? ""}` : `host:${hostId}`);
+  const known = (c: Path) => hostIds.has(c.from_host) && hostIds.has(c.to_host);
+  const insideOf = (key: string) => {
+    const within = (c: Path) => known(c) && zoneOf.get(c.from_host) === key && zoneOf.get(c.to_host) === key;
+    return { allowed: allowed.filter(within).length, blocked: blocked.filter(within).length };
+  };
 
   const nodes: Node[] = [];
   const children: Node[] = [];
   let y = 0;
   zones.forEach((z) => {
     const zid = `zone:${z.key}`;
-    const shut = collapsed.has(z.key);
+    const isShut = collapsed.has(z.key);
     const tones = [...new Set(z.hosts.map((h) => hostState?.(h as HostX)?.tone).filter((x): x is Tone => !!x))];
-    const common = { net: z.net, zoneKey: z.key, collapsed: shut, count: z.hosts.length, tones, onToggle };
-    if (shut) {
-      const hgt = ZONE_HEAD + 8;
+    const inside = insideOf(z.key);
+    const common = { net: z.net, zoneKey: z.key, collapsed: isShut, count: z.hosts.length, tones, inside, onToggle };
+    if (isShut) {
+      const hgt = ZONE_HEAD + 8 + (inside.allowed || inside.blocked ? 24 : 0);
       nodes.push({ id: zid, type: "zone", data: { ...common, w: COLLAPSED_W, h: hgt }, position: { x: ZONE_X, y }, style: { width: COLLAPSED_W, height: hgt }, selectable: false, zIndex: -1 });
       y += hgt + ZONE_GAP;
       return;
@@ -201,14 +225,13 @@ function buildGraph({ plan, drawOnce, collapsed, onToggle, hostClass, hostState,
     const hgt = Math.max(90, (colY.size ? Math.max(...colY.values()) - CARD_GAP : 0) + ZONE_HEAD + ZONE_PAD);
     nodes.push({ id: zid, type: "zone", data: { ...common, w, h: hgt }, position: { x: ZONE_X, y }, style: { width: w, height: hgt }, selectable: false, zIndex: -1 });
     z.hosts.forEach((h) => children.push({
-      id: `host:${h.id}`, type: "host", data: { host: h, state: hostState?.(h as HostX), hostClass }, parentNode: zid, extent: "parent",
+      id: `host:${h.id}`, type: "host", data: { host: h, state: hostState?.(h as HostX) }, parentNode: zid, extent: "parent",
       position: { x: at[h.id].x + ZONE_PAD, y: at[h.id].y + ZONE_HEAD },
     }));
     y += hgt + ZONE_GAP;
   });
   const midY = Math.max(0, (y - ZONE_GAP) / 2 - 60);
-  const allow = (plan.access_rules ?? []).filter((r) => r.action === "allow").length;
-  nodes.push({ id: "gw", type: "gateway", data: { allow }, position: { x: 300, y: midY }, selectable: false });
+  nodes.push({ id: "gw", type: "gateway", data: { allow: allowRules }, position: { x: 300, y: midY }, selectable: false });
   const hasOutside = nets.some((n) => n.internal === false);
   if (hasOutside) nodes.push({ id: "outside", type: "outside", data: {}, position: { x: 30, y: midY }, selectable: false });
   nodes.push(...children); // parents must precede their children
@@ -220,35 +243,59 @@ function buildGraph({ plan, drawOnce, collapsed, onToggle, hostClass, hostState,
     id: `z:${z.key}`, source: "gw", sourceHandle: "r", target: `zone:${z.key}`, targetHandle: "l",
     type: "planned", label: z.net.segment ?? t("tp.noSeg"), data: { tone: "wire" }, style: wire,
   }));
+  // A host on a second segment keeps its thin link to that segment; when its own segment is collapsed the link
+  // starts at the collapsed box, once per pair of segments.
+  const memberSeen = new Set<string>();
   hosts.forEach((h) => h.networks?.forEach((nid) => {
-    if (!netIds.has(nid) || nid === home(h) || collapsed.has(home(h))) return;
-    edges.push({
-      id: `m:${nid}:${h.id}`, source: `host:${h.id}`, sourceHandle: "r", target: `zone:${nid}`, targetHandle: "l",
-      type: "planned", style: { ...wire, strokeWidth: 1, strokeDasharray: "2 4" }, zIndex: 1,
-    });
+    if (!netIds.has(nid) || nid === home(h)) return;
+    const source = end(h.id), id = `m:${source}:${nid}`;
+    if (memberSeen.has(id)) return;
+    memberSeen.add(id);
+    edges.push({ id, source, sourceHandle: "r", target: `zone:${nid}`, targetHandle: "l", type: "planned", style: { ...wire, strokeWidth: 1, strokeDasharray: "2 4" }, zIndex: 1 });
   }));
-  const hostIds = new Set(hosts.map((h) => h.id));
-  const draw = (kind: "allowed" | "blocked", c: Conn | BlockedPath, i: number) => {
-    if (!hostIds.has(c.from_host) || !hostIds.has(c.to_host)) return;
+
+  // Lines between the same two boxes are given separate tracks, in the order they are added.
+  const tracks = new Map<string, number>();
+  const trackOf = (source: string, target: string) => { const k = `${source}>${target}`; const n = tracks.get(k) ?? 0; tracks.set(k, n + 1); return n; };
+  // With a collapsed box at either end, the single paths between two boxes are summarised: one line for the allowed
+  // ones and one for the blocked ones, each saying how many it stands for. Nothing is dropped.
+  const summary = new Map<string, { source: string; target: string; kind: "allowed" | "blocked"; items: Path[] }>();
+  const draw = (kind: "allowed" | "blocked", c: Path, i: number) => {
+    if (!known(c)) return;
     const source = end(c.from_host), target = end(c.to_host);
-    if (source === target) return; // both ends are inside one collapsed zone
-    const state = edgeState?.(kind, i);
-    const port = c.port ? `${c.protocol ?? "tcp"}/${c.port}` : "";
-    const base = kind === "blocked" ? `${t("tp.blocked")}${port ? ` ${port}` : ""}` : port;
+    if (source === target) return; // both ends inside one collapsed segment: counted on the box itself
+    if (shut(c.from_host) || shut(c.to_host)) {
+      const key = `${kind}:${source}>${target}`;
+      if (!summary.has(key)) summary.set(key, { source, target, kind, items: [] });
+      summary.get(key)!.items.push(c);
+      return;
+    }
+    const state = edgeState?.(kind, c);
+    const base = kind === "blocked" ? `${t("tp.blocked")}${portText(c) ? ` ${portText(c)}` : ""}` : portText(c);
     const color = state ? TONE_COLOR[state.tone] : kind === "blocked" ? BARRIER : ROUTE;
     edges.push({
       id: `${kind === "blocked" ? "b" : "c"}:${i}`, source, sourceHandle: "r", target, targetHandle: "l",
       label: [base, state?.label].filter(Boolean).join(" · ") || undefined,
       // An allowed line is drawn once, right after the plan is produced, then static. It shows a planned rule, never traffic.
-      type: "planned", data: { draw: kind === "allowed" && drawOnce, tone: kind === "blocked" ? "barrier" : "link", color: state ? color : undefined },
+      type: "planned", data: { draw: kind === "allowed" && drawOnce, tone: kind === "blocked" ? "barrier" : "link", color: state ? color : undefined, track: trackOf(source, target) },
       className: kind === "allowed" && drawOnce ? "fresh" : undefined, zIndex: 1,
       style: kind === "blocked" ? { stroke: color, strokeWidth: 1.5, strokeDasharray: "3 5" } : { stroke: color, strokeWidth: 1.6 },
       markerEnd: kind === "allowed" ? { type: MarkerType.ArrowClosed, color, width: 16, height: 16 } : undefined,
     });
   };
-  (plan.connections ?? []).forEach((c, i) => draw("allowed", c, i));
+  allowed.forEach((c, i) => draw("allowed", c, i));
   // Paths that must stay shut are drawn too, so the picture shows what is refused as well as what is opened.
-  (plan.verify_blocked ?? []).forEach((b, i) => draw("blocked", b, i));
+  blocked.forEach((b, i) => draw("blocked", b, i));
+  [...summary.values()].forEach((s, i) => {
+    const color = s.kind === "blocked" ? BARRIER : ROUTE;
+    edges.push({
+      id: `s:${i}`, source: s.source, sourceHandle: "r", target: s.target, targetHandle: "l", type: "planned", zIndex: 1,
+      label: t(s.kind === "blocked" ? "sg.sum.blocked" : "sg.sum.allowed", { n: s.items.length }),
+      data: { tone: s.kind === "blocked" ? "barrier" : "link", track: trackOf(s.source, s.target) },
+      style: s.kind === "blocked" ? { stroke: color, strokeWidth: 1.5, strokeDasharray: "3 5" } : { stroke: color, strokeWidth: 1.6 },
+      markerEnd: s.kind === "allowed" ? { type: MarkerType.ArrowClosed, color, width: 16, height: 16 } : undefined,
+    });
+  });
   return { nodes, edges };
 }
 
@@ -256,7 +303,7 @@ function buildGraph({ plan, drawOnce, collapsed, onToggle, hostClass, hostState,
 function HostDetail({ plan, host, state, extra, onClose }: { plan: PlanX; host: HostX; state?: Overlay; extra?: ReactNode; onClose: () => void }) {
   const segName = new Map((plan.networks ?? []).map((n) => [n.id, n.segment || n.id]));
   const role = new Map((plan.hosts ?? []).map((h) => [h.id, h.role || h.id]));
-  const line = (c: Conn | BlockedPath, other: string) => `${role.get(other) ?? other}${c.port ? ` ${c.protocol ?? "tcp"}/${c.port}` : ""}`;
+  const line = (c: Path, other: string) => `${role.get(other) ?? other}${portText(c) ? ` ${portText(c)}` : ""}`;
   const inbound = (plan.connections ?? []).filter((c) => c.to_host === host.id), outbound = (plan.connections ?? []).filter((c) => c.from_host === host.id);
   const blocked = (plan.verify_blocked ?? []).filter((b) => b.to_host === host.id || b.from_host === host.id);
   const st = planStatus(host);
@@ -282,46 +329,112 @@ function HostDetail({ plan, host, state, extra, onClose }: { plan: PlanX; host: 
   );
 }
 
+/** The same plan for a phone, as full-size rows: segments that fold, hosts that open the detail panel, then the
+ *  allowed connections and the blocked paths. A graph fitted to a phone is too small to read or to touch, so on a
+ *  phone it is not drawn at all; nothing here is smaller than a finger. */
+function PhoneOutline({ plan, allowRules, hostState, edgeState, selected, onSelect }: {
+  plan: PlanX; allowRules: number; hostState?: (h: HostX) => Overlay | undefined; edgeState?: EdgeState; selected: string | null; onSelect: (id: string | null) => void;
+}) {
+  const nets = plan.networks ?? [], hosts = plan.hosts ?? [];
+  const netIds = new Set(nets.map((n) => n.id));
+  const home = (h: EnvHost) => h.networks?.find((n) => netIds.has(n)) ?? "";
+  const role = new Map(hosts.map((h) => [h.id, h.role || h.id]));
+  const zones = [...nets.map((n) => ({ key: n.id, net: n as EnvNetwork | undefined })), ...(hosts.some((h) => home(h) === "") ? [{ key: "", net: undefined }] : [])];
+  const row = (kind: "allowed" | "blocked", c: Path, i: number) => {
+    const state = edgeState?.(kind, c);
+    return (
+      <li key={`${kind}${i}`} data-testid={`sg-path-${kind}`}>
+        <span>{role.get(c.from_host) ?? c.from_host} → {role.get(c.to_host) ?? c.to_host}{portText(c) ? <span className="mono"> {portText(c)}</span> : null}</span>
+        {state && <span style={{ color: TONE_COLOR[state.tone] }}>{state.label}</span>}
+      </li>
+    );
+  };
+  return (
+    <div className="sg-outline" data-testid="sg-outline">
+      <div className="muted" style={{ fontSize: 14 }}>{t("tp.gw.sub", { n: allowRules })}</div>
+      {zones.map((z) => {
+        const mine = hosts.filter((h) => home(h) === z.key);
+        return (
+          <details key={z.key} open data-testid="sg-zone">
+            <summary>
+              <strong>{z.net ? z.net.segment ?? z.net.id : t("tp.noSeg")}</strong>
+              {z.net && <span className="muted"> {z.net.internal ? t("tp.isolated") : t("tp.external")}</span>}
+              <span className="muted" data-testid="sg-zone-count"> · {t("sg.hosts", { n: mine.length })}</span>
+            </summary>
+            {mine.map((h) => {
+              const state = hostState?.(h as HostX);
+              const more = (h.networks ?? []).filter((n) => netIds.has(n) && n !== z.key);
+              return (
+                <button key={h.id} data-testid="sg-host" aria-pressed={selected === h.id} onClick={() => onSelect(selected === h.id ? null : h.id)}>
+                  <span className="sg-outline-host">
+                    {h.role || h.id} <span className="tag" data-testid="sg-runtime">{t(runtimeKey(h))}</span>
+                    {(h as HostX).substitute_for && <> <span className="tag sub" data-testid="host-substitute">{t("tp.sub", { orig: (h as HostX).substitute_for })}</span></>}
+                    {more.length > 0 && <span className="muted" style={{ display: "block", fontSize: 13 }}>{t("sg.alsoOn", { names: joinList(more.map((n) => nets.find((x) => x.id === n)?.segment ?? n)) })}</span>}
+                  </span>
+                  {state && <span data-testid="sg-host-state" style={{ color: TONE_COLOR[state.tone], flex: "none" }}>{state.label}</span>}
+                </button>
+              );
+            })}
+          </details>
+        );
+      })}
+      {(plan.connections?.length ?? 0) > 0 && <><h4>{t("sg.ph.allowed")}</h4><ul>{plan.connections!.map((c, i) => row("allowed", c, i))}</ul></>}
+      {(plan.verify_blocked?.length ?? 0) > 0 && <><h4>{t("sg.ph.blocked")}</h4><ul>{plan.verify_blocked!.map((c, i) => row("blocked", c, i))}</ul></>}
+    </div>
+  );
+}
+
 export interface ScenarioGraphProps {
   plan: PlanX;
-  /** Changes when the plan changes, so the layout is rebuilt. */
+  /** Changes when the plan changes, so the layout is rebuilt. Anything else (a state update) keeps the view. */
   planKey: string;
+  /** How many allow rules the plan has, when the plan object given here does not carry its rules. */
+  allowRules?: number;
   /** Draw the allowed lines once (right after planning). */
   drawOnce?: boolean;
   /** The page's own state per host (deployment state, validation result). Absent: only the plan is shown. */
   hostState?: (h: HostX) => Overlay | undefined;
-  /** The page's own result for one allowed connection or one blocked path, by its index in the plan. */
-  edgeState?: (kind: "allowed" | "blocked", index: number) => Overlay | undefined;
+  /** The page's own result for one allowed connection or one blocked path. */
+  edgeState?: EdgeState;
   /** What the status colours mean on this page, in one sentence for the legend. */
   stateLegend?: string;
   /** More about the selected host, under the plan facts. */
   detail?: (h: HostX) => ReactNode;
-  hostClass?: string;
 }
-export function ScenarioGraph({ plan, planKey, drawOnce = false, hostState, edgeState, stateLegend, detail, hostClass }: ScenarioGraphProps) {
+export function ScenarioGraph({ plan, planKey, allowRules, drawOnce = false, hostState, edgeState, stateLegend, detail }: ScenarioGraphProps) {
   const { locale } = useI18n();
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState<string | null>(null);
   const [stamp, setStamp] = useState(0);
   const toggle = (key: string) => setCollapsed((s) => { const n = new Set(s); n.has(key) ? n.delete(key) : n.add(key); return n; });
   const phone = typeof window !== "undefined" && window.matchMedia("(max-width: 760px)").matches;
+  const rules = allowRules ?? (plan.access_rules ?? []).filter((r) => r.action === "allow").length;
   // Labels are translated and the state changes, so the graph is rebuilt when either does.
-  const graph = useMemo(() => buildGraph({ plan, drawOnce, collapsed, onToggle: toggle, hostClass, hostState, edgeState }),
-    [plan, drawOnce, collapsed, locale, hostState, edgeState, hostClass]); // eslint-disable-line react-hooks/exhaustive-deps
+  const graph = useMemo(() => buildGraph({ plan, allowRules: rules, drawOnce, collapsed, onToggle: toggle, hostState, edgeState }),
+    [plan, rules, drawOnce, collapsed, locale, hostState, edgeState]); // eslint-disable-line react-hooks/exhaustive-deps
   const hosts = plan.hosts ?? [];
-  // The canvas is rebuilt when a host's or a line's state changes, so what is drawn is never an older state.
-  const stateKey = [
-    ...hosts.map((h) => { const o = hostState?.(h as HostX); return o ? `${o.tone}${o.label}` : ""; }),
-    ...(plan.connections ?? []).map((_, i) => edgeState?.("allowed", i)?.label ?? ""),
-    ...(plan.verify_blocked ?? []).map((_, i) => edgeState?.("blocked", i)?.label ?? ""),
-  ].join("|");
   const zoneKeys = [...(plan.networks ?? []).map((n) => n.id), ...(hosts.some((h) => !(h.networks ?? []).some((n) => (plan.networks ?? []).some((x) => x.id === n))) ? [""] : [])];
   const allShut = zoneKeys.length > 0 && zoneKeys.every((k) => collapsed.has(k));
   const picked = selected ? (hosts.find((h) => h.id === selected) as HostX | undefined) : undefined;
-  // The detail panel takes room from the canvas (or gives it back). Fit the graph to its new size, once, without motion.
+  // The canvas is mounted once per plan, layout and language. A state update (a deployment state, a check result)
+  // changes what the nodes and lines say, not where the viewer is looking: it is pushed into the mounted canvas,
+  // keeping the pan, the zoom and any card the viewer has moved.
   const flow = useRef<ReactFlowInstance | null>(null);
-  const open = !!picked;
+  const structure = `${stamp}:${planKey}:${[...collapsed].sort().join(",")}:${locale}`;
+  const mounted = useRef(structure);
   useEffect(() => {
+    const instance = flow.current;
+    if (!instance || mounted.current !== structure) { mounted.current = structure; return; }
+    const at = new Map(instance.getNodes().map((n) => [n.id, n.position]));
+    instance.setNodes(graph.nodes.map((n) => ({ ...n, position: at.get(n.id) ?? n.position })));
+    instance.setEdges(graph.edges);
+  }, [graph]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The detail panel takes room from the canvas (or gives it back). Fit the graph to its new size, once, without motion.
+  const open = !!picked;
+  const fitted = useRef(open);
+  useEffect(() => {
+    if (fitted.current === open) return;
+    fitted.current = open;
     const id = window.setTimeout(() => flow.current?.fitView({ padding: 0.12, maxZoom: 1.1 }), 0);
     return () => window.clearTimeout(id);
   }, [open]);
@@ -330,53 +443,42 @@ export function ScenarioGraph({ plan, planKey, drawOnce = false, hostState, edge
   if (hosts.length === 0 && (plan.networks ?? []).length === 0) return <div className="canvas card-canvas topo" style={{ flex: "none" }}><Empty>{t("tp.emptyPlan")}</Empty></div>;
   return (
     <div className="sgraph" data-testid="scenario-graph">
-      {/* The legend lists only what this graph really contains. */}
+      {/* The legend lists only what this graph really contains. On a phone the rows carry their own words. */}
       <div className="legend" data-testid="sg-legend">
-        {(plan.connections?.length ?? 0) > 0 && <span><span className="line" style={{ borderTopColor: ROUTE }} />{t("sg.lg.allowed")}</span>}
-        {(plan.verify_blocked?.length ?? 0) > 0 && <span><span className="line" style={{ borderTop: `2px dashed ${BARRIER}` }} />{t("sg.lg.blocked")}</span>}
-        {multiNet && <span data-testid="multi-network-note"><span className="line" style={{ borderTop: `1px dashed ${EDGE}` }} />{t("sg.lg.member")}</span>}
-        {tones.map((x) => { const [tone, label] = x.split("|"); return <span key={x}><i className="sg-dot" style={{ background: TONE_COLOR[tone as Tone] }} aria-hidden />{label}</span>; })}
-        {stateLegend && <span>{stateLegend}</span>}
-        <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
-          {zoneKeys.length > 0 && <button className="small" data-testid="sg-collapse-all" onClick={() => setCollapsed(allShut ? new Set() : new Set(zoneKeys))}>{allShut ? t("sg.expandAll") : t("sg.collapseAll")}</button>}
-          <button className="small" onClick={() => setStamp((s) => s + 1)}>{t("tp.resetLayout")}</button>
-        </span>
+        {!phone && (plan.connections?.length ?? 0) > 0 && <span><span className="line" style={{ borderTopColor: ROUTE }} />{t("sg.lg.allowed")}</span>}
+        {!phone && (plan.verify_blocked?.length ?? 0) > 0 && <span><span className="line" style={{ borderTop: `2px dashed ${BARRIER}` }} />{t("sg.lg.blocked")}</span>}
+        {multiNet && <span data-testid="multi-network-note">{!phone && <span className="line" style={{ borderTop: `1px dashed ${EDGE}` }} />}{t("sg.lg.member")}</span>}
+        {!phone && tones.map((x) => { const [tone, label] = x.split("|"); return <span key={x}><i className="sg-dot" style={{ background: TONE_COLOR[tone as Tone] }} aria-hidden />{label}</span>; })}
+        {stateLegend && !phone && <span>{stateLegend}</span>}
+        {!phone && (
+          <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+            {zoneKeys.length > 0 && <button className="small" data-testid="sg-collapse-all" onClick={() => setCollapsed(allShut ? new Set() : new Set(zoneKeys))}>{allShut ? t("sg.expandAll") : t("sg.collapseAll")}</button>}
+            <button className="small" onClick={() => setStamp((s) => s + 1)}>{t("tp.resetLayout")}</button>
+          </span>
+        )}
       </div>
       <div className={`sg-body ${picked ? "with-detail" : ""}`}>
-        <div className="canvas card-canvas topo" style={{ flex: "none" }}>
-          <ReactFlow
-            key={`${stamp}:${planKey}:${[...collapsed].sort().join(",")}:${locale}:${stateKey}`}
-            defaultNodes={graph.nodes} defaultEdges={graph.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
-            nodesConnectable={false} deleteKeyCode={null}
-            // Dragging changes nothing in the plan. On phones dragging is off, so the canvas pans and zooms
-            // without small fake targets; a tap on a host still opens its details.
-            nodesDraggable={!phone} edgesFocusable={false}
-            onInit={(instance) => { flow.current = instance; }}
-            onNodeClick={(_, node) => { if (node.type === "host") setSelected(node.id.slice(5)); }}
-            onPaneClick={() => setSelected(null)}
-            fitView fitViewOptions={{ padding: 0.12, maxZoom: 1.1 }} minZoom={0.15}
-            proOptions={{ hideAttribution: true }}
-          >
-            <Background variant={BackgroundVariant.Dots} color={GRID} gap={22} size={1.4} style={{ background: "var(--bg-elev)" }} />
-            <Controls showInteractive={false} />
-          </ReactFlow>
-        </div>
+        {phone ? <PhoneOutline plan={plan} allowRules={rules} hostState={hostState} edgeState={edgeState} selected={selected} onSelect={setSelected} /> : (
+          <div className="canvas card-canvas topo" style={{ flex: "none" }}>
+            <ReactFlow
+              key={structure}
+              defaultNodes={graph.nodes} defaultEdges={graph.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
+              nodesConnectable={false} deleteKeyCode={null} edgesFocusable={false}
+              onInit={(instance) => { flow.current = instance; }}
+              onNodeClick={(_, node) => { if (node.type === "host") setSelected(node.id.slice(5)); }}
+              onPaneClick={() => setSelected(null)}
+              fitView fitViewOptions={{ padding: 0.12, maxZoom: 1.1 }} minZoom={0.15}
+              proOptions={{ hideAttribution: true }}
+            >
+              <Background variant={BackgroundVariant.Dots} color={GRID} gap={22} size={1.4} style={{ background: "var(--bg-elev)" }} />
+              <Controls showInteractive={false} />
+            </ReactFlow>
+          </div>
+        )}
         {picked && <HostDetail plan={plan} host={picked} state={hostState?.(picked)} extra={detail?.(picked)} onClose={() => setSelected(null)} />}
       </div>
-      {/* On a phone the whole graph fits the width, so its cards are small. The same hosts are listed here in
-          full-size text; a host opens the same detail panel. Hidden on wider screens, where the cards are readable. */}
-      <div className="sg-host-list" data-testid="sg-host-list">
-        {hosts.map((h) => {
-          const state = hostState?.(h as HostX);
-          return (
-            <button key={h.id} aria-pressed={selected === h.id} onClick={() => setSelected(selected === h.id ? null : h.id)}>
-              <span style={{ flex: 1, minWidth: 0, textAlign: "left" }}>{h.role || h.id} <span className="tag">{t(runtimeKey(h))}</span></span>
-              {state && <span style={{ color: TONE_COLOR[state.tone] }}>{state.label}</span>}
-            </button>
-          );
-        })}
-      </div>
-      {!picked && <div className="muted sg-pick" style={{ fontSize: 13 }}>{t("sg.pick")}</div>}
+      {/* Said only while there is a host card to select. */}
+      {!phone && !picked && !allShut && <div className="muted" style={{ fontSize: 13 }}>{t("sg.pick")}</div>}
     </div>
   );
 }

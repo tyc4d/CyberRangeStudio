@@ -3,7 +3,8 @@ import { joinList, live, t, type MsgKey } from "../i18n";
 import { Link } from "react-router-dom";
 import type { CheckStatus, ScenarioIR, ValidationCheck, ValidationReport } from "@contracts";
 import { SUBSTITUTE_BASIS, substituteRows, VersionBasisCard } from "../components/VersionBasis";
-import { ScenarioGraph, type HostX, type Overlay, type Tone } from "../components/ScenarioGraph";
+import { ScenarioGraph, type EdgeState, type HostX, type Overlay, type Tone } from "../components/ScenarioGraph";
+import { TONE_COLOR } from "../lib/palette";
 import type { PlanX } from "../lib/plan";
 import { api } from "../lib/api";
 import { useAction, useLoad } from "../lib/hooks";
@@ -190,12 +191,21 @@ const CHECK_TONE: Record<string, Tone> = { PASS: "ok", PARTIAL: "warn", FAIL: "e
 const STEP_STATE: [keyof NonNullable<ValidationReport["fidelity"]>, Tone, MsgKey][] = [
   ["not_reproduced", "err", "rp.g.failed"], ["reproduced", "ok", "rp.g.reproduced"], ["partial", "warn", "rp.g.partial"], ["not_tested", "muted", "rp.g.nottested"],
 ];
-/** The validation result on the scenario graph. A host shows the state of the steps the REPORT recorded for it (by
- *  the host recorded when the report was made); a line shows the result of that one connection or segmentation
- *  check. Hosts and lines are today's plan, since a report keeps no topology, and the card says so. A report with
- *  no step record is not drawn. A coloured line is one check's result. It is never a chain result. */
+/** What makes two plans the same range for a reader of a graph: hosts with their components and segments, and paths. */
+const topologyKey = (p?: { hosts?: any[]; connections?: any[]; verify_blocked?: any[] } | null) => JSON.stringify([
+  (p?.hosts ?? []).map((h) => [h.id, h.role ?? "", h.image_hint ?? "", h.runtime ?? "", h.substitute_for ?? "", [...(h.networks ?? [])].sort()]).sort(),
+  (p?.connections ?? []).map((c) => [c.from_host, c.to_host, c.port ?? 0, c.protocol ?? "tcp"]).sort(),
+  (p?.verify_blocked ?? []).map((c) => [c.from_host, c.to_host, c.port ?? 0, c.protocol ?? "tcp"]).sort(),
+]);
+
+/** The validation result on the range AS THE REPORT RECORDED IT: its hosts, segments, connections and blocked
+ *  paths. A host shows the state of the steps the report recorded for it; a line shows the result of the one check
+ *  that ran on those two hosts, that port and that protocol. Today's plan is never drawn here, so an old result
+ *  cannot land on a host or a line of a later plan. A report with no recorded topology gets no graph. A coloured
+ *  line is one check's result. It is never a chain result. */
 function ResultGraph({ ir, report, actionName, onTrace }: { ir: ScenarioIR; report: ValidationReport; actionName: Map<string, string>; onTrace: (c: ValidationCheck) => void }) {
-  const plan = ir.environment_plan as PlanX | undefined;
+  const topology = report.topology;
+  const plan = useMemo<PlanX | undefined>(() => (topology ? { hosts: topology.hosts, networks: topology.networks, connections: topology.connections, verify_blocked: topology.verify_blocked } : undefined), [topology]);
   const f = report.fidelity, steps = report.steps;
   const hostState = useMemo(() => (h: HostX): Overlay | undefined => {
     if (!f || !steps) return undefined;
@@ -205,26 +215,33 @@ function ResultGraph({ ir, report, actionName, onTrace }: { ir: ScenarioIR; repo
     const hit = STEP_STATE.find(([bucket]) => ((f[bucket] as string[] | undefined) ?? []).some((id) => mine.has(id)));
     return hit ? { tone: hit[1], label: t(hit[2]) } : { tone: "muted", label: t("rp.g.nottested") };
   }, [f, steps]);
-  const edgeState = useMemo(() => (kind: "allowed" | "blocked", index: number): Overlay | undefined => {
-    const check = report.checks.find((c) => c.id === `${kind === "allowed" ? "connectivity" : "segmentation"}-${index + 1}`);
-    return check ? { tone: CHECK_TONE[check.status] ?? "muted", label: t(`check.${check.status}` as MsgKey) } : undefined;
+  const edgeState = useMemo<EdgeState>(() => (kind, path) => {
+    // The one check of this kind that ran on exactly these two hosts, this port and this protocol.
+    const wanted = kind === "allowed" ? "connectivity" : "segmentation";
+    const hits = report.checks.filter((c) => c.kind === wanted && c.source_host_ref === path.from_host && c.host_ref === path.to_host
+      && c.port === path.port && (c.protocol ?? "tcp") === (path.protocol ?? "tcp"));
+    return hits.length === 1 ? { tone: CHECK_TONE[hits[0].status] ?? "muted", label: t(`check.${hits[0].status}` as MsgKey) } : undefined;
   }, [report]);
-  if (!plan?.hosts?.length || !steps) return null;
+  if (!plan?.hosts?.length) {
+    // An older report: it did not record the range it ran on, so its results cannot be placed on a graph.
+    return report.steps || report.criteria_version ? <Notice kind="info"><span data-testid="result-graph-none">{t("rp.g.none")}</span></Notice> : null;
+  }
+  const changed = topologyKey(plan) !== topologyKey(ir.environment_plan as PlanX | undefined);
   return (
     <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }} data-testid="result-graph">
       <h2 style={{ margin: 0 }}>{t("rp.g.title")}</h2>
-      <div className="muted" style={{ fontSize: 13 }}>{t("rp.g.note")}</div>
-      <ScenarioGraph plan={plan} planKey={`${report.run_at ?? ""}:${ir.updated_at ?? ""}`} hostState={hostState} edgeState={edgeState} stateLegend={t("rp.g.legend")}
+      {changed && <div className="status-PARTIAL" style={{ fontSize: 13 }} data-testid="result-graph-changed">{t("rp.g.changed")}</div>}
+      <ScenarioGraph plan={plan} planKey={`${report.run_at ?? ""}`} allowRules={topology?.allow_rules} hostState={hostState} edgeState={edgeState} stateLegend={t("rp.g.legend")}
         detail={(host) => {
           const checks = report.checks.filter((c) => c.host_ref === host.id);
           return (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <h4 style={{ margin: 0 }}>{t("rp.g.checks", { n: checks.length })}</h4>
+              {/* One line per check: its name opens its trace. Status, expected and observed are in the tables below. */}
               {checks.map((c) => (
-                <div key={c.id} className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
-                  <StatusPill status={c.status} /><span style={{ flex: 1, minWidth: 0, fontSize: 13 }}>{checkName(c, actionName)}</span>
-                  <TraceButton name={checkName(c, actionName)} onClick={() => onTrace(c)} />
-                </div>
+                <button key={c.id} className="link sg-check" data-testid="trace-open" aria-label={t("tr.open.aria", { name: checkName(c, actionName) })} onClick={() => onTrace(c)}>
+                  <i className="sg-dot" style={{ background: TONE_COLOR[CHECK_TONE[c.status] ?? "muted"] }} aria-hidden />{checkName(c, actionName)}
+                </button>
               ))}
             </div>
           );
