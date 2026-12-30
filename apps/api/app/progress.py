@@ -6,9 +6,10 @@ answer cannot say what is in progress or where it stopped. The code that does th
 record. A stage is recorded when the code reaches it, never from a timer or from an expected
 order, and a stage that was not reached stays "not reached".
 
-One record belongs to one run: the caller gives each request its own id, a record is written
-only by the request that opened it, and an id that was used before records nothing. So two
-runs of the same scenario at the same time never share or overwrite stages.
+One record belongs to one run: the caller gives each request its own id, and a request writes
+only to the record object it opened itself, never to "the record with this id". An id that is in
+the table records nothing new. A running record is never dropped to make room. So two runs
+never share or overwrite stages, also when ids repeat or the table is full.
 
 The record holds fixed words only (stage ids, a state, an error code). It is kept in this
 process, for the newest runs only. It decides nothing.
@@ -23,11 +24,18 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
-_KEY = re.compile(r"[A-Za-z0-9_:-]{1,96}\Z")
+# A key is "<kind>:<ids>". The longest one the routes can make is "validation:" + a scenario id
+# (48) + ":" + a progress id (64) = 124 characters. MAX_KEY is above that, and the routes refuse
+# (422) an id whose key would not fit, so no accepted request is silently left unrecorded.
+MAX_KEY = 160
+_KEY = re.compile(r"[A-Za-z0-9_:-]{1,%d}\Z" % MAX_KEY)
+_CODE = re.compile(r"[a-z0-9_]{1,48}\Z")
 _MAX = 200
 _lock = threading.Lock()
 _records: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
-_current: contextvars.ContextVar[str | None] = contextvars.ContextVar("progress_key", default=None)
+# The record THIS request opened (the object, not its id). Every write goes to this object only,
+# so a request can never write to a record that another request opened under the same id.
+_current: contextvars.ContextVar["dict[str, Any] | None"] = contextvars.ContextVar("progress_record", default=None)
 
 
 def _now() -> str:
@@ -38,70 +46,81 @@ def valid_key(key: Any) -> bool:
     return isinstance(key, str) and _KEY.match(key) is not None
 
 
+def _open(key: str, planned: list[str]) -> dict[str, Any] | None:
+    """A new record under ``key``, or None when none may be opened. Caller holds the lock.
+
+    - An id that names a record in the table (running or ended) is never reused.
+    - Room is made only by dropping ENDED records, oldest first. A running record is never dropped.
+    - If every record in the table is running, nothing is opened.
+    """
+    if key in _records:
+        return None
+    if len(_records) >= _MAX:
+        ended = next((k for k, r in _records.items() if r["state"] != "running"), None)
+        if ended is None:
+            return None
+        del _records[ended]
+    record = {"state": "running", "planned": list(planned), "reached": [], "stage": None,
+              "failed_stage": None, "error_code": None, "started_at": _now(), "ended_at": None}
+    _records[key] = record
+    return record
+
+
 @contextmanager
 def track(key: str | None, planned: list[str]) -> Iterator[None]:
     """Record the stages of the work done inside. ``planned`` is the list of stages this run can
-    reach, in the order of the code. With no key (the caller did not ask) nothing is recorded."""
-    if not valid_key(key):
-        yield
-        return
+    reach, in the order of the code. With no key (the caller did not ask) nothing is recorded.
+
+    A key that is not valid raises ValueError: a caller must refuse such an id, not drop it.
+    """
+    if key is not None and not valid_key(key):
+        raise ValueError("progress key is not valid")
     with _lock:
-        if key in _records:
-            key = None      # this id already names a run: its record is never overwritten or shared
-        else:
-            _records[key] = {"state": "running", "planned": list(planned), "reached": [], "stage": None,
-                             "failed_stage": None, "error_code": None, "started_at": _now(), "ended_at": None}
-            while len(_records) > _MAX:
-                _records.popitem(last=False)
-    if key is None:
-        token = _current.set(None)      # also keeps this run from writing to a record an outer run opened
-        try:
-            yield
-        finally:
-            _current.reset(token)
-        return
-    token = _current.set(key)
+        record = _open(key, planned) if key is not None else None
+    # With no record of its own this request writes nowhere, also not to a record an outer run opened.
+    token = _current.set(record)
     try:
         yield
     except BaseException as exc:
-        _end(key, False, getattr(exc, "progress_code", None) or "error")
+        _end(record, False, getattr(exc, "progress_code", None) or "error")
         raise
     else:
-        _end(key, True, None)
+        _end(record, True, None)
     finally:
         _current.reset(token)
 
 
 def stage(name: str) -> None:
     """The work reached ``name``: the stage before it is complete."""
-    key = _current.get()
-    if key is None:
+    record = _current.get()
+    if record is None:
         return
     with _lock:
-        record = _records.get(key)
-        if record is not None and record["state"] == "running":
+        if record["state"] == "running":
             record["stage"] = name
             record["reached"].append(name)
 
 
 def fail(code: str) -> None:
     """Name why the stage in progress fails, before the error is raised. A fixed word, never free text."""
-    key = _current.get()
+    record = _current.get()
+    if record is None:
+        return
     with _lock:
-        record = _records.get(key) if key else None
-        if record is not None and record["state"] == "running" and _KEY.match(code):
+        if record["state"] == "running" and _CODE.match(code):
             record["error_code"] = code
 
 
-def _end(key: str, ok: bool, code: str | None) -> None:
+def _end(record: dict[str, Any] | None, ok: bool, code: str | None) -> None:
+    if record is None:
+        return
     with _lock:
-        record = _records.get(key)
-        if record is None or record["state"] != "running":
+        if record["state"] != "running":
             return
         record.update(state="done" if ok else "failed", ended_at=_now())
         if not ok:
             record["failed_stage"] = record["stage"]
-            record["error_code"] = record["error_code"] or (code if code and _KEY.match(code) else "error")
+            record["error_code"] = record["error_code"] or (code if code and _CODE.match(code) else "error")
         record["stage"] = None
 
 

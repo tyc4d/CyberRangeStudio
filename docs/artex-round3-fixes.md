@@ -63,3 +63,14 @@ Redundancy list of the second review:
 Follow-up for operations (not a defect of this change): stage records live in one server process, newest 200.
 With several worker processes a read can reach a process that does not hold the record; the answer is then
 `state: none` and the page shows no stages. It never shows stages that were not recorded.
+
+---
+
+# Third review (on f353ae1) — fixes
+
+Review: section '複審 f353ae1' in `docs/artex-round3-review.md`. Both items are in `apps/api/app/progress.py`.
+
+| Item | Fix | Test |
+|---|---|---|
+| P1 — the 200-record cap could drop a running record; a second request could then open the same id and the first one wrote to it | (a) Every write (`stage`, `fail`, the end of the run) goes to the record OBJECT the request opened, held in its own context; nothing is looked up by id for a write. (b) Room is made only by dropping ended records, oldest first; a running record is never dropped. (c) If every record in the table is running, a new run opens none and records nothing. (d) An id that is in the table, running or ended, opens no new record. | `test_a_running_record_is_never_evicted_and_an_old_request_cannot_write_to_a_newer_record` (table of 5, 20 other runs, A still there and running; B with A's id records nothing), `test_a_request_writes_only_to_the_record_it_opened_even_when_its_id_names_a_newer_one` (the record is removed by hand, B opens the same id, A's later writes do not reach B), `test_when_every_record_is_running_a_new_run_records_nothing_and_drops_none` |
+| P2 — the routes accepted ids whose key (124 characters) was over the internal limit (96), and progress was dropped with no error | The internal limit is 160, above the longest key the routes can make (`validation:` + 48 + `:` + 64). Each route builds its key with one function that answers 422 for an id that cannot be recorded. `progress.track` raises for an invalid key; it no longer skips. | `test_the_longest_ids_the_routes_accept_are_recorded` (48 + 64 recorded and read back; one character more is 422 on run, on read, and on analysis) |

@@ -22,13 +22,21 @@ VALIDATION_STAGES = ["precondition", "environment", "probes", "rollup"]
 _PROGRESS_ID = r"^[A-Za-z0-9_-]{8,64}$"
 
 
+def _progress_key(scenario_id: str, progress_id: str) -> str:
+    """The record key of one run. An id that cannot be recorded is refused, never dropped."""
+    key = f"validation:{scenario_id}:{progress_id}"
+    if not progress.valid_key(key):
+        raise HTTPException(status_code=422, detail="progress_id cannot be recorded for this scenario id")
+    return key
+
+
 @router.get("/{scenario_id}/progress/{progress_id}")
 def validation_progress(scenario_id: str, progress_id: str = Path(pattern=_PROGRESS_ID)):
     """The stages ONE validation run reached: the run started with this ``progress_id``. Fixed words only.
 
     There is no "latest run of the scenario" read: two runs can overlap, and a page must see its own.
     """
-    return progress.read(f"validation:{_validate(scenario_id)}:{progress_id}")
+    return progress.read(_progress_key(_validate(scenario_id), progress_id))
 
 
 @router.post("/{scenario_id}/run")
@@ -36,7 +44,7 @@ def run_validation(scenario_id: str, progress_id: str | None = Query(default=Non
     scenario_id = _validate(scenario_id)
     if store.get(scenario_id) is None:
         raise HTTPException(status_code=404, detail="找不到情境")
-    with progress.track(f"validation:{scenario_id}:{progress_id}" if progress_id else None, VALIDATION_STAGES):
+    with progress.track(_progress_key(scenario_id, progress_id) if progress_id else None, VALIDATION_STAGES):
         progress.stage("precondition")
         # `compose ps` reports `not_created` when no successful deployment exists;
         # check this before the validator can mislabel it as an environment failure.

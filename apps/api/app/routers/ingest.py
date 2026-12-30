@@ -69,15 +69,23 @@ _ANALYSIS_STAGES = {"single_pass": ["analyze"], "staged": ["extract", "synthesis
                     "staged_review": ["extract", "synthesis", "review"]}
 
 
+def _progress_key(progress_id: str) -> str:
+    """The record key of one analysis. An id that cannot be recorded is refused, never dropped."""
+    key = f"analysis:{progress_id}"
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", progress_id) or not progress.valid_key(key):
+        raise HTTPException(status_code=422, detail="progress_id must be 8 to 64 letters, digits, '_' or '-'")
+    return key
+
+
 @router.get("/analyze/progress/{progress_id}")
 def analyze_progress(progress_id: str):
     """The stages an analysis reached, by the id the caller gave it. Fixed words only."""
-    return progress.read(f"analysis:{progress_id}" if progress.valid_key(progress_id) else "")
+    return progress.read(_progress_key(progress_id))
 
 
 @router.post("/analyze")
 def analyze(request: AnalyzeRequest):
-    key = f"analysis:{request.progress_id}" if request.progress_id else None
+    key = _progress_key(request.progress_id) if request.progress_id else None
     with progress.track(key, ["parse", *_ANALYSIS_STAGES[request.method], "context", "build", "check", "store"]):
         return _analyze(request)
 

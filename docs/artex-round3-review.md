@@ -122,3 +122,109 @@ node_modules/.bin/playwright test e2e/auth.spec.ts e2e/inventory-panel.spec.ts e
 ### 後續
 
 先修兩個進度 P1 並補「攻擊 probe 尚未結束」與「兩次同情境重疊」的驗收測試，再改錯誤提示方向。其後可做上列 P3 文案精簡。**可帶入部署維運的 follow-up**：`app/progress.py:23-26,95-117` 的 stage records 只存在單一 server process、最多 200 筆；重啟／多 worker 查不到舊紀錄時須顯示「無紀錄」，不得補造已完成階段。這個保存界線本身可接受，但每批身份與讀取一致性必須先修。
+
+---
+
+## 複審 f353ae1
+
+範圍：`git diff 332a280..f353ae1`、`docs/artex-round3-fixes.md` 第二部分。來源唯讀；本節是唯一 repository 修改。**Rounds 1–3 FINAL verdict：fix first。** 上輪兩個 P1 的直接反例已關閉，但新增的保留上限使「每批只改自己的進度」仍可被打破。
+
+### P1 — 結案前必修
+
+1. **進度紀錄逐出後，舊請求能結束另一請求的同名紀錄。** `apps/api/app/progress.py:26-30,41-72,75-105` 以字串 key 放入最多 200 筆的 `_records`，逐出最舊者；`stage()` 與 `_end()` 也只按這個字串查表，沒有核對建立紀錄的請求。受控雙執行緒重現：A 以 `validation:s1:run00001` 開始並停在 `precondition`；200 個其他紀錄逐出 A；B 以**同一 ID**開始並仍在 `precondition`；A 進入 `environment` 並結束。此時 B 仍在執行，`progress.read` 卻回 `state=done`，`precondition=done`、`environment=done`、其餘 `not_reached`。A 寫了 B 的紀錄；被逐出後重用的 ID 也不再符合「重用 ID 不記錄」。路由 `apps/api/app/routers/validate.py:25-39` 不禁止這個情況。請讓 active record 不能被逐出，且讓每次 `stage/fail/_end` 綁到建立時的紀錄實體或 generation；重新使用已發出的 ID 也必須有明確拒絕／保留策略。補「逐出＋同名重疊」測試，不能只測兩個不同 ID 與尚在表內的重用。
+
+### P2 — API 契約邊界
+
+2. **路由接受的最長 ID 無法記錄進度。** 情境 ID 最長 48 字 (`apps/api/app/iac/generator.py:21`)，`progress_id` 最長 64 字 (`apps/api/app/routers/validate.py:21-39`)；合成的 `validation:`＋48＋`:`＋64 是 **124** 字，卻超過 `progress.py:26,37-47` 的 96 字內部限制，`track()` 靜默跳過記錄，GET 只會回 `state:none`。瀏覽器目前產生 32 字 hex，所以正常頁面沒有遇到；API 呼叫者使用路由承諾的長度會遇到。請讓路由限制與內部 key 長度一致，或把 ID 作不碰撞的固定長度編碼。
+
+### 已關閉的項目與反例核對
+
+| 上輪項目 | 複審結果 |
+|---|---|
+| P1 驗證 stage 過早標完成 | **直接反例已修**。`apps/api/app/validator/runner.py:754-775,909-919,1013` 合併交錯的連線／行為／隔離工作為 `probes`，最後一項探測後才到 `rollup`。假 Equifax Struts probe **在自己的呼叫中**讀進度：`precondition=done, environment=done, probes=running, rollup=not_reached`；回傳後四階段才全 done。容量逐出反例另見 P1。 |
+| P1 同情境並行批次共用紀錄 | **一般並行已修，容量邊界未修**。頁面在 `apps/web/src/pages/ReportPage.tsx:303-313` 產生每批 32 字 hex，只讀自己的 `/progress/{progress_id}`；兩個不同 ID 的受控並行，先結束 B 時 A 仍為 running；表內同名重用不覆寫原紀錄。逐出後則有上述跨批寫入。 |
+| P2 錯誤訊息誤稱在「上方」 | **已修**。`apps/web/src/i18n/en.ts:1674`、`zh-TW.ts:1673` 均說「查看錯誤訊息」，不指定方向；假失敗 Import/Report 的英中 1440/390 共 8 視圖皆能讀到相應失敗階段與未到達階段。 |
+| P3 四項刪併 | **已套用，未丟必要資訊**。PoC 無 run 的 Standing 不再重複狀態、Target precondition 不再重述 Deployed fact (`PocPage.tsx:317-321`,`Waiting.tsx:69-78`)；不可執行的 Standing 為「—」，具體理由留在 Method (`PocPage.tsx:125-136`)；Deploy 未成立清單列直接帶原因與行動，無計畫／未核准／缺檔 notice 僅在沒有清單的 running 狀態顯示 (`DeployPage.tsx:282-313`)；stage 只在 elapsed Busy 有動態 spinner (`Waiting.tsx:138-156`)。Report 的原因數與 check 明細仍各提供摘要與證據。 |
+
+### DOES IT WORK、規則與介面
+
+- 全量 pytest **1503 passed、8 skipped、2 deselected、166 subtests passed、2 warnings**（138.56s）；acceptance **10 passed、2 warnings**。8 skipped 是 1 個需 PVE、7 個需真 Docker；2 deselected 是指定的 real-Docker integration tests。兩者用暫存 `HOME/TMPDIR/CR_DATA_DIR`、關閉 pytest cache，`subprocess.run` wrapper 對 `docker` 回 127，沒有接觸真 Docker/PVE。
+- Playwright **37 passed、7 skipped、0 failed**（44 tests，47.1s），含 `mobile-rwd.spec.ts`。7 skipped 是既有平台狀態案例；排除需要真平台資料的「版本依據與平台閘道」。固定假 LLM，API/Web 僅綁 `127.0.0.1`，所有測試輸出在暫存目錄。
+- `apps/web` 的 `npm run typecheck`、`npm run i18n:check`、`node_modules/.bin/vite build --outDir <temporary>/dist` **3/3 exit 0**；i18n **1940 keys／48 source files／0 hard-coded strings**，3 個既有 hint 鍵可能未引用；Vite **2186 modules**，只有大型 chunk 警告。
+- 暫存 FastAPI＋build 靜態 Web／固定 Equifax 假環境：**Import、Report、Deploy × zh-TW/en × 1440/390 = 12 視圖**，0 JS exception、0 全頁水平 overflow；Import/Report 假失敗 **8 視圖**的 stage 卡正確顯示 failed/not reached、雙語沒有缺鍵。截圖亦人工查看了手機與桌面的表單、報告圖與部署圖；無新裁切或重疊。假 lab 清空、服務停止。結果三層是 `env_build=PASS, behavior_repro=PASS, full_chain=PARTIAL`；沒有把有一個重現步驟說成整鏈通過。
+- 在同一假 Equifax 資料下，把 `332a280:apps/api/app/validator/runner.py` 從 `git show` 載入記憶體與目前版逐項比較：**三層 level、14 個 check verdict、fidelity 全相同**。`progress.stage()` 新增位置未改任何 verdict 分支。`git diff --check 332a280..f353ae1` 0 錯，無 package/lock/requirements 變更；ARTEX 固定版 `5f949de9` 的 32-token 靜態比對，本次新增程式 **2012** 個視窗、ARTEX 選取檔 **2862** 個，**0 命中**。這是程式碼字面抽樣，非法律鑑定。
+
+實際執行的指令（以下在 repository root；Python wrapper 避開真 Docker 且把資料寫到暫存目錄）：
+
+```sh
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONDONTWRITEBYTECODE=1 python - <<'PY'
+import os, subprocess, tempfile, pytest
+tmp = tempfile.TemporaryDirectory()
+os.environ.update(HOME=tmp.name, TMPDIR=tmp.name, CR_DATA_DIR=tmp.name+'/data')
+real = subprocess.run
+def offline(argv, *a, **kw):
+    if isinstance(argv, (list,tuple)) and os.path.basename(argv[0]) == 'docker':
+        return subprocess.CompletedProcess(argv, 127, '', 'Docker disabled for review')
+    return real(argv, *a, **kw)
+subprocess.run = offline
+f = 'apps/api/app/deploy/test_local_compose_integration.py::'
+raise SystemExit(pytest.main(['-q','-rs','-p','no:cacheprovider',
+    '--deselect='+f+'LocalComposeIntegrationTests::test_two_container_up_status_validate_down',
+    '--deselect='+f+'HostIsolationIntegrationTests::test_container_on_generated_lab_network_cannot_reach_a_host_service']))
+PY
+env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONDONTWRITEBYTECODE=1 python - <<'PY'
+import os, subprocess, tempfile, pytest
+tmp=tempfile.TemporaryDirectory()
+os.environ.update(HOME=tmp.name,TMPDIR=tmp.name,CR_DATA_DIR=tmp.name+'/data')
+real=subprocess.run
+def offline(argv,*a,**kw):
+    if isinstance(argv,(list,tuple)) and os.path.basename(argv[0])=='docker':
+        return subprocess.CompletedProcess(argv,127,'','Docker disabled for review')
+    return real(argv,*a,**kw)
+subprocess.run=offline
+raise SystemExit(pytest.main(['-q','-rs','-p','no:cacheprovider','tests/acceptance']))
+PY
+python3 -B - <<'PY'
+import os, subprocess, tempfile, socket
+from pathlib import Path
+with tempfile.TemporaryDirectory(prefix='artex-r1d-') as d:
+    root=Path(d)
+    (root/'empty.env').write_text('')
+    def port():
+        with socket.socket() as s:
+            s.bind(('127.0.0.1',0))
+            return s.getsockname()[1]
+    api=port(); web=port(); llm=port()
+    env=os.environ.copy()
+    env.update(CR_ADMIN_PASS='temporary',CR_VENV=str(Path.home()/'cr-project/.venv'),CR_ENV_FILE=str(root/'empty.env'),
+        CR_DATA_DIR=str(root/'data'),CR_E2E_LLM='fixed',CR_E2E_API_PORT=str(api),
+        CR_E2E_WEB_PORT=str(web),CR_E2E_LLM_PORT=str(llm),
+        CR_VITE_CACHE_DIR=str(root/'vite'),CR_E2E_ARTIFACTS=str(root/'artifacts'),
+        PLAYWRIGHT_BROWSERS_PATH=str(Path.home()/'.cache/ms-playwright'),
+        PATH=str(Path.home()/'.nvm/versions/node/v22.23.3/bin')+':'+env['PATH'])
+    cmd=['node_modules/.bin/playwright','test','e2e/auth.spec.ts','e2e/inventory-panel.spec.ts',
+         'e2e/mobile-rwd.spec.ts','e2e/motion.spec.ts','e2e/qa-fixes.spec.ts',
+         '--grep-invert','版本依據與平台閘道','--reporter=list','--output='+str(root/'output')]
+    print('CMD', ' '.join(cmd),flush=True)
+    print('PORTS',api,web,llm,flush=True)
+    raise SystemExit(subprocess.call(cmd,cwd='apps/web',env=env,timeout=540))
+PY
+cd apps/web
+export PATH="$HOME/.nvm/versions/node/v22.23.3/bin:$PATH"
+python3 - <<'PY'
+import os, subprocess, tempfile
+with tempfile.TemporaryDirectory() as d:
+    os.environ.update(npm_config_cache=d+'/npm',CR_VITE_CACHE_DIR=d+'/cache')
+    for cmd in ['npm run typecheck','npm run i18n:check','node_modules/.bin/vite build --outDir '+d+'/dist']:
+        print(cmd, flush=True)
+        print('exit',subprocess.call(cmd.split()), flush=True)
+PY
+cd ../..
+git diff --check 332a280..f353ae1
+```
+
+### 冗贅與整體 follow-up
+
+本輪四項重複已刪併；PoC／Trace 的三種 fact、Report 的原因計數與明細、Deploy 的起始清單與執行狀態各承擔不同判斷，**目前未見仍應刪除而不損失資訊的重複欄位或文案**。若再精簡，須以實際畫面測試保留原產品／替代品、已部署／已測試及整鏈規則的區別，不宜只按字面相似刪除。
+
+整體唯一 follow-up 清單：**結案前**修復 P1 的逐出／重用跨批污染並補容量邊界測試；**契約修正**對齊可接受的情境與進度 ID 長度；**維運**處理 `apps/api/app/progress.py:23-29,108-130` 目前只在單一 server process、只保留最多 200 筆的限制（重啟或多 worker 可能讀不到，應顯示無紀錄且絕不可補造完成階段）。其他 Rounds 1–3 的已修項目沒有重新出現的反例。
