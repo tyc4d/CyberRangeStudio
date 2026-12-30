@@ -228,3 +228,32 @@ git diff --check 332a280..f353ae1
 本輪四項重複已刪併；PoC／Trace 的三種 fact、Report 的原因計數與明細、Deploy 的起始清單與執行狀態各承擔不同判斷，**目前未見仍應刪除而不損失資訊的重複欄位或文案**。若再精簡，須以實際畫面測試保留原產品／替代品、已部署／已測試及整鏈規則的區別，不宜只按字面相似刪除。
 
 整體唯一 follow-up 清單：**結案前**修復 P1 的逐出／重用跨批污染並補容量邊界測試；**契約修正**對齊可接受的情境與進度 ID 長度；**維運**處理 `apps/api/app/progress.py:23-29,108-130` 目前只在單一 server process、只保留最多 200 筆的限制（重啟或多 worker 可能讀不到，應顯示無紀錄且絕不可補造完成階段）。其他 Rounds 1–3 的已修項目沒有重新出現的反例。
+
+---
+
+## 複審 11fc6f6
+
+範圍：`git diff f353ae1..11fc6f6`、`docs/artex-round3-fixes.md` 第三部分。來源唯讀；本節是唯一 repository 修改。**Rounds 1–3 FINAL verdict：done。** 上輪 P1 的「舊批次把新批次標為完成」不能再由容量逐出造成；上輪 P2 的路由／內部鍵長矛盾也已關閉。以下記憶體保留界線需作為限制告知使用者與維運者。
+
+### 兩項必修的複審與破壞性測試
+
+| 項目 | 結果 |
+|---|---|
+| P1 每批只寫自己的紀錄 | **已修**。`apps/api/app/progress.py:33-38,49-90,93-124` 的 context 持有建立時的 **record object**；`stage/fail/_end` 不再按 ID 重查表。`_open` 只逐出已結束紀錄；全部仍在執行時回 `None`，不會逐出任何 active record。在獨立程序把上限縮成 3，A 執行中、8 個其他批次先後結束：A 仍為 `running` 且在表內；B 重用 A 的 ID，B 的 stage 不寫入 A；A 自己才把兩階段結束。新增的 `test_a_request_writes_only_to_the_record_it_opened_even_when_its_id_names_a_newer_one` 更強制移除 A 的表項，讓 B 同名開新 object，A 的後續寫入／結束也沒有碰 B。 |
+| P2 ID 與 422 | **已修**。`progress.py:27-31,45-46,74-79` 的內部上限是 160；路由可產生的最長 validation key 是 124。獨立邊界測試：124、160 字可記錄，161 字 `track` 拒絕。`apps/api/app/routers/validate.py:21-47`、`routers/ingest.py:72-90` 都在讀寫前檢查 ID，超出可接受長度回 422。新增路由測試用 48 字情境＋64 字 progress ID，POST 之後 GET 讀到同一筆 failed/precondition/not_deployed；65 字 progress ID 的 POST/GET 與 analysis 均回 422。 |
+
+**保留界線（不阻擋 verdict）**：`progress.py:49-66,127-149` 只記住表內 ID。已**結束**的 A 被逐出後，GET A 先回 `state:none`；若請求者刻意再次送相同 ID，會建立新紀錄。獨立縮小上限的重現得到「A 逐出後 none；同 ID 新批次 done」。所以「重用 ID 不開新紀錄」只在原 ID **仍保留於表內**時成立，不能聲稱跨逐出或重啟永久成立。正常 Report 頁每批使用新產生的 128-bit 隨機 ID (`apps/web/src/pages/ReportPage.tsx:303-313`)；進度不參與 verdict、證據或 chain 的判定。另以 3 筆全為 running 重測，新批次進度為 `state:none`、既有三筆未被逐出；正式上限為 200。此時長請求仍可執行，頁面只有 Busy 而沒有 stage，**不會憑空顯示已完成**。若將來要求永久 ID 不重用或全容量仍有進度，需另設持久 ID 歷史／容量回應；目前按「單程序、最新 200 筆」接受。
+
+### DOES IT WORK／矛盾／冗贅
+
+- 全量 pytest：**1507 passed、8 skipped、2 deselected、166 subtests passed、2 warnings**（126.12s）。Acceptance：**10 passed、2 warnings**（11.76s）。執行上節已完整列出的兩個 `env -i PATH="$HOME/cr-project/.venv/bin:/usr/bin:/bin" PYTHONDONTWRITEBYTECODE=1 python - <<'PY' ... pytest.main(...) ... PY` 指令，`pytest.main` 參數分別為 `['-q','-rs','-p','no:cacheprovider', <兩個 real-Docker test 的 --deselect>]` 與 `['-q','-rs','-p','no:cacheprovider','tests/acceptance']`；本次 wrapper 原樣重用，暫存 HOME/TMPDIR/CR_DATA_DIR、拒絕 Docker。8 skipped 為 7 個真 Docker、1 個 PVE；2 deselected 為指定的 real-Docker integration tests。
+- Playwright：同上節的 `python3 -B` 暫存 wrapper 原樣重跑 `node_modules/.bin/playwright test e2e/auth.spec.ts e2e/inventory-panel.spec.ts e2e/mobile-rwd.spec.ts e2e/motion.spec.ts e2e/qa-fixes.spec.ts --grep-invert '版本依據與平台閘道' --reporter=list --output=<temporary>/output`：**37 passed、7 skipped、0 failed**（46.8s）。固定假 LLM；API/Web 僅在 127.0.0.1。這 7 個 skipped 是固定平台狀態案例。
+- 額外重跑上節的 `cd apps/web`、`npm run typecheck`、`npm run i18n:check`、`node_modules/.bin/vite build --outDir <temporary>/dist`：**3/3 exit 0**；i18n **1940 keys／48 files／0 hard-coded strings**，build **2186 modules**。本 commit 沒有 web 檔、locale、package/lock 或 verdict 邏輯變更；前輪雙語 1440/390 視覺檢查仍適用。驗證 stage 只記真實抵達的程式點，無新 precondition／chain 規則。
+- `git diff --check f353ae1..11fc6f6`：0 錯。固定 ARTEX 版 `5f949de9` 的 32-token 靜態比對：本次新增程式 **2024** 個視窗、ARTEX 選取檔 **2862** 個、**0 命中**；沒有 ARTEX import 或新依賴。這是字面抽樣，非法律鑑定。
+- **矛盾**：沒有發現新 trace／plan／IR／run／verdict 矛盾；需把上面的 ID 保留界線說準，特別是 `progress.py:52-54` 已明示「在表內」與「全在執行則不記錄」，但 `routers/validate.py:25-29`／`routers/ingest.py:72-76` 的「不可記錄的 ID 一律拒絕」若被讀成容量保證則太寬。422 保證的是**格式／鍵長不合法**，不是滿載或已保留 ID；進度缺失應保持 `none`，不可推成 done。
+- **冗贅**：本次只改後端進度與路由，PoC、Report、Deploy、Trace 的 UI 沒有新增面板、標籤或文案。上輪已刪併的項目未回歸；目前沒有需要再刪／合併而不損失三種 fact、整鏈原因或起始閘資訊的項目。
+
+### 給產品負責人的單一後續清單
+
+1. **已接受的限制**：進度只存單一 API process、最多 200 筆；重啟／多 worker 查到的可能是 `none`。200 筆全在執行時新批次沒有 stage；已結束紀錄逐出後同 ID 可再用。這些情況不能補造已完成階段。單次模型呼叫內也只有實際程式點的粗粒度 stage。Round 2 已記載的 WebSocket 限制仍是：直接刪除／到期後，已通過 transport gate 的一筆**無自由文字** frame 可能送達；stage detail 僅走 instructor-only、no-store HTTP。
+2. **未在本次沙盒實跑**：真 Docker／Compose、Proxmox、實際脆弱靶、真代理／外部 LLM、真網路部署與其端到端證據鏈；上述 8 skipped、2 deselected 與 Playwright 7 skipped 不算通過。交付前由有權限的環境執行相應 live 驗收並核對 evidence/hash、socket 終止與多 worker 進度行為。
